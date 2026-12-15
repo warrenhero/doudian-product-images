@@ -1,0 +1,24 @@
+# 原始资料整理规则
+# table_ext 同时会与 config.yaml 的 intake.table_ext 合并使用（config 优先）
+table_ext: [".xlsx", ".xls", ".csv"]
+thumb_edge: 1280
+thumb_quality: 85
+
+purposes:
+  main: 主图
+  white_bg: 白底图
+  detail: 细节图
+  model_size: 模特尺码图
+  spec: 规格图
+  unknown: 未识别
+
+# 组合图布局（多色款）：2 色左右并排，3–4 色两行
+combo:
+  columns_2: 2
+  columns_3_4: 2
+  gap: 40
+  background: "#DCDBD5"
+
+spec:
+  size: [1200, 1200]
+  min_side: 800

@@ -1,0 +1,6 @@
+outerwear: {main: 1, details: [4, 7]}
+pants: {main: 1, details: [4, 7]}
+top: {main: 1, details: [4, 7]}
+dress: {main: 1, details: [4, 7]}
+accessory: {main: 1, details: [4, 6]}
+tie: {main: 1, details: [4, 6], rotate: 90}

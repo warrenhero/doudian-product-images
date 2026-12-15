@@ -1,0 +1,340 @@
+{
+  "version": "2.4",
+  "updated": "2026-12-06",
+  "platform": "抖店-商品创建页",
+  "purpose": "单个商品的标准目录：用户只往 01_原始资料 平铺放 ERP 表格和全部原图，生图 skill 识别分类、出两版候选、审核后写入 03_成图；上品 skill 只读 03_成图，按同一份规则上传、建草稿。通用图不上传到本款目录，上品时按商品属性从 _通用图 动态取。",
+  "folder_rule": {
+    "rule": "同一个文件夹里只能有「文件」或只能有「文件夹」，不允许混放；商品根目录只放 00_～05_ 五个目录。",
+    "ignore": [
+      ".gitkeep",
+      ".*",
+      "Thumbs.db",
+      "desktop.ini"
+    ],
+    "exempt": [
+      "04_存档/历史成图/<批次>"
+    ],
+    "exempt_note": "存档批次是只增不改的历史快照，按迁移当时的原结构整包保存，不参与混放校验。"
+  },
+  "source": {
+    "raw_dir": "01_原始资料",
+    "note": "ERP 表格与全部原图平铺存放，用户不建子文件夹、不改名；本目录只读，处理结果一律写副本。"
+  },
+  "common_library": {
+    "dir": "../_通用图",
+    "resolution": "运行时取值，不复制进本款 03_成图",
+    "override": "本款 03_成图/<用途>/ 存在同名图时优先用本款的，没有才取通用库；用于单款特例替换标准件",
+    "trace": "05_日志/<批次>.json 记录每张通用图的源路径、hash、命中规则",
+    "note": "全店共用，用户维护；选择依赖款属性（包邮、材质），在上品时由上品 skill 按规则解析。"
+  },
+  "common_targets": [
+    {
+      "id": "tip",
+      "name": "提示图",
+      "detail_slot": 3,
+      "source": "_通用图/提示图/提示图_每款.jpg",
+      "selection": "固定取用，无条件"
+    },
+    {
+      "id": "after_sale",
+      "name": "售后图",
+      "detail_slot": 5,
+      "source": "_通用图/售后图",
+      "selection": "款字段「包邮」= 包邮 → 有运费险.jpg；不包邮 → 无运费险.jpg"
+    },
+    {
+      "id": "pre_sale",
+      "name": "售前须知",
+      "detail_slot": 6,
+      "source": "_通用图/售前须知/2.售前须知.jpg",
+      "selection": "固定取用，无条件"
+    },
+    {
+      "id": "care",
+      "name": "洗护方式",
+      "detail_slot": 7,
+      "source": "_通用图/洗护方式/3.洗护方式.jpg",
+      "selection": "所有材质都带"
+    },
+    {
+      "id": "material_care",
+      "name": "养护图",
+      "detail_slot": 8,
+      "source": "_通用图/养护图",
+      "selection": "按面料/里料成分匹配 care-map：命中 → 首页 + 对应材质图；都不命中不带",
+      "order": "首页在前",
+      "missing": "对应材质图缺失时报告缺口，不用通用洗护图顶替"
+    }
+  ],
+  "identify_format": {
+    "path": "02_图片处理/01_识别/识别清单_<批次>.json",
+    "shape": {
+      "batch": "<YYYYMMDD>-<序号>",
+      "items": [
+        {
+          "file": "<01_原始资料 下的文件名>",
+          "usage": "主图|白底图|细节图|模特尺码图|规格图|水洗标|材质图"
+        }
+      ]
+    },
+    "note": "上品 skill 按 file 匹配 01_原始资料 里的文件名决定用途；没有清单时按文件名关键词兜底，都不中归主图候选并警告。"
+  },
+  "pipeline": {
+    "identify": "02_图片处理/01_识别/识别清单_<批次>.json",
+    "classified": "02_图片处理/02_已分类/<用途>/",
+    "candidates": "02_图片处理/03_待审核/<用途>/<序号或颜色>_A.jpg、_B.jpg",
+    "intermediate": "02_图片处理/04_加工中间/<用途>/",
+    "review": "02_图片处理/05_审核记录/<批次>.json",
+    "archive_rejected": "04_存档/驳回/<批次>/<用途>_<序号或颜色>_<版本>.jpg",
+    "archive_history": "04_存档/历史成图/<批次>/",
+    "log": "05_日志/<批次>.json"
+  },
+  "targets": [
+    {
+      "id": "main",
+      "name": "主图",
+      "final_dir": "03_成图/主图",
+      "count": {
+        "min": 3,
+        "max": 5,
+        "recommend": 5
+      },
+      "ratio": "1:1",
+      "min_side_px": 1200,
+      "max_file_mb": 5,
+      "formats": [
+        "jpg",
+        "jpeg",
+        "png"
+      ],
+      "naming": "01_主图.jpg、02_主图.jpg …；多色款 01_组合图.jpg、02_<颜色>.jpg",
+      "order": "上传顺序即商品主图顺序，不可拖拽",
+      "multi_color": "组合图 + 每色 1 张，总张数 ≤5（颜色数 ≤4）",
+      "transform": "等比裁切/补白到 1:1；不重绘、不加滤镜"
+    },
+    {
+      "id": "main_3_4",
+      "name": "主图3:4",
+      "final_dir": "03_成图/主图3x4",
+      "produced_by": "生图 skill：归档时由通过审核的 1:1 主图裁切派生，随所选版本走，不单独送审",
+      "consumed_by": "上品 skill：按与 03_成图/主图 的同名关系上传",
+      "count": "跟随主图，每张 1:1 主图对应 1 张（3–5 张）",
+      "ratio": "3:4",
+      "ratio_tolerance": 0.01,
+      "output_px": [
+        3000,
+        4000
+      ],
+      "recommend_px": [
+        900,
+        1200
+      ],
+      "max_file_mb": 5,
+      "formats": [
+        "jpg",
+        "jpeg",
+        "png"
+      ],
+      "naming": "文件名与 03_成图/主图 完全一致，同序（01_主图.jpg → 主图3x4/01_主图.jpg）",
+      "transform": "由 1:1 主图居中裁切：保持全高、按主体 alpha 居中取宽；主体超裁切宽度时整图等比缩小居中，不切主体",
+      "missing": "生图 skill 记缺口不占位；上品 skill 跳过该槽位并告警，不点平台智能裁剪、不拿 1:1 图顶替"
+    },
+    {
+      "id": "white_bg",
+      "name": "白底图",
+      "final_dir": "03_成图/白底图",
+      "count": {
+        "min": 1,
+        "max": 1
+      },
+      "ratio": "1:1",
+      "max_file_mb": 5,
+      "formats": [
+        "jpg",
+        "jpeg",
+        "png"
+      ],
+      "content": "纯白底、无商标、无 logo、主体居中",
+      "naming": "白底图.jpg"
+    },
+    {
+      "id": "detail_shots",
+      "name": "细节图",
+      "final_dir": "03_成图/细节图",
+      "count": {
+        "min": 1,
+        "max": 20
+      },
+      "ratio": "不限",
+      "size": {
+        "width_px": [
+          620,
+          1290
+        ],
+        "height_px_max": 2000
+      },
+      "max_file_mb": 5,
+      "formats": [
+        "jpg",
+        "jpeg",
+        "png"
+      ],
+      "naming": "按商详展示顺序命名，前缀 NN_ 只用于排序"
+    },
+    {
+      "id": "model_size",
+      "name": "模特尺码图",
+      "final_dir": "03_成图/模特尺码图",
+      "count": {
+        "min": 1,
+        "max": 3
+      },
+      "size": {
+        "width_px": [
+          620,
+          1290
+        ],
+        "height_px_max": 2000
+      },
+      "max_file_mb": 5,
+      "naming": "尺码图.jpg（1000×1000，1:1）；750×1000 的 3:4 长图落 03_成图/模特尺码图3x4/",
+      "template": "assets/rules/size.yaml：MODEL + 模特信息（固定小美）+【选择尺码】表格 + 体重列",
+      "source": "01_原始资料/ 中分类为 model_size 的手写/截图；无则跳过，不套用示例"
+    },
+    {
+      "id": "model_size_3_4",
+      "name": "模特尺码图3:4",
+      "final_dir": "03_成图/模特尺码图3x4",
+      "produced_by": "生图 skill：尺码表按画幅分目录，1:1 方图落 模特尺码图/，3:4 长图（750×1000）落本目录，不重新渲染、不裁切",
+      "count": "跟随模特尺码图，有尺码表时 1 张，没有则跳过",
+      "ratio": "3:4",
+      "output_px": [
+        750,
+        1000
+      ],
+      "max_file_mb": 5,
+      "formats": [
+        "jpg"
+      ],
+      "naming": "尺码图.jpg（750×1000，3:4 长图）",
+      "missing": "没有识别出尺码表时该目录为空，上品 skill 跳过"
+    },
+    {
+      "id": "color_spec",
+      "name": "规格展示图",
+      "final_dir": "03_成图/规格图",
+      "count": "每个颜色 1 张",
+      "ratio": "1:1",
+      "min_side_px": 800,
+      "max_file_mb": 5,
+      "naming": "<颜色>.jpg，文件名必须与商品规格颜色值完全一致"
+    },
+    {
+      "id": "detail_3_4",
+      "name": "细节图3:4",
+      "final_dir": "03_成图/细节图3x4",
+      "produced_by": "生图 skill：归档时由已审核的 1:1 细节图居中裁切派生（保持全高、左右各裁 150px），不单独送审",
+      "count": "跟随细节图，每张 1:1 细节图对应 1 张",
+      "ratio": "3:4",
+      "output_px": [
+        900,
+        1200
+      ],
+      "max_file_mb": 5,
+      "formats": [
+        "jpg",
+        "jpeg",
+        "png"
+      ],
+      "naming": "与 03_成图/细节图 完全一致、同序（01_细节图.jpg → 细节图3x4/01_细节图.jpg）",
+      "transform": "居中裁切：保持全高、画面居中取宽（左右各裁 150px）；成品 900×1200",
+      "missing": "裁切失败会让本次归档报错，修复源图后重试；上品 skill 暂不上传"
+    },
+    {
+      "id": "wash_label",
+      "name": "水洗标",
+      "final_dir": "03_成图/水洗标",
+      "produced_by": "生图 skill：分类为 wash_label 的水洗标/成分标原图走 Seedream 美化（摆正压平、去透视反光、干净浅色背景，文字逐字保留）",
+      "count": "每张水洗标原图 1 张",
+      "ratio": "1:1",
+      "output_px": [
+        1200,
+        1200
+      ],
+      "max_file_mb": 5,
+      "formats": [
+        "jpg",
+        "jpeg",
+        "png"
+      ],
+      "naming": "01_水洗标.jpg、02_水洗标.jpg…（按分类清单顺序编号）",
+      "missing": "生成失败阻塞送审，补跑只重做对应图；上品 skill 暂不上传"
+    }
+  ],
+  "detail_order": [
+    {
+      "slot": 1,
+      "name": "尺码图",
+      "source": "03_成图/模特尺码图"
+    },
+    {
+      "slot": 2,
+      "name": "主图组合",
+      "source": "03_成图/主图（多色：组合图 + 每色主图；单色：该色主图）"
+    },
+    {
+      "slot": 3,
+      "name": "提示图",
+      "source": "_通用图/提示图"
+    },
+    {
+      "slot": 4,
+      "name": "细节图",
+      "source": "03_成图/细节图（按编号顺序）"
+    },
+    {
+      "slot": 5,
+      "name": "售后图",
+      "source": "_通用图/售后图（按包邮）"
+    },
+    {
+      "slot": 6,
+      "name": "售前须知",
+      "source": "_通用图/售前须知"
+    },
+    {
+      "slot": 7,
+      "name": "洗护方式",
+      "source": "_通用图/洗护方式"
+    },
+    {
+      "slot": 8,
+      "name": "养护图",
+      "source": "_通用图/养护图（首页 + 命中材质图）"
+    }
+  ],
+  "detail_limits": {
+    "max_images": 50,
+    "width_px": [
+      620,
+      1290
+    ],
+    "height_px_max": 2000,
+    "max_file_mb": 5,
+    "formats": [
+      "jpg",
+      "jpeg",
+      "png"
+    ],
+    "note": "上传后平台会自动多带 1 张主图，保存前删除"
+  },
+  "validation": [
+    "主图、白底图、规格图必须 1:1",
+    "主图3x4 必须 3:4（宽:高 = 0.75，容差 1%），文件名与主图一一对应",
+    "商详图宽度必须在 620–1290px",
+    "同一张图（md5 相同）平台只认一张",
+    "任何目录都不得混放文件与文件夹",
+    "03_成图 只允许出现本款独有的通过审核的最终图，不得残留候选、原图、日志，也不得出现通用图副本",
+    "通用图每次上品时从 _通用图 解析，结果写日志；本款覆盖图优先"
+  ]
+}

@@ -1,0 +1,24 @@
+canvas: [1200, 1200]
+dpi: 72
+
+logo_text: "ANGE SUNNY"
+logo_width: 451
+logo_color: "#FFFFFF"
+logo_y_default: 595
+logo_y_single: 680
+
+backgrounds:
+  regular: "#EFEFEF"
+  light: "#DCDBD5"
+  dark: "#FDFDFB"
+  white: "#FFFFFF"
+
+notes:
+  wool: "注：不可机洗及高温水洗，需要干洗"
+  cashmere: "注：不可机洗及高温水洗，需要干洗"
+  suede: "注：不可机洗及高温水洗，需要干洗"
+  leather: "五金类"
+  satin: "注：不可机洗及高温水洗，平铺晾晒"
+  knit: "针织"
+  woven: "注：不可机洗及高温水洗，平铺晾晒"
+  other: "注：不可机洗及高温水洗，平铺晾晒"

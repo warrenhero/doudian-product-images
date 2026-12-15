@@ -1,0 +1,257 @@
+import dataclasses
+import os
+import shutil
+import time as _time
+from dataclasses import dataclass
+from datetime import time
+from pathlib import Path
+
+import yaml
+
+# 统一控制台端口：审核看板、管理面板、服务控制都在同一个 Web 应用里。
+UNIFIED_PORT = 8765
+
+
+@dataclass(frozen=True)
+class DoubaoConfig:
+    cli: str
+    timeout_seconds: int
+    occupied_retries: int
+    occupied_retry_delay: int
+    kill_gui: bool
+    kill_image: str
+    work_max_edge: int
+    daily_task_limit: int
+    parallel_tasks: int = 3        # 同款内并发生图数（线程池上限）
+    model: str | None = None       # None/空 表示用账号默认模型；"Auto" 为自动选型
+    effort: str | None = None      # None/空 表示思考深度自动（客户端决定）
+    permission_mode: str | None = None  # always_allow 免弹窗；None 交给客户端默认
+
+
+@dataclass(frozen=True)
+class FeishuConfig:
+    chat_id: str
+    review_timeout_hours: int
+    expire_hours: int
+    lark_cli: str
+    identity: str = "bot"
+    """lark-cli 身份：bot（默认，机器人发消息）/ user / 空 = 用 CLI 默认身份。"""
+
+    callbacks: bool = False
+    """是否消费卡片按钮回调；默认关闭，审核只走控制台。"""
+
+
+@dataclass(frozen=True)
+class ReferenceConfig:
+    enabled: bool
+    max_images: int
+    archive_root: Path
+
+
+@dataclass(frozen=True)
+class IntakeConfig:
+    table_ext: tuple[str, ...]
+    thumb_edge: int
+    thumb_quality: int
+
+
+@dataclass(frozen=True)
+class ReviewConfig:
+    """逐图审核页：路由并入统一控制台（端口与 console 相同）。"""
+
+    enabled: bool = True
+    host: str = "0.0.0.0"
+    port: int = UNIFIED_PORT
+    base_url: str = ""        # 留空时自动用局域网 IP；填公网/内网穿透地址可跨网访问
+    token_hours: int = 72
+    auto_archive: bool = True   # 审核通过的成品是否自动归档
+    tunnel_enabled: bool = False    # 公网隧道默认关闭，需要时在控制台手动开启
+    tunnel_provider: str = "tunnelmole"
+
+
+@dataclass(frozen=True)
+class ConsoleConfig:
+    """统一控制台：队列/成品/逐图审核/系统设置，绑非回环地址时必须带访问口令。"""
+
+    enabled: bool = True
+    host: str = "0.0.0.0"
+    port: int = UNIFIED_PORT
+    token: str = ""                  # 留空时自动生成到 <staging>/console_token.txt
+    token_required: bool | None = None  # None＝非回环监听时自动要求口令
+
+
+@dataclass(frozen=True)
+class ServiceConfig:
+    """执行器调度：自动处理默认关闭，只在运行窗口内启动/保持执行器。"""
+
+    auto_enabled: bool = False
+    run_window: tuple[time, time] = (time(19, 0), time(8, 0))
+    scan_seconds: int = 5
+
+
+@dataclass(frozen=True)
+class Config:
+    watch_root: Path
+    staging_root: Path
+    settle_seconds: int
+    run_window: tuple[time, time]
+    doubao: DoubaoConfig
+    feishu: FeishuConfig
+    verify: dict
+    reference: ReferenceConfig
+    watch_layout: str = "dated"
+    input_dir: str = ""
+    intake: IntakeConfig = IntakeConfig((".xlsx", ".xls", ".csv"), 1280, 85)
+    variants: tuple[str, ...] = ("iron",)
+    review: ReviewConfig = ReviewConfig()
+    console: ConsoleConfig = ConsoleConfig()
+    service: ServiceConfig = ServiceConfig()
+    prompts_root: Path | None = None  # 留空时用技能自带 assets/prompts（只读默认）
+
+
+def _parse_time(text: str) -> time:
+    hour, minute = text.split(":")
+    return time(int(hour), int(minute))
+
+
+def load_config(path: Path) -> Config:
+    """读取 config.yaml，缺任何一段或字段都抛 KeyError。"""
+    path = Path(path)
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    watch = data["watch"]
+    staging = data["staging"]
+    doubao = data["doubao"]
+    reference = data["reference"]
+    feishu = data["feishu"]
+    verify = data["verify"]
+
+    start, end = watch["run_window"]
+    try:
+        parallel_tasks = max(1, int(doubao.get("parallel_tasks", 3)))
+    except (TypeError, ValueError):
+        parallel_tasks = 3
+    intake = data.get("intake") or {}
+    review = data.get("review") or {}
+    console = data.get("console") or {}
+    service = data.get("service") or {}
+    service_start, service_end = service.get("run_window") or (start, end)
+    return Config(
+        watch_root=Path(watch["root"]),
+        staging_root=Path(staging["root"]),
+        settle_seconds=watch["settle_seconds"],
+        run_window=(_parse_time(start), _parse_time(end)),
+        watch_layout=str(watch.get("layout", "dated")),
+        input_dir=str(watch.get("input_dir", "")),
+        intake=IntakeConfig(
+            table_ext=tuple(str(e).lower() for e in intake.get(
+                "table_ext", [".xlsx", ".xls", ".csv"])),
+            thumb_edge=int(intake.get("thumb_edge", 1280)),
+            thumb_quality=int(intake.get("thumb_quality", 85)),
+        ),
+        variants=tuple(str(v) for v in (data.get("variants") or ["iron"])),
+        review=ReviewConfig(
+            enabled=bool(review.get("enabled", True)),
+            host=str(review.get("host", "0.0.0.0")),
+            port=UNIFIED_PORT,
+            base_url=str(review.get("base_url", "")),
+            token_hours=int(review.get("token_hours", 72)),
+            auto_archive=bool(review.get("auto_archive", True)),
+            tunnel_enabled=bool(review.get("tunnel_enabled", False)),
+            tunnel_provider=str(review.get("tunnel_provider", "tunnelmole")),
+        ),
+        console=ConsoleConfig(
+            enabled=bool(console.get("enabled", True)),
+            host=str(console.get("host", "0.0.0.0")),
+            port=UNIFIED_PORT,
+            token=str(console.get("token", "")),
+            token_required=(None if console.get("token_required") is None
+                            else bool(console.get("token_required"))),
+        ),
+        service=ServiceConfig(
+            auto_enabled=bool(service.get("auto_enabled", False)),
+            run_window=(_parse_time(service_start), _parse_time(service_end)),
+            scan_seconds=max(1, int(service.get("scan_seconds", 5))),
+        ),
+        doubao=DoubaoConfig(
+            cli=doubao["cli"],
+            timeout_seconds=doubao["timeout_seconds"],
+            occupied_retries=doubao["occupied_retries"],
+            occupied_retry_delay=doubao["occupied_retry_delay"],
+            kill_gui=doubao["kill_gui"],
+            kill_image=doubao["kill_image"],
+            work_max_edge=doubao["work_max_edge"],
+            daily_task_limit=doubao["daily_task_limit"],
+            parallel_tasks=parallel_tasks,
+            model=doubao.get("model"),
+            effort=doubao.get("effort"),
+            permission_mode=doubao.get("permission_mode"),
+        ),
+        feishu=FeishuConfig(
+            chat_id=feishu["chat_id"],
+            review_timeout_hours=feishu["review_timeout_hours"],
+            expire_hours=feishu["expire_hours"],
+            lark_cli=feishu["lark_cli"],
+            identity=("bot" if feishu.get("identity") is None
+                      else str(feishu.get("identity"))),
+            # 默认开着：执行器启动时会自动探测，飞书应用没订阅回调就自动降级成纯通知
+            callbacks=bool(feishu.get("callbacks", True)),
+        ),
+        verify=verify,
+        reference=ReferenceConfig(
+            enabled=reference["enabled"],
+            max_images=reference["max_images"],
+            archive_root=Path(reference["archive_root"]),
+        ),
+        # 提示词放在工作区（config.yaml 同级的 prompts/），首次运行由安装流程落盘
+        prompts_root=Path(data.get("prompts_root") or path.resolve().parent / "prompts"),
+    )
+
+
+def resolve_paths(cfg: Config, repo_root: Path) -> Config:
+    """把 config.yaml 里的相对路径按技能仓库根解析成绝对路径。"""
+    repo_root = Path(repo_root)
+
+    def absolute(path: Path) -> Path:
+        return path if path.is_absolute() else repo_root / path
+
+    return dataclasses.replace(
+        cfg,
+        watch_root=absolute(cfg.watch_root),
+        staging_root=absolute(cfg.staging_root),
+        prompts_root=absolute(cfg.prompts_root) if cfg.prompts_root else None,
+        reference=dataclasses.replace(cfg.reference,
+                                      archive_root=absolute(cfg.reference.archive_root)),
+    )
+
+
+def patch_config_file(path: Path, mutate) -> Path:
+    """备份后用 YAML 原子写回 config.yaml，返回备份文件路径。
+
+    mutate(data) 直接修改解析后的字典；写入采用同目录临时文件 + os.replace，
+    避免控制台保存设置时留下半截配置。
+    """
+    path = Path(path)
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        raise ValueError("config.yaml 顶层必须是对象")
+    mutate(data)
+
+    stamp = _time.strftime("%Y%m%d-%H%M%S")
+    backup = path.with_name(f"{path.name}.bak-{stamp}")
+    index = 1
+    while backup.exists():
+        backup = path.with_name(f"{path.name}.bak-{stamp}-{index}")
+        index += 1
+    shutil.copy2(path, backup)
+
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
+                       encoding="utf-8", newline="\n")
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return backup

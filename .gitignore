@@ -1,0 +1,108 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+ENV/
+.venv*/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+*.manifest
+*.spec
+
+# ===== Node =====
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+
+# ===== 临时文件 / 运行产物 =====
+.tmp/
+.playwright-mcp/
+.lark_payload/
+_draft_job/
+_处理结果/
+*.log
+*.log.*
+tmp/
+temp/
+*.bak
+*.swp
+*.swo
+*~
+# 崩溃转储
+*.stackdump
+# 根目录下的飞书 Base 导出快照、Playwright 截图
+/tbl*.ndjson
+/tbl*.manifest.json
+/create-page-layout.png
+
+# ===== Office 临时锁文件 =====
+~$*.docx
+~$*.xlsx
+~$*.pptx
+
+# ===== 环境变量 / 密钥 =====
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# ===== 操作系统 =====
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+.Spotlight-V100
+.Trashes
+
+# ===== IDE / 编辑器 =====
+.idea/
+.vscode/
+*.iml
+.claude/settings.local.json
+.claude/worktrees/
+
+# ===== 本地数据 / 缓存 =====
+.cache/
+*.sqlite
+*.sqlite3
+*.db
+
+# ===== 客户资料（本地私有，不纳入版本管理） =====
+docs/客户资料/
+
+# ===== 测试用商品素材（体积大，本地原始素材，不纳入版本管理） =====
+docs/test/商品素材库/
+
+# ===== 商品图出图参考（体积大，本地参考素材，不纳入版本管理） =====
+docs/商品图出图参考/
+
+# ===== 草稿任务目录（本地工作产物，不纳入版本管理） =====
+_draft_job/
+
+# ===== 临时草稿脚本（本地工作产物，不纳入版本管理） =====
+output/scratch/
+
+# ===== 崩溃转储 =====
+*.stackdump

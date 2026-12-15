@@ -1,0 +1,31 @@
+watch:
+  root: "商品素材库"
+  layout: flat
+  input_dir: "01_原始资料"
+  settle_seconds: 120
+  run_window: ["19:00", "08:00"]
+staging: {root: ".tmp/p1b/staging"}
+doubao: {cli: "doubao.cmd", model: "Auto", timeout_seconds: 900, occupied_retries: 2, occupied_retry_delay: 10,
+         kill_gui: false, kill_image: "DoubaoWork.exe", work_max_edge: 2000, daily_task_limit: 100,
+         parallel_tasks: 3, permission_mode: "always_allow"}
+intake: {table_ext: [".xlsx", ".xls", ".csv"], thumb_edge: 1280, thumb_quality: 85}
+variants: [iron]
+reference: {enabled: true, max_images: 2, archive_root: "_参考图库"}
+feishu: {chat_id: "", review_timeout_hours: 12,
+         expire_hours: 24, lark_cli: "lark-cli", identity: "bot", callbacks: true}
+review: {enabled: true, host: "0.0.0.0", port: 8765, base_url: "", token_hours: 72, auto_archive: true}
+console: {enabled: true, host: "0.0.0.0", port: 8765}
+service: {auto_enabled: false, run_window: ["19:00", "08:00"], scan_seconds: 5}
+verify:
+  size_default: [4000, 4000]
+  size_tie: [5982, 5982]
+  detail_size: [6000, 4000]
+  compose_height: [0.75, 0.81]
+  center_tolerance: 0.02
+  corner_range: [190, 230]
+  corner_target: 212
+  delta_e_max: 8
+  ab_max: 3
+  texture_delta_max: 0.15
+  iou_min: {knit: 0.80}
+  width_range: {knit: [0.62, 0.77], woven: [0.62, 0.77], tie: [0.18, 0.20]}

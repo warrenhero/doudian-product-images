@@ -1,0 +1,7 @@
+Pillow>=12.3
+numpy
+# Use opencv-contrib TF importer from 4.x; removed in 5.x
+opencv-contrib-python>=4.10,<5
+PyYAML>=6
+# Windows tray icon for quick console reopen; no-op on other platforms
+pystray>=0.19.5

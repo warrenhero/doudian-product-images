@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>商品图逐图审核</title>
+<style>
+  :root {
+    --bg: #f3f4f6;
+    --panel: #ffffff;
+    --ink: #111827;
+    --muted: #6b7280;
+    --line: #e5e7eb;
+    --accent: #0f766e;
+    --accent-2: #115e59;
+    --danger: #b91c1c;
+    --danger-bg: #fef2f2;
+    --ok: #166534;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink);
+    font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif; }
+  body { padding-bottom: 110px; }
+  header.top { background: #0f172a; color: #fff; padding: 18px 20px; }
+  header.top .wrap { max-width: 1240px; margin: 0 auto; display: flex;
+    align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  header.top h1 { font-size: 20px; margin: 0; letter-spacing: .5px; }
+  header.top .meta { color: #cbd5e1; font-size: 13px; }
+  .status-pill { display: inline-block; padding: 2px 9px; border-radius: 99px;
+    background: #1e293b; color: #e2e8f0; font-size: 12px; }
+  main { max-width: 1240px; margin: 18px auto; padding: 0 16px; }
+  .notice { background: #fff7ed; border: 1px solid #fed7aa; color: #9a3412;
+    border-radius: var(--radius); padding: 12px 16px; margin-bottom: 16px; }
+  .section-title { display: flex; align-items: center; justify-content: space-between;
+    margin: 26px 2px 12px; }
+  .section-title h2 { font-size: 16px; margin: 0; }
+  .section-title span { color: var(--muted); font-size: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 16px; margin-bottom: 16px;
+    box-shadow: 0 1px 2px rgba(15,23,42,.05); }
+  .card.rejected { border-color: #fecaca; background: #fffafa; }
+  .card-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin-bottom: 12px; }
+  .card-head h3 { margin: 0; font-size: 15px; }
+  .card-head .sub { color: var(--muted); font-size: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px; }
+  .shot { position: relative; border: 1px solid var(--line); border-radius: 10px;
+    overflow: hidden; background: #f8fafc; cursor: zoom-in; }
+  .shot img { width: 100%; aspect-ratio: 1 / 1; object-fit: contain;
+    display: block; background:
+      linear-gradient(45deg, #eef0f2 25%, transparent 25%),
+      linear-gradient(-45deg, #eef0f2 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #eef0f2 75%),
+      linear-gradient(-45deg, transparent 75%, #eef0f2 75%);
+    background-size: 16px 16px; background-position: 0 0, 0 8px, 8px -8px, -8px 0; }
+  .shot .tag { position: absolute; left: 8px; top: 8px; background: rgba(15,23,42,.78);
+    color: #fff; font-size: 12px; padding: 3px 8px; border-radius: 6px; }
+  .shot .missing { aspect-ratio: 1 / 1; display: flex; align-items: center;
+    justify-content: center; color: var(--muted); font-size: 13px; }
+  .choose { display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); }
+  .radios { display: flex; gap: 8px; flex-wrap: wrap; }
+  .radios label { display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--line); border-radius: 99px; padding: 8px 14px;
+    cursor: pointer; font-size: 14px; background: #fff; user-select: none; }
+  .radios input { accent-color: var(--accent); }
+  .radios label:has(input:checked) { border-color: var(--accent); color: var(--accent-2);
+    background: #ecfdf5; font-weight: 600; }
+  .radios label.disabled { opacity: .45; pointer-events: none; }
+  .reject-toggle { display: inline-flex; align-items: center; gap: 6px;
+    color: var(--danger); font-size: 14px; cursor: pointer; user-select: none; }
+  .reject-toggle input { accent-color: var(--danger); }
+  .reason { display: none; width: 100%; margin-top: 10px; }
+  .reason textarea { width: 100%; min-height: 64px; padding: 10px 12px;
+    border: 1px solid #fca5a5; border-radius: 10px; font: inherit;
+    background: var(--danger-bg); resize: vertical; }
+  .card.rejected .reason { display: block; }
+  .derived { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 12px; }
+  .derived .shot { cursor: zoom-in; }
+  .derived .cap { padding: 8px 10px; font-size: 12px; color: var(--muted);
+    display: flex; justify-content: space-between; }
+  .derived .cap b { color: var(--ink); font-weight: 600; }
+  .bar { position: fixed; left: 0; right: 0; bottom: 0; background: rgba(255,255,255,.96);
+    border-top: 1px solid var(--line); backdrop-filter: blur(8px); z-index: 20; }
+  .bar .inner { max-width: 1240px; margin: 0 auto; padding: 12px 16px;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .bar .summary { font-size: 13px; color: var(--muted); margin-right: auto; }
+  button { font: inherit; border-radius: 10px; padding: 10px 16px; cursor: pointer;
+    border: 1px solid var(--line); background: #fff; color: var(--ink);
+    white-space: nowrap; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff;
+    font-weight: 600; }
+  button.primary:hover { background: var(--accent-2); }
+  button.ghost-danger { color: var(--danger); border-color: #fecaca; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .modal { position: fixed; inset: 0; background: rgba(0,0,0,.82); z-index: 50;
+    display: none; align-items: center; justify-content: center; padding: 20px; }
+  .modal.open { display: flex; }
+  .modal img { max-width: 96vw; max-height: 88vh; object-fit: contain;
+    background: #fff; border-radius: 8px; }
+  .modal .close { position: absolute; top: 14px; right: 18px; font-size: 30px;
+    color: #fff; cursor: pointer; line-height: 1; }
+  .modal .cap { position: absolute; bottom: 16px; left: 0; right: 0; text-align: center;
+    color: #e5e7eb; font-size: 13px; }
+  .toast { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%);
+    background: #111827; color: #fff; padding: 10px 18px; border-radius: 99px;
+    font-size: 14px; opacity: 0; pointer-events: none; transition: opacity .2s;
+    z-index: 60; max-width: 88vw; }
+  .toast.show { opacity: 1; }
+  .empty { text-align: center; color: var(--muted); padding: 60px 0; }
+  @media (max-width: 560px) {
+    .grid { grid-template-columns: 1fr 1fr; gap: 8px; }
+    .card { padding: 12px; }
+    .shot .tag { font-size: 11px; }
+    .bar .summary { width: 100%; margin: 0; }
+    .bar button { flex: 1; padding: 10px 10px; font-size: 14px; }
+  }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <h1 id="title">商品图逐图审核</h1>
+    <div class="meta" id="meta"></div>
+    <span class="status-pill" id="status"></span>
+  </div>
+</header>
+
+<main>
+  <div id="notice" class="notice" hidden></div>
+  <div id="content"><div class="empty">加载中…</div></div>
+</main>
+
+<div class="bar">
+  <div class="inner">
+    <div class="summary" id="summary">请选择每张图要保留的版本</div>
+    <button class="ghost-danger" id="reject-all">全部不合格</button>
+    <button class="primary" id="submit">提交审核结果</button>
+  </div>
+</div>
+
+<div class="modal" id="modal">
+  <span class="close" id="modal-close">×</span>
+  <img id="modal-img" alt="">
+  <div class="cap" id="modal-cap"></div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const token = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '');
+let data = null;
+let busy = false;
+
+const $ = (sel) => document.querySelector(sel);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[c]));
+
+function toast(text) {
+  const el = $('#toast');
+  el.textContent = text;
+  el.classList.add('show');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => el.classList.remove('show'), 3200);
+}
+
+function shot(ref, tag) {
+  if (!ref) return `<div class="shot"><div class="missing">暂无</div><div class="tag">${esc(tag)}</div></div>`;
+  return `<div class="shot" data-full="${esc(ref.full)}" data-cap="${esc(tag)}">
+    <img loading="lazy" src="${esc(ref.thumb)}" alt="${esc(tag)}">
+    <div class="tag">${esc(tag)}</div>
+  </div>`;
+}
+
+function groupCard(g) {
+  const itemHtml = g.items.map(it => [
+    shot(it.refined, it.label),
+    it.main3x4 ? shot(it.main3x4, `主图3:4 · ${it.label}`) : '',
+    it.layout ? shot(it.layout, `抖音排版 · ${it.label}`) : ''
+  ].join('')).join('');
+  const radios = g.items.map(it => {
+    const checked = g.selected === it.variant ? 'checked' : '';
+    return `<label><input type="radio" name="pick-${esc(g.key)}" value="${esc(it.variant)}" ${checked}>
+      ${esc(it.label)}</label>`;
+  }).join('');
+  const original = shot(g.original, '原图');
+  return `<section class="card" data-key="${esc(g.key)}">
+    <div class="card-head">
+      <h3>${esc(g.title)}</h3>
+      <span class="sub">${esc(g.subtitle || '')}</span>
+    </div>
+    <div class="grid">${original}${itemHtml}</div>
+    <div class="choose">
+      <div class="radios">${radios}</div>
+      <label class="reject-toggle"><input type="checkbox" class="reject-box"> 本图不合格</label>
+    </div>
+    <div class="reason"><textarea placeholder="写清问题，例如：袖口褶皱没熨平 / 颜色偏黄 / 边缘有白边"></textarea></div>
+  </section>`;
+}
+
+function derivedSection(list) {
+  if (!list.length) return '';
+  return `<div class="section-title"><h2>衍生图</h2><span>跟随对应主图所选版本</span></div>
+  <section class="card"><div class="derived">${list.map(d => `
+    <div class="shot" data-full="${esc(d.image.full)}" data-cap="${esc(d.title + ' · ' + d.label)}">
+      <img loading="lazy" src="${esc(d.image.thumb)}" alt="${esc(d.title)}">
+      <div class="cap"><b>${esc(d.title)}</b><span>${esc(d.label)}</span></div>
+    </div>`).join('')}</div></section>`;
+}
+
+function washSection(list) {
+  if (!list.length) return '';
+  return `<div class="section-title"><h2>水洗标</h2><span>原图 / 美化成品；文字不合适可标为不合格重做</span></div>` +
+    list.map(g => `<section class="card" data-key="${esc(g.key)}">
+      <div class="card-head"><h3>${esc(g.title)}</h3><span class="sub">${esc(g.subtitle || '')}</span></div>
+      <div class="grid">${shot(g.original, '原图')}${g.items.map(it => shot(it.refined, it.label)).join('')}</div>
+      <div class="choose">
+        <label class="reject-toggle"><input type="checkbox" class="reject-box"> 本图不合格</label>
+      </div>
+      <div class="reason"><textarea placeholder="写清问题，例如：成分表文字被改写 / 洗涤图标缺失 / 文字模糊"></textarea></div>
+    </section>`).join('');
+}
+
+function render() {
+  $('#title').textContent = `${data.product} · ${data.version_label || ('0.' + data.version + '.0')}`;
+  $('#meta').textContent = [data.category, data.material,
+    `第 ${data.round} 轮`].filter(Boolean).join(' · ');
+  $('#status').textContent = data.can_submit
+    ? (data.auto_archived ? '已归档 · 请复核' : '待审核')
+    : (data.auto_archived ? '已完成' : '仅供查看');
+  if (data.auto_archived && data.can_submit) {
+    $('#notice').hidden = false;
+    $('#notice').textContent = '成品已自动归档到 03_成图。确认无误请点提交；标为不合格的图会移出成图并重做。';
+  }
+  if (!data.can_submit) {
+    $('#notice').hidden = false;
+    $('#notice').textContent = '本轮已处理或已过期，本页仅供查看；请从最新飞书卡片进入。';
+    $('#submit').disabled = true;
+    $('#reject-all').disabled = true;
+  }
+  const mainGroups = data.groups.filter(g => g.kind === 'main');
+  const details = data.groups.filter(g => g.kind === 'detail');
+  const washes = data.groups.filter(g => g.kind === 'wash');
+  $('#content').innerHTML =
+    `<div class="section-title"><h2>主图</h2><span>原图 / 成品图</span></div>` +
+    mainGroups.map(groupCard).join('') +
+    `<div class="section-title"><h2>细节图</h2><span>原图 / 成品图精修 / 成品图排版</span></div>` +
+    details.map(groupCard).join('') +
+    washSection(washes) +
+    derivedSection(data.derived);
+  bindCards();
+  updateSummary();
+}
+
+function bindCards() {
+  document.querySelectorAll('.card[data-key]').forEach(card => {
+    const box = card.querySelector('.reason');
+    const reason = box.querySelector('textarea');
+    const toggle = card.querySelector('.reject-box');
+    toggle.addEventListener('change', () => {
+      card.classList.toggle('rejected', toggle.checked);
+      if (toggle.checked) reason.focus();
+      updateSummary();
+    });
+    reason.addEventListener('input', updateSummary);
+    card.querySelectorAll('input[type=radio]').forEach(r =>
+      r.addEventListener('change', updateSummary));
+  });
+  document.querySelectorAll('.shot[data-full]').forEach(node =>
+    node.addEventListener('click', () => openModal(node.dataset.full, node.dataset.cap)));
+}
+
+function openModal(src, cap) {
+  $('#modal-img').src = src;
+  $('#modal-cap').textContent = cap || '';
+  $('#modal').classList.add('open');
+}
+
+function closeModal() {
+  $('#modal').classList.remove('open');
+  $('#modal-img').src = '';
+}
+
+function rejectedCards() {
+  return [...document.querySelectorAll('.card[data-key]')]
+    .filter(card => card.querySelector('.reject-box').checked);
+}
+
+function updateSummary() {
+  if (!data || !data.can_submit) return;
+  const rejected = rejectedCards();
+  if (rejected.length) {
+    $('#summary').textContent = data.auto_archived
+      ? `${rejected.length} 张标为不合格，提交后将移出成图并只重做这些图`
+      : `${rejected.length} 张标为不合格，提交后将只重做这些图`;
+    $('#submit').textContent = '提交并重做不合格图';
+  } else if (data.auto_archived) {
+    $('#summary').textContent = '成品已自动归档；全部合格可直接提交确认';
+    $('#submit').textContent = '确认归档结果';
+  } else {
+    $('#summary').textContent = '全部合格，提交后按所选版本归档';
+    $('#submit').textContent = '提交并归档';
+  }
+}
+
+function collect() {
+  const selections = {};
+  const rejections = {};
+  let badReason = null;
+  document.querySelectorAll('.card[data-key]').forEach(card => {
+    const key = card.dataset.key;
+    const checked = card.querySelector('.reject-box').checked;
+    if (checked) {
+      const reason = card.querySelector('.reason textarea').value.trim();
+      if (!reason) { badReason = card.querySelector('h3').textContent; return; }
+      rejections[key] = reason;
+      return;
+    }
+    const picked = card.querySelector('input[type=radio]:checked');
+    if (picked) selections[key] = picked.value;
+  });
+  if (badReason) {
+    toast(`请填写「${badReason}」的不合格理由`);
+    return null;
+  }
+  return { selections, rejections };
+}
+
+async function submit() {
+  if (busy || !data || !data.can_submit) return;
+  const payload = collect();
+  if (!payload) return;
+  const isReject = Object.keys(payload.rejections).length > 0;
+  const text = isReject
+    ? `确认将 ${Object.keys(payload.rejections).length} 张图移出成图并重做？`
+    : (data.auto_archived ? '确认归档结果无误？' : '确认全部合格并按所选版本归档？');
+  if (!confirm(text)) return;
+  busy = true;
+  $('#submit').disabled = true;
+  try {
+    const resp = await fetch(`/api/r/${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: isReject ? 'reject' : 'approve',
+        selections: payload.selections,
+        rejections: payload.rejections
+      })
+    });
+    const out = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(out.error || `提交失败（${resp.status}）`);
+    data.can_submit = false;
+    $('#notice').hidden = false;
+    $('#notice').textContent = isReject
+      ? '已提交，正在重做不合格的图。请等待新的审核通知。'
+      : (data.auto_archived ? '已确认归档结果，可关闭本页。' : '已提交，正在归档。可关闭本页。');
+    toast(isReject ? '已提交重做' : (data.auto_archived ? '已确认归档' : '已提交归档'));
+    $('#reject-all').disabled = true;
+  } catch (err) {
+    toast(err.message || '提交失败');
+    $('#submit').disabled = false;
+  } finally {
+    busy = false;
+  }
+}
+
+function rejectAll() {
+  if (!data || !data.can_submit) return;
+  document.querySelectorAll('.card[data-key]').forEach(card => {
+    const box = card.querySelector('.reject-box');
+    if (!box.checked) {
+      box.checked = true;
+      card.classList.add('rejected');
+    }
+  });
+  const first = document.querySelector('.card.rejected .reason textarea');
+  if (first) first.focus();
+  updateSummary();
+  toast('已全部标为不合格，请逐张填写理由');
+}
+
+$('#submit').addEventListener('click', submit);
+$('#reject-all').addEventListener('click', rejectAll);
+$('#modal-close').addEventListener('click', closeModal);
+$('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+
+(async () => {
+  try {
+    const resp = await fetch(`/api/r/${encodeURIComponent(token)}`);
+    const out = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(out.error || `加载失败（${resp.status}）`);
+    data = out;
+    render();
+  } catch (err) {
+    $('#content').innerHTML = `<div class="empty">${esc(err.message || '加载失败')}</div>`;
+  }
+})();
+</script>
+</body>
+</html>

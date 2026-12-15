@@ -1,0 +1,12 @@
+size_default: [4000, 4000]
+size_tie: [5982, 5982]
+detail_size: [6000, 4000]
+compose_height: [0.75, 0.81]
+center_tolerance: 0.02
+corner_range: [190, 230]
+corner_target: 212
+delta_e_max: 8
+ab_max: 3
+texture_delta_max: 0.15
+iou_min: {knit: 0.80}
+width_range: {knit: [0.62, 0.77], woven: [0.62, 0.77], tie: [0.18, 0.20]}

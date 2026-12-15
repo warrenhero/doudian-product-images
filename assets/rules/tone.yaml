@@ -1,0 +1,4 @@
+# 2026-12-02 实测：美工成品主体亮度 ≈ 原图（150,119,83 vs 149,105,79），不整体提亮
+brightness_gain: 0.0
+contrast_gain: 0.0
+gray_world: true

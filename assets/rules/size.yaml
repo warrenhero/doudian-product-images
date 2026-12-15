@@ -1,0 +1,73 @@
+# 模特尺码图模板
+# 依据 docs/商品图出图参考/2/尺码信息4码数.jpg 与 尺码信息长图4码.jpg 定稿。
+# 由 pipeline/size_chart.py 用 Pillow 本地渲染：数字原样搬运，不经生图模型改写。
+
+canvases:
+  - { size: [750, 1000], file: "尺码图.jpg" }        # 商详第 1 张，宽 750 在 620-1290 区间
+  - { size: [1000, 1000], file: "尺码图_方图.jpg" }  # 1:1 方图
+
+fonts:
+  chinese: ["C:/Windows/Fonts/msyh.ttc", "/System/Library/Fonts/PingFang.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"]
+  chinese_bold: ["C:/Windows/Fonts/msyhbd.ttc", "/System/Library/Fonts/PingFang.ttc",
+                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"]
+  latin: ["C:/Windows/Fonts/georgia.ttf", "/System/Library/Fonts/Georgia.ttf",
+          "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"]
+  latin_bold: ["C:/Windows/Fonts/georgiab.ttf", "/System/Library/Fonts/Georgia.ttf",
+               "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"]
+
+# 模特信息固定为小美，只有「本款试穿码」随款变化；识别不到时用 trial_default
+model:
+  name: "小美"
+  height: 173
+  weight: 53
+  bust: 74
+  hip: 94
+  waist: 66
+  trial_default: "S"
+
+# 手写/打印纸面用词 → 表头规范词
+columns:
+  肩: 肩宽
+  肩宽: 肩宽
+  胸: 胸围
+  胸围: 胸围
+  袖: 袖长
+  袖长: 袖长
+  衣长: 衣长
+  腰: 腰围
+  腰围: 腰围
+  臀: 臀围
+  臀围: 臀围
+  裤长: 裤长
+  摆: 下摆围
+  下摆: 下摆围
+  下摆围: 下摆围
+  袖口: 袖口
+  脚口: 脚口
+  裤口: 脚口
+  领围: 领围
+
+# 表格展示顺序：先按这里排，规则之外的测量项按识别顺序追加在后面
+order: ["衣长", "胸围", "肩宽", "袖长", "腰围", "臀围", "裤长", "下摆围", "袖口", "脚口", "领围"]
+
+# 体重推荐列：按尺码档固定，与参考图一致，不按款推算
+weight_column: "体重"
+weight_ranges:
+  XS: "95以下"
+  S: "95-105"
+  M: "105-115"
+  L: "115-130"
+  XL: "130-145"
+  XXL: "145-160"
+
+title_latin: "MODEL"
+title_cn: "模特信息"
+select_title: "【选择尺码】"
+note: "（温馨提示：平铺测量尺寸数据可能存在 1-3cm 的误差，敬请谅解～）"
+
+colors:
+  ink: "#000000"
+  header_bg: "#000000"
+  row_alt: "#F2F2F2"
+  note: "#8A8A8A"
