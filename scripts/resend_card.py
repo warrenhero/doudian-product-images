@@ -30,6 +30,7 @@ def resolve_paths(cfg):
         cfg,
         watch_root=absolute(cfg.watch_root),
         staging_root=absolute(cfg.staging_root),
+        state_root=absolute(cfg.state_root) if getattr(cfg, "state_root", None) else None,
         reference=dataclasses.replace(cfg.reference,
                                       archive_root=absolute(cfg.reference.archive_root)),
     )
@@ -43,7 +44,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cfg = resolve_paths(load_config(Path(args.config)))
-    store = Store(cfg.staging_root / "state.db")
+    from pipeline.state_paths import DB_FILE, state_file
+    store = Store(state_file(cfg, DB_FILE))
     store.init()
     try:
         task = next((t for t in store.list_tasks()

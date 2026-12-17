@@ -93,20 +93,24 @@ def _running(mgr, monkeypatch):
 
 
 def test_tick_keeps_executor_while_retry_has_immediate_request(tmp_path, monkeypatch):
-    """立即处理的款验收后转 retrying，run_now 标记已删：调度不能抢着写停止标记。"""
+    """立即处理的款验收后转 retrying，run_now 标记已删：调度不能抢着请求停止执行器。"""
     mgr, store = _tick_setup(tmp_path, monkeypatch, "retrying")
     store.append_event("t1", "run_now", '{"version": 1}', 1.0)
     _running(mgr, monkeypatch)
+    stopped = []
+    monkeypatch.setattr(mgr, "_stop_service", lambda: stopped.append(True))
 
     mgr.tick()
 
-    assert not (tmp_path / "service_stop.flag").exists()
+    assert stopped == []
 
 
 def test_tick_stops_executor_when_no_immediate_work(tmp_path, monkeypatch):
     mgr, store = _tick_setup(tmp_path, monkeypatch, "retrying")
     _running(mgr, monkeypatch)
+    stopped = []
+    monkeypatch.setattr(mgr, "_stop_service", lambda: stopped.append(True))
 
     mgr.tick()
 
-    assert (tmp_path / "service_stop.flag").exists()
+    assert stopped == [True]

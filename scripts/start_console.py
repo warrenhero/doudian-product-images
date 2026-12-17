@@ -18,7 +18,8 @@ REPO_ROOT = ROOT.parents[1]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
-from pipeline import console_launcher  # noqa: E402
+from pipeline import console_launcher, logging_setup  # noqa: E402
+from pipeline.state_paths import CONSOLE_LOG, state_file  # noqa: E402
 from pipeline.config import load_config, resolve_paths  # noqa: E402
 from pipeline.workspace import default_root  # noqa: E402
 
@@ -30,9 +31,9 @@ def _spawn(cfg, config_path: Path) -> Path:
     python = Path(sys.executable)
     pythonw = python.with_name("pythonw.exe")
     exe = pythonw if pythonw.exists() else python
-    log = Path(cfg.staging_root) / "console.log"
+    log = state_file(cfg, CONSOLE_LOG)
     log.parent.mkdir(parents=True, exist_ok=True)
-    console_launcher.rotate_log(log)
+    logging_setup.rotate_log(log)
     flags = 0
     if os.name == "nt":
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP

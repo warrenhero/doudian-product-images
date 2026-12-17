@@ -119,8 +119,11 @@ def _check_workspace(cfg) -> dict:
     return _item("workspace", "工作区", True, "素材库就绪")
 
 
-def check(cfg, *, now: float | None = None) -> dict:
-    """返回 {ok, level, checked_at, checks}；不抛异常。"""
+def check(cfg, *, now: float | None = None, service_status: dict | None = None) -> dict:
+    """返回 {ok, level, checked_at, checks}；不抛异常。
+
+    service_status 由控制台传入进程内执行器状态；为空时回退读取旧心跳文件（独立调用场景）。
+    """
     now = time.time() if now is None else now
     checks: list[dict] = []
 
@@ -187,9 +190,11 @@ def check(cfg, *, now: float | None = None) -> dict:
 
     checks.append(_check_workspace(cfg))
 
+    service_detail = ("运行中 · 0s" if service_status.get("running")
+                      else "未运行（按需启动）") if service_status is not None else "未运行（按需启动）"
+    # 心跳文件只用于兼容旧版本执行器，新架构下不存在
     heartbeat = Path(cfg.staging_root) / "heartbeat.json"
-    service_detail = "未运行（按需启动）"
-    if heartbeat.exists():
+    if service_status is None and heartbeat.exists():
         try:
             data = json.loads(heartbeat.read_text(encoding="utf-8"))
             age = max(0, round(now - float(data.get("at", 0))))

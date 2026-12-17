@@ -115,7 +115,8 @@ def _group_lock(cfg, timeout: float = LOCK_TIMEOUT):
     用 O_CREAT|O_EXCL 建锁文件实现，Windows / macOS / Linux 行为一致。
     锁不可用（目录不可写等）时按「已拿到」处理，宁可多建也不阻塞安装。
     """
-    path = Path(getattr(cfg, "staging_root", "") or ".") / LOCK_NAME
+    from .state_paths import GROUP_LOCK_FILE, state_root
+    path = state_root(cfg) / GROUP_LOCK_FILE
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError:

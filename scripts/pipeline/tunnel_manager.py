@@ -11,12 +11,10 @@ import sys
 from pathlib import Path
 
 from .orchestrator import local_now
+from .state_paths import PUBLIC_URL_FILE, TUNNEL_LOG, TUNNEL_PID_FILE, state_root
 from .proc import no_window
 
 ROOT = Path(__file__).resolve().parents[2]
-TUNNEL_PID_FILE = "tunnel.pid"
-TUNNEL_LOG = "tunnel.log"
-PUBLIC_URL_FILE = "review_public_url.txt"
 
 # cloudflared 每次收到请求都会追加一行访问日志（形如 `[200 OK] GET /api/service ...`），
 # 它不是隧道状态，取「最后一行」当说明时会把这种噪音显示给用户。
@@ -62,7 +60,7 @@ class TunnelManager:
                  clock=local_now):
         self.cfg = cfg
         self.config_path = Path(config_path).resolve()
-        self.staging = Path(cfg.staging_root)
+        self.staging = state_root(cfg)
         self.python = python or sys.executable
         self.clock = clock
 

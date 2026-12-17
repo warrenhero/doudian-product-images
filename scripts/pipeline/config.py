@@ -10,6 +10,8 @@ import yaml
 
 # 统一控制台端口：审核看板、管理面板、服务控制都在同一个 Web 应用里。
 UNIFIED_PORT = 8765
+# config.yaml 每次保存前的备份最多保留份数（按时间保留最新的）。
+CONFIG_BACKUP_KEEP = 10
 
 
 @dataclass(frozen=True)
@@ -107,6 +109,7 @@ class Config:
     console: ConsoleConfig = ConsoleConfig()
     service: ServiceConfig = ServiceConfig()
     prompts_root: Path | None = None  # 留空时用技能自带 assets/prompts（只读默认）
+    state_root: Path | None = None    # 运行时状态目录；None 时沿用 staging_root（兼容旧配置）
 
 
 def _parse_time(text: str) -> time:
@@ -204,6 +207,9 @@ def load_config(path: Path) -> Config:
         ),
         # 提示词放在工作区（config.yaml 同级的 prompts/），首次运行由安装流程落盘
         prompts_root=Path(data.get("prompts_root") or path.resolve().parent / "prompts"),
+        state_root=(Path(data["state"]["root"])
+                    if isinstance(data.get("state"), dict) and data["state"].get("root")
+                    else None),
     )
 
 
@@ -218,6 +224,7 @@ def resolve_paths(cfg: Config, repo_root: Path) -> Config:
         cfg,
         watch_root=absolute(cfg.watch_root),
         staging_root=absolute(cfg.staging_root),
+        state_root=absolute(cfg.state_root) if cfg.state_root else None,
         prompts_root=absolute(cfg.prompts_root) if cfg.prompts_root else None,
         reference=dataclasses.replace(cfg.reference,
                                       archive_root=absolute(cfg.reference.archive_root)),
@@ -254,4 +261,17 @@ def patch_config_file(path: Path, mutate) -> Path:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+    _prune_backups(path)
     return backup
+
+
+def _prune_backups(path: Path, keep: int = CONFIG_BACKUP_KEEP) -> None:
+    """只保留最近 keep 份 .bak-* 备份，避免每次保存设置都在工作区堆积。"""
+    try:
+        backups = sorted(
+            path.parent.glob(f"{path.name}.bak-*"),
+            key=lambda item: item.stat().st_mtime, reverse=True)
+        for old in backups[max(1, keep):]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass

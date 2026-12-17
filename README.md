@@ -5,7 +5,7 @@
 验收通过后先按商详命名复制到该款的 `03_成图/`（主图/主图3x4/白底图/规格图/细节图/细节图3x4/模特尺码图/模特尺码图3x4/水洗标），任务显示“已完成·可复核”，人工复核时标为不合格的图会移出成图并局部重做。
 
 `scripts/console.py` 是唯一常驻 Web 入口（固定 8765）：队列、成品总览、逐图审核、执行器与账号设置
-都在同一个面板里；`scripts/run.py` 只做执行器，不再启动 HTTP 服务。自动处理默认关闭，可在面板里打开。
+都在同一个面板里。执行器运行在控制台进程内（后台线程），不再拉起 `run.py` 子进程，也不再用 PID/心跳/停止标记文件；`scripts/run.py` 仅保留为独立调试 CLI（不启动 HTTP）。自动处理默认关闭，可在面板里打开。
 
 设计文档：`docs/superpowers/specs/2026-12-01-商品图自动处理链路-design.md`
 
@@ -109,7 +109,7 @@
 
 ## 目录结构
 
-按 Claude Skill 标准组织：根目录放 `SKILL.md` 与两份人读文档，代码、其余文档、静态资源各归一个目录（`.tmp/` 是本地运行残留，不属于技能结构）。
+按 Claude Skill 标准组织：根目录放 `SKILL.md` 与两份人读文档，代码、其余文档、静态资源各归一个目录（运行产物落在工作区的 `.state/`，不属于技能结构）。
 
 ```
 SKILL.md                   技能入口
@@ -126,22 +126,23 @@ scripts/                   可执行入口
   ensure_group.py          首次运行创建飞书审核群（bootstrap 子进程调用）
   console_url.py           打印带口令的控制台链接（--open：已在运行就直接打开页面）
   start_console.py         双击「启动控制台」的实际入口：后台拉起控制台再开页面
-  restart_console.py       重启控制台（优雅停执行器 + 结束旧进程 + 拉起新进程）
-  watchdog.py              看门狗：控制台不响应就重新拉起
+  restart_console.py       重启控制台（全部走 HTTP：优雅停执行器 → 旧进程退出 → 拉起新进程）
   run_once.py              单次入口（自动拉起控制台）
-  run.py                   执行器入口（不再监听 HTTP）
-  review_server.py         单独审核看板（调试用，不能与常驻控制台同端口启动）
-  console.py               统一常驻控制台（唯一 Web 入口，固定 8765）
+  run.py                   独立执行器调试 CLI（不监听 HTTP；默认由控制台进程内线程运行）
+  review_server.py         兼容入口：转发到统一控制台（原单独审核看板已合并）
+  console.py               统一常驻控制台（唯一 Web 入口 + 进程内执行器，固定 8765）
   tunnel.py                公网隧道
   resend_card.py           刷新卡片链接
-  install_tasks.ps1        计划任务（AngeConsole 登录自启 + AngeWatchdog 每 2 分钟自愈）
+  install_tasks.ps1        计划任务（只注册 AngeConsole 登录自启；不再注册看门狗）
   probe_ab.py              A/B 探针
   requirements.txt         依赖清单
-  pipeline/                业务模块（settle、orchestrator、intake、classify、audit、doubao、
-                           seedream、upscale、softkey、refine、verify、layout、size_chart、
-                           staging、feishu、feishu_group、install_cli、store、health、workspace、
-                           prompts、review_dashboard、console_server、console_launcher、
-                           console_ui.html、jobs、service_manager、proc、tray）
+  pipeline/                业务模块（settle、orchestrator、deps、executor、intake、classify、
+                           audit、doubao、seedream、upscale、softkey、refine、verify、layout、
+                           size_chart、staging、feishu、feishu_group、install_cli、store、
+                           state_paths、logging_setup、sanitize、health、workspace、prompts、
+                           review_dashboard、review_routes、console_server、console_launcher、
+                           console_ui.html、review_ui.html、static/（CSS/JS）、jobs、
+                           service_manager、proc、tray）
 references/                文档
   image-rules.md           生图规格与验收口径
 assets/                    静态资源
@@ -162,14 +163,12 @@ python scripts/console.py --config D:/ange_doubao_workspace/config.yaml --host 1
                                      # 只允许本机访问
 
 python scripts/run.py --config D:/ange_doubao_workspace/config.yaml
-                                     # 单独起执行器（不启动 HTTP；控制台也可代管）
+                                     # 独立执行器调试 CLI（不启动 HTTP；不要与控制台同时跑）
 python scripts/run.py --once         # 跑一轮后退出（扫描+入队+执行一款）
-python scripts/run.py --manual       # 写 _run_now.flag，放行一次越窗处理
 python scripts/run.py --scan-only    # 只扫描入队，不执行、不收卡片
 python scripts/run.py --requeue TASK # failed 的款重新排队
 python scripts/run.py --reopen TASK  # manual_required/handed_off 重新排队
 python scripts/run.py --resume-queue # 解除连续失败暂停
-python scripts/run.py --check-heartbeat
 
 python scripts/run_once.py           # 自动建工作区 + 跑一轮（自动拉起控制台）
 python scripts/run_once.py --open-console
@@ -188,7 +187,7 @@ python scripts/run_once.py --open-console
     右上角「全部展开 / 收起」一键切换，状态存在浏览器 `localStorage`（每台机器各自记忆）。
   页面、`/api/*` 与图片都要求访问口令（`?token=` 或首次访问写入的 cookie），
   口令首次启动时生成并固定写入 `config.yaml` 的 `console.token`（同时备份到
-  `<staging>/console_token.txt`），换链接后一直有效；链接即权限，不要外传。
+  `<state>/console_token.txt`，`<state>` 默认是 `<工作区>/.state`，旧配置沿用 `staging.root`），换链接后一直有效；链接即权限，不要外传。
 - 左栏「环境与依赖」是常驻自检区：运行依赖（Pillow、numpy、opencv、PyYAML 逐项列出）、
   豆包、飞书、工作区、执行器、公网隧道各成一张折叠卡片。展开可看完整账号、安装与登录命令，
   卡片内的「一键安装 / 修复」直接运行 `scripts/install_all.py`；豆包/飞书默认只显示尾号，
@@ -202,10 +201,10 @@ python scripts/run_once.py --open-console
   sha256，扫描大批素材时不再卡顿；文件被改动（大小或修改时间变化）仍会触发新版本。
 - `ServiceManager.set_config` 在 `auto_enabled` 由关变开时清除 `_paused`：之前手动停止留下的
   暂停标记不再导致重新打开自动处理后到点不启动。
-- 执行器「未运行 · N 分钟前」是正常状态：心跳只记录最近一次运行时间，执行器按需启动，
-  环境自检不再把它当作异常；自检也不检查上品技能。
-- 执行器由控制台以独立子进程拉起；默认 **自动处理关闭**，在「系统设置」打开后才会
-  按运行窗口启动。停止默认是“当前款跑完再退出”，只有「强制停止」才立即中断。
+- 执行器「未运行」是正常状态：执行器按需启动，运行在控制台进程内的后台线程里，
+  状态直接从内存与状态库读取；环境自检不再把它当作异常，自检也不检查上品技能。
+- 默认 **自动处理关闭**，在「系统设置」打开后才会按运行窗口启动。
+  停止是“当前款跑完再退出”（单进程内线程无法强杀，强制停止同样在当前豆包调用返回后生效）。
 - 执行窗口 `19:00–08:00`（跨午夜），可在「系统设置」修改。窗口外新入队的款只排队；
   用户打回的款（飞书不合格 / 看板不合格）带 `immediate` 标记，不受窗口限制；
   控制台「立即处理」按款写入 `run_now` 事件，单款或全部未完成都可越窗优先执行。
@@ -214,15 +213,15 @@ python scripts/run_once.py --open-console
 - 生成并发：同一款内最多 3 个豆包会话并发生图；不同商品之间仍串行，一次只推进一款。
 - 控制台以 **pythonw 后台进程** 运行：双击 `启动控制台.bat` / 开机自启都不会留黑窗口，
   脚本确认 `/healthz` 起来后自动打开页面就退出，窗口可以直接关掉；
-  输出写到 `<staging>/console.log`（超过 2 MB 自动转存 `.log.1`），排查问题看这个文件。
+  输出写到 `<state>/console.log`（轮转：单文件 2 MB，保留 3 份历史），排查问题看这个文件；
+  日志与启动打印中的访问口令会被脱敏为 `***`。
 - 右下角托盘图标（`pipeline/tray.py`，控制台绑定端口成功后拉起）：双击图标用带口令的链接
   打开页面，右键可复制链接、重启控制台、退出托盘；`console.py --no-tray` 可关闭。
   忘了链接时重新双击 `启动控制台.bat` 也行——控制台已在运行就直接打开页面（退出码 2），
   不会再提示「端口被占用 / 启动失败」。
 - 登录自启：`powershell -ExecutionPolicy Bypass -File scripts/install_tasks.ps1 -Apply`
-  只注册 `AngeConsole`（登录时启动控制台）与 `AngeWatchdog`（每 2 分钟检查 8765，
-  不响应就重新拉起控制台）；不带 `-Apply` 只打印定义。旧的
-  `AngePipeline` / `AngePipelineWatchdog` 需要到任务计划程序手动删除。
+  只注册 `AngeConsole`（登录时启动控制台）；不带 `-Apply` 只打印定义。旧的
+  `AngePipeline` / `AngePipelineWatchdog` / `AngeWatchdog` 需要到任务计划程序手动删除。
 - 分类选图、尺码识别、排版、验收、飞书通知仍串行，不并发。
 - `config.yaml` 的相对路径以仓库根解析，任意工作目录执行均可。
 
@@ -304,13 +303,14 @@ Cloudflare 免费临时隧道近期常返回 429；localhost.run 带宽极低，
   `04_存档/不合格/<批次>-r<轮次>/`，同版本只重做这些图并重新归档。
 - 审核以控制台逐图审核页为准；飞书只发一条纯文本通知，不带图片预览、不带按钮。
   选择非默认版本时按选择幂等重归档到 `03_成图/`。
-- 单独启动看板：`python scripts/review_server.py`（调试用；占用 8765，不能与常驻控制台同时启动）。
+- `python scripts/review_server.py` 保留为兼容入口，转发到统一控制台（`console.py --no-tray`）。
 
 ## 配置
 
 - 工作区由 `scripts/bootstrap.py` / `scripts/run_once.py` 首次运行自动生成：
   `D:/ange_doubao_workspace/`（无 D 盘退用户目录，`ANGE_WORKSPACE` 可覆盖），
-  内含 `_商品图片模板/`、`商品素材库/_通用图/`、`_参考图库/`、`.tmp/p1b/staging/` 和 config。
+  内含 `_商品图片模板/`、`商品素材库/_通用图/`、`_参考图库/`、`.state/`（`staging/` 暂存产物 + 状态文件）和 config。
+  旧工作区的 `.tmp/p1b/staging/` 配置继续兼容；可把 `staging.root` 改为 `.state/staging` 并新增 `state.root: .state` 迁移。
 - `config.yaml`：工作区里自动生成的那份才是运行配置（`watch.root`、`staging.root`、
   `reference.archive_root` 均为工作区绝对路径）；程序目录的 `assets/config.yaml` 只作模板。
 - `config.yaml` 的 `verify` 段与 `assets/rules/verify.yaml` 必须完全一致（当前没有自动校验脚本，
@@ -318,7 +318,7 @@ Cloudflare 免费临时隧道近期常返回 429；localhost.run 带宽极低，
 - `console` / `review` 段：控制台与审核页已合并，端口固定 `8765`（配置里的 port 会被忽略）；
   `console` 控制 `enabled`、`host`、`token`、`token_required`，绑非回环地址时自动要求访问口令；
   口令留空时首次启动会生成并**写回 `console.token`**，之后固定不变（暂存目录被清也不会换新口令），
-  生成的文件仍在 `<staging>/console_token.txt` 作备份；
+  生成的文件仍在 `<state>/console_token.txt` 作备份；
   `token_required: false` 可强制关闭（不建议）。旧配置没有这一段时按默认值启用。
 - `service` 段控制执行器调度：`auto_enabled`（默认 `false`）、`run_window`（默认 `19:00–08:00`，
   缺省时回退到 `watch.run_window`）、`scan_seconds`（默认 5）。面板保存设置会写回工作区
@@ -326,7 +326,7 @@ Cloudflare 免费临时隧道近期常返回 429；localhost.run 带宽极低，
 - `feishu` 段：`identity` 默认 `bot`（机器人身份发消息）；写 `user` 用用户身份，
   旧版 lark-cli 不支持 `--as` 时显式留空；`callbacks` 默认 `true`，执行器启动时自动探测
   `card.action.trigger` 订阅：探测成功卡片带按钮，飞书应用没订阅时自动降级为纯通知、
-  审核走控制台（不需要客户改任何配置），探测结果落在 `<staging>/lark_callbacks.enabled`。
+  审核走控制台（不需要客户改任何配置），探测结果落在 `<state>/lark_callbacks.enabled`。
 - `review.tunnel_enabled`（默认 `false`，需要开机自动拉起时设为 `true`）；
   `review.tunnel_provider` 默认 `tunnelmole`，可选 `serveo` / `pinggy` / `cloudflare` / `localhostrun`。
   临时隧道每次重启都会换地址；需要固定链接就在控制台「系统设置 → 公网隧道 → 固定域名」
@@ -344,14 +344,28 @@ Cloudflare 免费临时隧道近期常返回 429；localhost.run 带宽极低，
 
 ## 自检
 
-技能目录当前未带测试套件，改动后至少做编译检查并用小批量实跑：
+技能目录带自动化测试（`scripts/tests/`，pytest），改动后至少跑全量测试并用小批量实跑：
 
 ```powershell
-python -m compileall -q scripts
+cd scripts && python -m pytest tests -q
 python scripts/run_once.py --max-tasks 1
 ```
 
 ## 版本变更记录
+
+### 未发布（单进程与工程化整改）
+
+- 执行器并入控制台进程（`pipeline/executor.py` + 进程内 `ServiceManager`）：去掉 `run.py` 子进程、
+  PID/心跳/停止标记文件与外部看门狗计划任务；`restart_console.py` 全部走 HTTP 接口优雅重启。
+- 口令脱敏（`pipeline/sanitize.py`）：控制台日志与启动打印中的 `token`/审核路径一律替换为 `***`。
+- 删除重复的审核服务实现，`review_server.py` 改为转发统一控制台的兼容入口；
+  `config.yaml` 备份只保留最近 10 份。
+- 拆分大文件：`review_routes.py`、`deps.py`、`executor.py`，控制台与审核页的 CSS/JS 抽到
+  `pipeline/static/`，HTML 仅保留页面骨架。
+- 选图与逐图版本选择结果落 `selections` 表（查询优先读表，事件流水保留作审计并兼容旧库回退）。
+- 统一日志（`logging_setup.py`，2 MB × 3 轮转并脱敏）与状态目录（`state_paths.py`）：
+  新工作区默认 `.state/`（状态文件）与 `.state/staging/`（暂存产物），配置 `state.root` 可覆盖，
+  旧配置继续沿用 `staging.root`。
 
 ### v1.5.7（2026-12-12）
 

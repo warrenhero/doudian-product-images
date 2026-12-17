@@ -115,8 +115,39 @@ def _check_node():
             "detail": detail, "hint": "" if npx else "缺 npx，公网隧道不可用"}
 
 
+def _console_service(staging: Path):
+    """执行器运行在控制台进程内：优先查询控制台 HTTP 接口获取实时状态。"""
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    base = "http://127.0.0.1:8765"
+    try:
+        with opener.open(f"{base}/healthz", timeout=1.5) as resp:
+            if resp.status != 200:
+                return None
+    except Exception:
+        return None
+    token = ""
+    try:
+        token = (staging / "console_token.txt").read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    url = f"{base}/api/service" + (f"?token={token}" if token else "")
+    try:
+        with opener.open(url, timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+    except Exception:
+        return {"running": True, "heartbeat_age_seconds": 0, "queue": None, "current": None}
+    running = bool(data.get("running"))
+    return {"running": running, "heartbeat_age_seconds": 0 if running else None,
+            "queue": data.get("queue"), "current": data.get("current") or ""}
+
+
 def _service(staging):
-    path = staging / "heartbeat.json"
+    live = _console_service(Path(staging))
+    if live is not None:
+        return live
+    # 兼容旧版本留下的心跳文件（新版执行器在控制台进程内，不再写心跳）
+    path = Path(staging) / "heartbeat.json"
     if not path.exists():
         return {"running": False, "heartbeat_age_seconds": None, "queue": None, "current": None}
     try:
@@ -126,6 +157,19 @@ def _service(staging):
         return {"running": False, "heartbeat_age_seconds": None, "queue": None, "current": None}
     return {"running": age <= 120, "heartbeat_age_seconds": age,
             "queue": data.get("queue"), "current": data.get("current") or ""}
+
+
+def _state_dir(result) -> Path:
+    """按工作区 config.yaml 解析状态目录；旧配置没有 state.root 时沿用旧 staging 目录。"""
+    if result.config_path:
+        try:
+            from pipeline.config import load_config, resolve_paths
+            from pipeline.state_paths import state_root
+            cfg = resolve_paths(load_config(Path(result.config_path)), workspace.SKILL_ROOT)
+            return state_root(cfg)
+        except Exception:
+            pass
+    return result.root / workspace.STATE_SUBDIR
 
 
 def inspect(root=None, *, install=True):
@@ -148,7 +192,7 @@ def inspect(root=None, *, install=True):
         "created": result.created,
         "notes": result.notes,
         "checks": checks,
-        "service": _service(result.root / workspace.STAGING_SUBDIR),
+        "service": _service(_state_dir(result)),
     }
     return payload
 
@@ -165,9 +209,9 @@ def _print_human(payload):
         print(f"- {note}")
     svc = payload["service"]
     if svc["heartbeat_age_seconds"] is None:
-        print("服务：无心跳（按需 run_once 或常驻 run.py）")
+        print("服务：控制台未运行（双击「启动控制台.bat」或运行 python scripts/console.py）")
     else:
-        print(f"服务：心跳 {svc['heartbeat_age_seconds']} 秒前，队列 {svc['queue']}，"
+        print(f"服务：执行器运行中，队列 {svc['queue']}，"
               f"当前 {svc['current'] or '空闲'}")
     print("环境就绪。" if payload["ok"] else "环境未就绪，按上面的提示处理后重跑。")
 

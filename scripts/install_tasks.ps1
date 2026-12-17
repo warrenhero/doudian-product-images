@@ -1,17 +1,16 @@
 ﻿<#
 .SYNOPSIS
-    注册商品图控制台的两个计划任务：AngeConsole（登录自启）与 AngeWatchdog（每 2 分钟自愈）。
+    注册商品图控制台的登录自启计划任务：AngeConsole。
 
 .DESCRIPTION
-    注册两个计划任务：
-      AngeConsole  —— 登录时启动 scripts\console.py（Web 控制台，固定端口 8765）
-      AngeWatchdog —— 每 2 分钟检查一次 8765 是否响应，不响应就重新拉起控制台
+    只注册一个计划任务：
+      AngeConsole  —— 登录时启动 scripts\console.py（单进程：Web 控制台 + 进程内执行器，固定端口 8765）
 
-    控制台负责按需拉起执行器；默认自动处理关闭，登录启动控制台不代表开始跑图。
-    看门狗只保证控制台进程活着，不碰执行器与业务状态。
+    控制台进程内由 ServiceManager 按需启停执行器；默认自动处理关闭，登录启动控制台不代表开始跑图。
+    任务本身带失败自动重启设置，不再额外注册外部看门狗。
 
-    旧版 AngePipeline / AngePipelineWatchdog 不会被本脚本自动删除，请在任务计划程序
-    中手动确认并删除，避免与统一控制台重复启动。
+    旧版 AngePipeline / AngePipelineWatchdog / AngeWatchdog 不会被本脚本自动删除，
+    请在任务计划程序中手动确认并删除，避免与统一控制台重复启动。
 
     默认是 dry run：只打印将要注册的任务定义，不注册、不删除、不启动任何东西。
     真正执行必须显式传入 -Apply。
@@ -44,9 +43,7 @@ $ErrorActionPreference = 'Stop'
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot          # 程序根目录（本目录）
 $ConsoleScript = Join-Path $ProjectRoot 'scripts\console.py'
-$WatchdogScript = Join-Path $ProjectRoot 'scripts\watchdog.py'
 $TaskName = 'AngeConsole'
-$WatchdogTaskName = 'AngeWatchdog'
 
 if (-not $Workspace) {
     if ($env:ANGE_WORKSPACE) { $Workspace = $env:ANGE_WORKSPACE }
@@ -82,18 +79,6 @@ $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 $description = '商品图统一控制台：登录时启动 Web 服务（默认不自动处理）'
 
-# 看门狗同样用 pythonw，每 2 分钟检查不会闪黑窗。
-$watchExe = $consoleExe
-$watchAction = New-ScheduledTaskAction -Execute $watchExe `
-    -Argument "`"$WatchdogScript`" --config `"$ConfigPath`"" -WorkingDirectory $ProjectRoot
-$watchTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
-    -RepetitionInterval (New-TimeSpan -Minutes 2) `
-    -RepetitionDuration (New-TimeSpan -Days 3650)
-$watchSettings = New-ScheduledTaskSettingsSet `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew `
-    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-$watchDescription = '商品图控制台看门狗：每 2 分钟检查 8765，不响应就重新拉起'
-
 if (-not (Test-Path $ConfigPath)) {
     Write-Host "工作区配置不存在：$ConfigPath"
     if ($Apply) { throw '请先运行 python scripts\bootstrap.py 生成工作区，再注册计划任务。' }
@@ -104,12 +89,8 @@ Write-Host ("  {0}" -f $TaskName)
 Write-Host ("    执行: {0} {1}" -f $action.Execute, $action.Arguments)
 Write-Host ("    工作目录: {0}" -f $action.WorkingDirectory)
 Write-Host ("    说明: {0}" -f $description)
-Write-Host ("  {0}" -f $WatchdogTaskName)
-Write-Host ("    执行: {0} {1}" -f $watchAction.Execute, $watchAction.Arguments)
-Write-Host ("    频率: 每 2 分钟")
-Write-Host ("    说明: {0}" -f $watchDescription)
 
-foreach ($legacy in @('AngePipeline', 'AngePipelineWatchdog')) {
+foreach ($legacy in @('AngePipeline', 'AngePipelineWatchdog', 'AngeWatchdog')) {
     if (Get-ScheduledTask -TaskName $legacy -ErrorAction SilentlyContinue) {
         Write-Host ("  注意: 发现旧任务 {0}，请手动删除，避免与统一控制台重复启动。" -f $legacy)
     }
@@ -194,21 +175,12 @@ if (-not $Apply) {
 if ($PSCmdlet.ShouldProcess($TaskName, 'Register-ScheduledTask')) {
     $consoleOk = Register-AngeTask -Name $TaskName -Exe $Python `
         -Arguments "`"$ConsoleScript`" --config `"$ConfigPath`"" -Description $description
-    $watchOk = Register-AngeTask -Name $WatchdogTaskName -Exe $watchExe `
-        -Arguments "`"$WatchdogScript`" --config `"$ConfigPath`"" `
-        -Description $watchDescription -Repeating
 
-    if (-not $consoleOk -or -not $watchOk) {
+    if (-not $consoleOk) {
         Write-Host '[i] 计划任务需要管理员权限；改用当前用户开机自启，效果相同。'
-        $runOk = $true
-        if (-not $consoleOk) {
-            $runOk = (Add-RunEntry $TaskName ("`"{0}`" `"{1}`" --config `"{2}`"" -f $consoleExe, $ConsoleScript, $ConfigPath)) -and $runOk
-        }
-        if (-not $watchOk) {
-            $runOk = (Add-RunEntry $WatchdogTaskName ("`"{0}`" `"{1}`" --config `"{2}`" --loop 120" -f $watchExe, $WatchdogScript, $ConfigPath)) -and $runOk
-        }
+        $runOk = Add-RunEntry $TaskName ("`"{0}`" `"{1}`" --config `"{2}`"" -f $consoleExe, $ConsoleScript, $ConfigPath)
         if ($runOk) {
-            Write-Host '已启用当前用户开机自启：登录后自动启动控制台，看门狗常驻每 2 分钟自检。'
+            Write-Host '已启用当前用户开机自启：登录后自动启动控制台。'
         } else {
             Write-Host '[!] 开机自启也写入失败，只能手动双击「启动控制台.bat」。'
         }

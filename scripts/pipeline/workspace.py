@@ -24,7 +24,8 @@ TEMPLATE_DIR = "_商品图片模板"
 LIBRARY_DIR = "商品素材库"
 REFERENCE_DIR = "_参考图库"
 VENV_DIR = ".venv"
-STAGING_SUBDIR = Path(".tmp") / "p1b" / "staging"
+STAGING_SUBDIR = Path(".state") / "staging"
+STATE_SUBDIR = Path(".state")
 REQUIREMENTS = SKILL_ROOT / "scripts" / "requirements.txt"
 # 依次尝试的 pip 源：环境变量优先，然后是常用国内镜像，最后官方源
 PIP_INDEXES = (
@@ -96,8 +97,9 @@ def _copy_tree(src: Path, dst: Path, result: BootstrapResult) -> None:
         result.copied.append(str(target.relative_to(result.root)))
 
 
-def _patch_config_text(text: str, library: str, staging: str, reference: str) -> str:
-    """没有 PyYAML 时按模板文本替换三个路径，保证首装能生成 config。"""
+def _patch_config_text(text: str, library: str, staging: str, reference: str,
+                       state: str = "") -> str:
+    """没有 PyYAML 时按模板文本替换路径，保证首装能生成 config。"""
     def quote(value: str) -> str:
         return f'"{Path(value).as_posix()}"'
 
@@ -105,6 +107,9 @@ def _patch_config_text(text: str, library: str, staging: str, reference: str) ->
                   lambda m: m.group(1) + quote(library), text, count=1)
     text = re.sub(r'(?m)^(staging:\s*\{root:\s*)"[^"]*"',
                   lambda m: m.group(1) + quote(staging), text, count=1)
+    if state:
+        text = re.sub(r'(?m)^(state:\s*\{root:\s*)"[^"]*"',
+                      lambda m: m.group(1) + quote(state), text, count=1)
     return re.sub(r'(archive_root:\s*)"[^"]*"',
                   lambda m: m.group(1) + quote(reference), text, count=1)
 
@@ -121,13 +126,14 @@ def _write_config(root: Path, result: BootstrapResult) -> Path:
     template = SKILL_ROOT / "assets" / "config.yaml"
     library = str(root / LIBRARY_DIR)
     staging = str(root / STAGING_SUBDIR)
+    state = str(root / STATE_SUBDIR)
     reference = str(root / REFERENCE_DIR)
     try:
         import yaml
     except ImportError:
         try:
             text = _patch_config_text(template.read_text(encoding="utf-8"),
-                                      library, staging, reference)
+                                      library, staging, reference, state)
             path.write_text(text, encoding="utf-8", newline="\n")
         except OSError as exc:
             raise RuntimeError(f"生成 config.yaml 失败：{exc}") from exc
@@ -135,6 +141,7 @@ def _write_config(root: Path, result: BootstrapResult) -> Path:
         data = yaml.safe_load(template.read_text(encoding="utf-8"))
         data["watch"]["root"] = library
         data["staging"]["root"] = staging
+        data.setdefault("state", {})["root"] = state
         data["reference"]["archive_root"] = reference
         path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
                         encoding="utf-8", newline="\n")
@@ -272,7 +279,7 @@ def ensure_workspace(root: Path | None = None, *, install_deps: bool = True) -> 
     result.first_run = not root.exists()
     root.mkdir(parents=True, exist_ok=True)
 
-    for sub in (TEMPLATE_DIR, LIBRARY_DIR, REFERENCE_DIR, STAGING_SUBDIR):
+    for sub in (TEMPLATE_DIR, LIBRARY_DIR, REFERENCE_DIR, STAGING_SUBDIR, STATE_SUBDIR):
         path = root / sub
         if not path.exists():
             path.mkdir(parents=True, exist_ok=True)

@@ -36,25 +36,33 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import console_launcher, envcheck, progress as progress_file, state
+from .sanitize import redact
 from . import doubao_sessions
 from . import prompts as prompt_store
 from .proc import resolve_cli
 from .config import UNIFIED_PORT, load_config, patch_config_file, resolve_paths
-from .callbacks import CardAction
 from .jobs import JobManager
 from .orchestrator import (Orchestrator, QUEUE_TASK_ID, build_deps, local_now,
                            task_id_of)
-from .review_dashboard import (_thumbnail as _review_thumbnail,
-                               build_manifest, create_review_token, media_path,
-                               reason_stats, resolve_token)
+from .review_routes import ReviewRoutesMixin, STATUS_LABELS, _wall_time
+from .review_dashboard import _thumbnail as _review_thumbnail, reason_stats
 from .service_manager import ServiceManager
+from .state_paths import state_root
 from .settle import input_root, iter_products, snapshot
 from .store import Store
 from .tunnel_manager import TunnelManager
 
 ROOT = Path(__file__).resolve().parents[2]
 CONSOLE_HTML = Path(__file__).with_name("console_ui.html")
-REVIEW_HTML = Path(__file__).with_name("review_ui.html")
+STATIC_DIR = Path(__file__).with_name("static")
+STATIC_FILES = {
+    "console.css": "text/css; charset=utf-8",
+    "console.js": "application/javascript; charset=utf-8",
+    "review.css": "text/css; charset=utf-8",
+    "review.js": "application/javascript; charset=utf-8",
+}
+# 审核页链接自带一次性 token，不依赖控制台口令；其静态资源免控制台鉴权
+PUBLIC_STATIC = {"review.css", "review.js"}
 HEARTBEAT_FILE = "heartbeat.json"
 COOKIE_NAME = "ange_console"
 MAX_BODY = 64 * 1024
@@ -80,20 +88,7 @@ GROUP_LABELS = [
     ("history", "历史", {state.HISTORY}),
 ]
 GROUP_OF = {member: key for key, _, members in GROUP_LABELS for member in members}
-STATUS_LABELS = {
-    state.DISCOVERED: "待入库", state.SEALING: "封包", state.QUEUED: "排队中",
-    state.SELECTING: "识别选图", state.REFINING: "生成中", state.LAYING_OUT: "排版",
-    state.VERIFYING: "验收", state.AWAITING_REVIEW: "待审核", state.REMINDED: "已提醒",
-    state.APPROVED: "已通过", state.ARCHIVING: "归档中", state.ARCHIVED: "已完成",
-    state.RETRYING: "重试中", state.FAILED: "失败", state.MANUAL_REQUIRED: "需人工",
-    state.HANDED_OFF: "已转人工", state.EXPIRED: "已过期", state.HISTORY: "历史",
-}
 RETRYABLE = {state.FAILED, state.MANUAL_REQUIRED, state.HANDED_OFF}
-
-
-def _wall_time(ts: float) -> float:
-    """把 local_now 口径的入库时间转回真实 epoch，供前端按本地时区显示。"""
-    return float(ts) + time.timezone
 
 
 def _flatten_to_rgb(img):
@@ -198,7 +193,7 @@ class _ExclusiveHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
 
-class ConsoleServer:
+class ConsoleServer(ReviewRoutesMixin):
     """面板 HTTP 服务；每个请求自建 Store/Orchestrator，避免跨线程使用 sqlite 连接。"""
 
     def __init__(self, cfg, db_path: Path, deps, *, host: str | None = None,
@@ -216,7 +211,7 @@ class ConsoleServer:
         self.require_token = console_launcher.token_required(cfg)
         self.token = (console_launcher.console_token(cfg)
                       if self.require_token else "")
-        self.service = (ServiceManager(cfg, self.config_path, clock=self.clock)
+        self.service = (ServiceManager(cfg, self.config_path, clock=self.clock, deps=deps)
                         if self.config_path is not None else None)
         self.tunnel = (TunnelManager(cfg, self.config_path, clock=self.clock)
                        if self.config_path is not None else None)
@@ -246,7 +241,7 @@ class ConsoleServer:
             # 已有安装升级上来时，登录早于本次修复；启动时补建一次审核群。
             threading.Thread(target=self._auto_create_group, name="ensure-group",
                              daemon=True).start()
-        sys.stderr.write(f"统一控制台已启动：{console_launcher.access_url(self.cfg)}\n")
+        sys.stderr.write(f"统一控制台已启动：{redact(console_launcher.access_url(self.cfg))}\n")
         if on_ready is not None:
             try:
                 on_ready()
@@ -277,12 +272,19 @@ class ConsoleServer:
         except Exception as exc:
             sys.stderr.write(f"建群后应用配置失败：{exc!r}\n")
 
+    def request_shutdown(self) -> None:
+        """供重启接口调用：让 HTTP 服务循环退出，随后 console.py 会清理资源退出进程。"""
+        if self.httpd is not None:
+            try:
+                self.httpd.shutdown()
+            except Exception:
+                pass
+
     def shutdown(self) -> None:
         if self._closed:
             return
         self._closed = True
-        # 只有成功 bind 的本实例才拥有服务/隧道进程；端口被占时另一个实例在跑，
-        # 不能在这里停掉共享的 service.pid / tunnel.pid。
+        # 只有成功 bind 的本实例才拥有服务/隧道；端口被占时另一个实例在跑。
         owned = self.httpd is not None
         if owned:
             try:
@@ -315,8 +317,7 @@ class ConsoleServer:
 
     def _orchestrator(self, store: Store) -> Orchestrator:
         return Orchestrator(self.cfg, store, self.deps, rules_fp=self.rules_fp,
-                            clock=self.clock,
-                            run_now_flag=Path(self.cfg.staging_root) / "_run_now.flag")
+                            clock=self.clock)
 
     def _thumb(self, path: Path, width: int) -> tuple[bytes, str] | None:
         """按宽度生成 JPEG 缩略图；内存 LRU 缓存，避免页面直接拉原图。"""
@@ -402,7 +403,8 @@ class ConsoleServer:
         now = self.clock()
         with self._health_lock:
             if force or self._health_cache is None or now - self._health_at >= 60:
-                self._health_cache = envcheck.check(self.cfg, now=now)
+                svc = self.service.status() if self.service is not None else None
+                self._health_cache = envcheck.check(self.cfg, now=now, service_status=svc)
                 self._health_at = now
             return self._health_cache
 
@@ -425,7 +427,7 @@ class ConsoleServer:
         service = (self.service.status() if self.service is not None
                    else _service(self.cfg.staging_root, self.clock()))
         # 进度文件可能是崩溃残留：只有对应任务仍在运行态时才返回
-        running = progress_file.read_progress(self.cfg.staging_root)
+        running = progress_file.read_progress(state_root(self.cfg))
         if running is not None:
             task = next((t for t in tasks if t.task_id == running.get("task_id")), None)
             if task is None or task.status not in state.RUNNING:
@@ -455,7 +457,7 @@ class ConsoleServer:
         看不到。刷新按钮走这里，让「刚放进去的款」马上出现在队列里。
         仍在复制的文件夹按 settle_seconds 判为未落定，只报数量，不登记。
         """
-        from run import EXCLUDE_EXT, Watcher  # 复用执行器的落定规则（含有效图校验），一次性扫描
+        from .executor import EXCLUDE_EXT, Watcher  # 复用执行器的落定规则（含有效图校验），一次性扫描
         root = Path(self.cfg.watch_root)
         layout = getattr(self.cfg, "watch_layout", "dated")
         now = self.clock()
@@ -612,7 +614,7 @@ class ConsoleServer:
             statuses = {t.task_id: t.status for t in store.list_tasks()}
         finally:
             store.close()
-        items = doubao_sessions.summary(self.cfg.staging_root, statuses)
+        items = doubao_sessions.summary(state_root(self.cfg), statuses)
         for item in items:
             item["status_label"] = STATUS_LABELS.get(item["status"], item["status"] or "已下线")
             item["active"] = item["status"] in doubao_sessions.ACTIVE
@@ -628,7 +630,7 @@ class ConsoleServer:
         finally:
             store.close()
         if body.get("all"):
-            data = doubao_sessions.load(self.cfg.staging_root)
+            data = doubao_sessions.load(state_root(self.cfg))
             task_ids = [tid for tid in data
                         if statuses.get(tid, "") not in doubao_sessions.ACTIVE]
         else:
@@ -638,7 +640,7 @@ class ConsoleServer:
             if statuses.get(task_id) in doubao_sessions.ACTIVE:
                 raise ValueError("这款正在处理，结束后再清理")
             task_ids = [task_id]
-        result = doubao_sessions.delete(self.cfg.staging_root, task_ids)
+        result = doubao_sessions.delete(state_root(self.cfg), task_ids)
         return {**result, **self.doubao_session_state()}
 
     def _ensure_service(self) -> dict:
@@ -940,199 +942,6 @@ class ConsoleServer:
         return {"ok": True, "job_id": job_id,
                 "command": f'python "{script}" --root "{workspace_root}"'}
 
-    # ---------------------------------------------------------- 逐图审核路由
-
-    def review_page(self, token: str) -> tuple[bytes | None, str]:
-        store = self._store()
-        try:
-            task, _payload, error = resolve_token(store, token)
-        finally:
-            store.close()
-        if task is None:
-            return None, error
-        return REVIEW_HTML.read_bytes(), ""
-
-    def review_manifest(self, token: str) -> tuple[dict | None, str]:
-        store = self._store()
-        try:
-            task, payload, error = resolve_token(store, token)
-            if task is None:
-                return None, error
-            return build_manifest(self.cfg, store, task, payload), ""
-        finally:
-            store.close()
-
-    def review_media(self, token: str, kind: str, name: str) -> Path | None:
-        store = self._store()
-        try:
-            task, _payload, _error = resolve_token(store, token)
-        finally:
-            store.close()
-        if task is None:
-            return None
-        path = media_path(self.cfg, task, kind, name)
-        return path if path is not None and path.is_file() else None
-
-    def review_submit(self, token: str, body: dict) -> tuple[int, dict]:
-        from .callbacks import CardAction
-
-        store = self._store()
-        try:
-            task, payload, error = resolve_token(store, token)
-            if task is None:
-                return (410 if error == "expired" else 404,
-                        {"error": "链接已过期" if error == "expired" else "链接无效"})
-            if (task.status not in (state.AWAITING_REVIEW, state.REMINDED, state.ARCHIVED)
-                    or task.review_round != payload.get("round")
-                    or store.get_decision(task.task_id, task.version,
-                                          review_round=int(payload.get("round") or 0))
-                    is not None):
-                return 409, {"error": "本轮已处理或已过期，请使用最新卡片"}
-            action_name = str(body.get("action") or "")
-            if action_name == "approve":
-                selections = body.get("selections")
-                if not isinstance(selections, dict) or not selections:
-                    return 400, {"error": "请至少为一张图选择版本后再提交"}
-                action = CardAction(task.task_id, task.version, "approve_selected",
-                                    "dashboard", time.time(),
-                                    {"selections": selections},
-                                    int(payload["round"]))
-            elif action_name == "reject":
-                rejections = body.get("rejections")
-                if not isinstance(rejections, dict) or not rejections:
-                    return 400, {"error": "请至少标出一张不合格的图"}
-                action = CardAction(task.task_id, task.version, "reject_items",
-                                    "dashboard", time.time(),
-                                    {"rejections": rejections,
-                                     "selections": body.get("selections") or {}},
-                                    int(payload["round"]))
-            else:
-                return 400, {"error": "未知动作"}
-            orch = Orchestrator(self.cfg, store, self.deps)
-            result = orch.handle_card_action(action)
-            if result in ("accepted", "form_opened"):
-                if action_name == "reject":
-                    # 打回后要有人跑，执行器没在跑就顺手启动，否则任务停在排队里
-                    self._ensure_service()
-                return 200, {"ok": True, "result": result}
-            if result == "already_decided":
-                return 409, {"error": "本轮已经提交过，请勿重复操作"}
-            return 409, {"error": "操作未生效（页面可能已过期）"}
-        finally:
-            store.close()
-
-    def reviews(self, day: str = "") -> dict:
-        """审核看板：默认列最近 24 小时动过的款，也可以按本地日期翻历史批次。
-
-        只列本轮还没决策的款；之前发出去的审核链接不受时间窗口影响，仍然可以直接打开。
-        """
-        now = self.clock()
-        start, end = _review_window(now, day)
-        store = self._store()
-        try:
-            items: list[dict] = []
-            days: dict[str, int] = {}
-            for task in store.list_tasks():
-                if task.staging_only:
-                    continue
-                if task.status not in (state.AWAITING_REVIEW, state.REMINDED,
-                                       state.ARCHIVED):
-                    continue
-                if store.get_decision(task.task_id, task.version,
-                                      review_round=task.review_round) is not None:
-                    continue
-                # 待决策款按本地日期归档，作为历史批次下拉的候选项
-                day_key = time.strftime("%Y-%m-%d", time.localtime(
-                    _wall_time(task.updated_at)))
-                days[day_key] = days.get(day_key, 0) + 1
-                if not start <= task.updated_at < end:
-                    continue
-                token = create_review_token(store, task, task.review_round,
-                                            self.cfg.review.token_hours)
-                items.append({
-                    "task_id": task.task_id,
-                    "product": task.product,
-                    "status": task.status,
-                    "status_label": ("已完成·可复核" if task.status == state.ARCHIVED
-                                     else STATUS_LABELS.get(task.status, task.status)),
-                    "auto_archived": task.status == state.ARCHIVED,
-                    # 自动重跑用尽仍未通过：才给「继续重跑 / 人工接手」入口
-                    "pending": task.status == state.AWAITING_REVIEW and _is_blocked(store, task),
-                    "version": task.version,
-                    "round": task.review_round,
-                    "updated_at": _wall_time(task.updated_at),
-                    "url": f"/r/{token}" if token else "",
-                })
-        finally:
-            store.close()
-        items.sort(key=lambda item: (-item["updated_at"], item["product"]))
-        return {
-            "items": items,
-            "scope": {"day": day, "start": _wall_time(start), "end": _wall_time(end)},
-            "days": [{"date": key, "count": count}
-                     for key, count in sorted(days.items(), reverse=True)],
-        }
-
-    def review_decision(self, task_id: str, action: str) -> dict:
-        """控制台入口，对应待处理卡的两个按钮：继续重跑（retry）/ 人工接手（manual）。
-
-        走与飞书卡片同一条决策通道（先点生效、按轮次去重），不会重复执行。
-        """
-        if action not in ("retry", "manual"):
-            raise ValueError(f"未知动作：{action}")
-        store = self._store()
-        try:
-            task = store.get_task(task_id)
-            if task is None:
-                raise KeyError("任务不存在")
-            if task.status not in (state.AWAITING_REVIEW, state.REMINDED):
-                raise ValueError(f"当前状态不能执行该操作：{STATUS_LABELS.get(task.status, task.status)}")
-            if store.get_decision(task.task_id, task.version,
-                                  review_round=task.review_round) is not None:
-                raise ValueError("本轮已经处理过，请勿重复操作")
-            if not _is_blocked(store, task):
-                # 这两个按钮只对应「自动重跑用尽」的款；验收已通过的款重跑会白做合格的图
-                raise ValueError("这款没有被阻塞，不需要继续重跑或人工接手")
-            operator = "console"
-            card = CardAction(task.task_id, task.version, action, operator, self.clock(),
-                              None, task.review_round)
-            result = self._orchestrator(store).handle_card_action(card)
-            if result != "accepted":
-                raise ValueError("操作未生效（页面可能已过期）")
-            if action == "retry":
-                self._ensure_service()  # 重跑要有人跑：执行器没在跑就顺手启动
-        finally:
-            store.close()
-        return {"ok": True}
-
-
-def _review_window(now: float, day: str = "") -> tuple[float, float]:
-    """审核列表的时间窗口（local_now 口径）。
-
-    默认最近 24 小时；给了 YYYY-MM-DD 就取那一天（本地自然日）。
-    """
-    if not day:
-        return now - 24 * 3600, now
-    try:
-        start = datetime.strptime(day, "%Y-%m-%d").timestamp() - time.timezone
-    except ValueError as exc:
-        raise ValueError(f"日期格式应为 YYYY-MM-DD：{day}") from exc
-    return start, start + 24 * 3600
-
-
-def _is_blocked(store: Store, task) -> bool:
-    """本版本是否停在「自动重跑用尽仍未通过」（待处理卡对应的那一步）。"""
-    for event in reversed(store.list_events(task.task_id)):
-        if event.kind == "retry_reset":
-            return False  # 之后又点过「继续重跑」，不再是待处理
-        if event.kind == "blocked":
-            try:
-                return json.loads(event.payload or "{}").get("version") == task.version
-            except ValueError:
-                return False
-    return False
-
-
 def _token_match(given: str, expected: str) -> bool:
     try:
         return bool(expected) and hmac.compare_digest(given, expected)
@@ -1164,7 +973,7 @@ def _handler(server: ConsoleServer):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args) -> None:
-            sys.stderr.write(f"[console] {fmt % args}\n")
+            sys.stderr.write(f"[console] {redact(fmt % args)}\n")
 
         def _send(self, code: int, body: bytes, content_type: str,
                   cache: str = "no-store", extra: dict | None = None) -> None:
@@ -1296,6 +1105,16 @@ def _handler(server: ConsoleServer):
             self._send(200, body, ctype, "private, max-age=300",
                        {"Content-Disposition": f"inline; filename*=UTF-8''{quote(file.name, safe='')}"})
 
+        def _static(self, path: str) -> None:
+            name = path[len("/static/"):]
+            static_file = STATIC_DIR / name
+            if ("/" in name or "\\" in name or name not in STATIC_FILES
+                    or not static_file.is_file()):
+                self._send(404, b"not found", "text/plain; charset=utf-8")
+                return
+            self._send(200, static_file.read_bytes(), STATIC_FILES[name],
+                       "private, max-age=60")
+
         def _service(self):
             if server.service is None:
                 self._json(503, {"error": "服务管理未启用（启动时需提供 --config）"})
@@ -1309,6 +1128,10 @@ def _handler(server: ConsoleServer):
             if path == "/healthz":
                 self._send(200, b"ok", "text/plain; charset=utf-8")
                 return
+            if (path.startswith("/static/")
+                    and path[len("/static/"):] in PUBLIC_STATIC):
+                self._static(path)
+                return
             if path.startswith(("/r/", "/api/r/")) or path.startswith("/media/"):
                 try:
                     self._review_get(path, query)
@@ -1319,6 +1142,9 @@ def _handler(server: ConsoleServer):
                 self._deny()
                 return
             try:
+                if path.startswith("/static/"):
+                    self._static(path)
+                    return
                 if path in ("/", "/index.html"):
                     extra = None
                     if server.token:
@@ -1430,6 +1256,12 @@ def _handler(server: ConsoleServer):
                 self._deny()
                 return
             try:
+                if path == "/api/console/shutdown":
+                    # 供重启脚本使用：先应答再异步关闭服务，由 console.py 退出进程。
+                    self._json(200, {"ok": True})
+                    threading.Thread(target=server.request_shutdown,
+                                     name="console-shutdown", daemon=True).start()
+                    return
                 if path == "/api/tasks/run-all":
                     self._json(200, server.run_all_unfinished())
                     return

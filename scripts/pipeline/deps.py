@@ -1,0 +1,332 @@
+"""编排器外部依赖：Deps 签名、真实实现 build_deps，以及豆包调用辅助。
+
+从 orchestrator.py 拆出，避免编排核心文件继续膨胀；orchestrator 仍重导出这些名字，
+既有 `from pipeline.orchestrator import build_deps/Deps` 写法保持有效。
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from pipeline import (audit, classify, feishu, intake, layout, refine, size_chart,
+                      staging, verify)
+from pipeline import prompts as prompt_store
+from pipeline.config import Config
+from pipeline.doubao import (DailyLimit, DailyLimitReached, _default_exec, command,
+                             is_occupied, is_quota_exhausted, run_task)
+from pipeline.refine import RefineResult
+from pipeline.rules import load_rule
+from pipeline.select import Selection, render_prompt
+from pipeline.settle import input_root
+from pipeline.state_paths import DAILY_LIMIT_FILE as _STATE_DAILY_LIMIT_FILE, state_file
+from pipeline.verify import Verdict
+
+ROOT = Path(__file__).resolve().parents[2]
+OCCUPIED_ATTEMPTS = 3
+OCCUPIED_WAIT_SECONDS = 10
+DAILY_LIMIT_FILE = "daily_limit.json"  # 豆包每日出图计数，落在 staging.root 下
+
+
+def batch_of(version: int) -> str:
+    """批次号：<YYYYMMDD>-<两位版本号>。"""
+    return f"{datetime.now():%Y%m%d}-{version:02d}"
+
+
+def product_key(product_dir: Path) -> Path:
+    """暂存目录的款键 <日期>/<款名>（spec §5.4），用于 staging、_work、_select 三处。"""
+    product_dir = Path(product_dir)
+    return Path(product_dir.parent.name) / product_dir.name
+
+
+class DoubaoOccupied(RuntimeError):
+    """豆包连续被占用、选图放弃；该款记 failed，原因 doubao_occupied，计入连续失败暂停。"""
+
+
+
+
+def _fresh_dir(path: Path) -> Path:
+    """每次调用都得到一个空目录，避免豆包产物串款或串版。"""
+    if path.exists():
+        shutil.rmtree(path)
+    path.mkdir(parents=True)
+    return path
+
+
+def _exec_doubao(cmd: list[str], cwd: Path, timeout: int, remind: Callable[[], None],
+                 stdin_text: str | None = None,
+                 limit: DailyLimit | None = None) -> tuple[int, str]:
+    """调用豆包；被占用则等待 10 秒重试，共 3 次仍占用则提醒群并抛 DoubaoOccupied。
+
+    limit 非空时先取一个当日额度，今天的出图次数已用完则抛 DailyLimitReached。
+    """
+    if limit is not None and not limit.take():
+        raise DailyLimitReached("今天的出图次数已达上限")
+    for attempt in range(1, OCCUPIED_ATTEMPTS + 1):
+        code, output = _default_exec(cmd, cwd, timeout, stdin_text)
+        if not is_occupied(output):
+            return code, output
+        if attempt < OCCUPIED_ATTEMPTS:
+            time.sleep(OCCUPIED_WAIT_SECONDS)
+            if limit is not None and not limit.take():
+                raise DailyLimitReached("今天的出图次数已达上限")
+    remind()
+    raise DoubaoOccupied("豆包连续被占用")
+
+
+@dataclass
+class Deps:
+    """编排器的外部依赖，真实实现见 build_deps，测试替换为桩。
+
+    select_fn(product_dir, version) -> Selection（豆包占用由它内部重试，仍占用则抛 DoubaoOccupied）
+    refine_fn(product_dir, selection, version, *, feedback, only, progress, reuse) -> RefineResult
+        （逐图失败记入 failures，不抛；progress(done, total, current) 上报逐张进度；
+          reuse 为真时复用已有成品，只补缺失的图）
+    verify_main_fn(product, original, category) -> Verdict
+    verify_detail_fn(product, original) -> Verdict
+    layout_fn(refined, out_dir, category, material) -> list[Path]
+    size_fn(product_dir, selection, out_dir) -> list[Path]
+        （无尺码表返回 []；识别/渲染失败抛异常，由编排器记录后继续送审）
+    archive_fn(staging_dir, product_dir, backup_dir, category) -> 任意（归档由它完成，不写 .status）
+    notify_fn(card) -> message_id（发送卡片）
+    run_doubao: 豆包执行函数，真实实现把它交给 refine/select 作为 run_fn；编排器本身不调用
+    upload_fn(path) -> img_key
+    send_images_fn(paths) -> 成功发送的 message_id 列表
+    send_text_fn(text) -> message_id
+    """
+
+    select_fn: Callable[[Path, int], Selection]
+    refine_fn: Callable[..., RefineResult]
+    verify_main_fn: Callable[[Path, Path, str], Verdict]
+    verify_detail_fn: Callable[[Path, Path], Verdict]
+    layout_fn: Callable[[RefineResult, Path, str, str], list[Path]]
+    archive_fn: Callable[[Path, Path, Path, str | None], object]
+    notify_fn: Callable[[dict], str]
+    run_doubao: Callable[..., object]
+    upload_fn: Callable[[Path], str]
+    send_images_fn: Callable[[list[Path]], list[str]]
+    send_text_fn: Callable[[str], str]
+    archive_selected_fn: Callable[..., object] | None = None
+    archive_finals_fn: Callable[..., object] | None = None
+    size_fn: Callable[[Path, Selection, Path], list[Path]] | None = None
+
+
+def build_deps(cfg: Config, rules_root: Path | None = None,
+               prompts_root: Path | None = None,
+               limit: DailyLimit | None = None) -> Deps:
+    """真实依赖：cfg/rules 在此绑定，Orchestrator 只看到 Deps 的签名。
+
+    limit 为豆包每日出图计数；不传时按 cfg 在暂存目录下新建，分类选图、尺码识别与
+    精修生图共用同一个计数。rules_root/prompts_root 不传时按 cfg 取：规则随技能，
+    提示词在工作区（客户可改）。
+    """
+    if limit is None:
+        limit = DailyLimit(state_file(cfg, _STATE_DAILY_LIMIT_FILE),
+                           cfg.doubao.daily_task_limit)
+    rules_root = Path(rules_root or ROOT / "assets" / "rules")
+    prompts_root = Path(prompts_root or prompt_store.root_of(cfg))
+    # 升级上来的工作区可能还没有 prompts/：缺什么补什么，已改过的文件不覆盖
+    try:
+        prompt_store.ensure_prompts(prompts_root)
+    except OSError as exc:  # 工作区不可写时退回技能默认模板，别让控制台起不来
+        sys.stderr.write(f"提示词初始化失败，改用默认模板：{exc!r}\n")
+        prompts_root = prompt_store.DEFAULT_ROOT
+
+    def limited(work_dir: Path, prompt: str, doubao_cfg, *args, **kwargs):
+        return run_task(work_dir, prompt, doubao_cfg, *args, limit=limit, **kwargs)
+    select_rules = load_rule("select", rules_root)
+    layout_rules = load_rule("layout", rules_root)
+    size_rules = load_rule("size", rules_root)
+    chat_id = cfg.feishu.chat_id
+    lark_cli = cfg.feishu.lark_cli
+    identity = getattr(cfg.feishu, "identity", "")
+
+    def remind_occupied() -> None:
+        try:
+            feishu.send_text(chat_id, "豆包连续被占用，选图已放弃，请有人在豆包端释放后再处理",
+                             lark_cli=lark_cli, identity=identity)
+        except Exception as exc:
+            sys.stderr.write(f"豆包占用提醒发送失败: {exc!r}\n")
+
+    def select_fn(product_dir: Path, version: int) -> Selection:
+        """前处理 + 分类选图：表格归类、缩略图、一次视觉调用、分类副本落盘。"""
+        source = input_root(product_dir, cfg.input_dir)
+        batch = batch_of(version)
+        report = intake.run(product_dir, source, cfg.intake)
+        audit.append(product_dir, batch, product_dir.name, "intake", {
+            "tables": report.tables,
+            "images": [{k: v for k, v in item.items() if k != "sha256"}
+                       for item in report.images],
+            "skipped": report.skipped,
+        })
+        if not report.images:
+            raise RuntimeError("原始资料里没有可用的图片")
+
+        thumbs = [Path(item["thumb"]) for item in report.images]
+        work = _fresh_dir(Path(cfg.staging_root) / "_classify"
+                          / product_key(product_dir) / f"v{version}")
+        (work / "in").mkdir()
+        for thumb in thumbs:
+            shutil.copy2(thumb, work / "in" / thumb.name)
+
+        inputs = [source / item["file"] for item in report.images]
+        feedback = ""
+        selection: Selection | None = None
+        for attempt in range(1, 3):  # 校验失败重试 1 次，仍失败即报错（不猜）
+            prompt = render_prompt(prompt_store.read(prompts_root, "classify.md"),
+                                   thumbs, select_rules, feedback=feedback)
+            code, output = _exec_doubao(command(work, cfg.doubao),
+                                        work, cfg.doubao.timeout_seconds, remind_occupied,
+                                        stdin_text=prompt, limit=limit)
+            raw_path = work / f"classify-attempt-{attempt}.txt"
+            raw_path.write_text(output, encoding="utf-8")
+            if code != 0:
+                raise RuntimeError(f"分类调用失败（code={code}）")
+            if is_quota_exhausted(output):
+                raise RuntimeError("豆包额度用尽，分类无法完成")
+            try:
+                selection = parse_selection(output)
+            except ValueError as exc:
+                feedback = f"上次输出无法解析：{exc}"
+                audit.append(product_dir, batch, product_dir.name, "classify_attempt", {
+                    "attempt": attempt, "raw": str(raw_path), "error": feedback,
+                })
+                continue
+            classify.canonicalize_selection(selection, inputs)
+            rule = select_rules.get(selection.category) or {"details": [4, 7]}
+            errors = classify.validate_classification(selection, inputs, rule)
+            if not errors:
+                break
+            feedback = "；".join(errors)
+            audit.append(product_dir, batch, product_dir.name, "classify_attempt", {
+                "attempt": attempt, "raw": str(raw_path), "errors": errors,
+                "main": selection.main, "details": selection.details,
+                "category": selection.category,
+            })
+        if selection is None or feedback:
+            raise RuntimeError(f"分类校验未通过：{feedback}")
+
+        identified, classified = classify.materialize(
+            product_dir, batch, selection, report, source)
+        audit.append(product_dir, batch, product_dir.name, "materialize", {
+            "identified": str(identified),
+            "classify": {
+                "main": selection.main,
+                "details": selection.details,
+                "category": selection.category,
+                "material": selection.material,
+                "multi_color": selection.multi_color,
+                "primary_color": selection.primary_color,
+                "colors": [{"name": c.name, "main": c.main} for c in selection.colors],
+                "duplicates": selection.duplicates,
+                "unknown": sorted(n for n, p in selection.purposes.items() if p == "unknown"),
+            },
+            "classified": classified,
+        })
+        return selection
+
+    def refine_fn(product_dir: Path, selection: Selection, version: int, *,
+                  feedback: str | None = None, only: list[str] | None = None,
+                  progress: Callable[[int, int, str], None] | None = None,
+                  reuse: bool = False) -> RefineResult:
+        work = _fresh_dir(Path(cfg.staging_root) / "_work" / product_key(product_dir) / f"v{version}")
+        if only is not None or reuse:
+            # 部分重跑或续跑：把本版本已有成品带入工作目录，refine 只重做缺失/指定的图，
+            # 其余由 add_existing 回填。
+            prior = (Path(cfg.staging_root) / product_key(product_dir)
+                     / f"v{version}" / "refined")
+            if prior.is_dir():
+                seeded = work / "refined"
+                seeded.mkdir(parents=True, exist_ok=True)
+                for src in prior.iterdir():
+                    if src.is_file():
+                        shutil.copy2(src, seeded / src.name)
+        rule = select_rules.get(selection.category, {})
+        return refine.refine_product(input_root(product_dir, cfg.input_dir), selection, work,
+                                     cfg.doubao, rule, run_fn=limited,
+                                     feedback=feedback, only=only,
+                                     variants=cfg.variants,
+                                     prompts_root=prompts_root,
+                                     progress=progress, reuse=reuse)
+
+    def size_fn(product_dir: Path, selection: Selection, out_dir: Path) -> list[Path]:
+        """识别手写尺码表并按模板渲染；没有 model_size 原图时直接返回空。"""
+        names = size_chart.size_sources(selection)
+        if not names:
+            return []
+        source = input_root(product_dir, cfg.input_dir)
+        work = _fresh_dir(out_dir / "work")
+        table = size_chart.recognize(
+            [source / Path(name).name for name in names], work,
+            prompt_store.read(prompts_root, "size.md"), size_rules,
+            run=lambda prompt: _exec_doubao(command(work, cfg.doubao), work,
+                                            cfg.doubao.timeout_seconds, remind_occupied,
+                                            stdin_text=prompt, limit=limit))
+        table = size_chart.normalize_size_table(table, size_rules)
+        blocker = size_chart.render_blocker(table)
+        if blocker:
+            raise size_chart.SizeChartError(blocker)
+        outputs = size_chart.render(table, size_rules, out_dir)
+        (out_dir / "尺码表数据.json").write_text(
+            json.dumps(size_chart.describe(table, size_rules), ensure_ascii=False, indent=2),
+            encoding="utf-8")
+        return outputs
+
+    def verify_main_fn(product: Path, original: Path, category: str) -> Verdict:
+        return verify.verify_main(product, original, cfg.verify, category)
+
+    def verify_detail_fn(product: Path, original: Path) -> Verdict:
+        return verify.verify_detail(product, original, cfg.verify)
+
+    def layout_fn(refined: RefineResult, out_dir: Path, category: str, material: str) -> list[Path]:
+        return layout.render_all(refined, out_dir, category, material, layout_rules)
+
+    def archive_fn(staging_dir: Path, product_dir: Path, backup_dir: Path,
+                   category: str | None) -> object:
+        return staging.archive(staging_dir, product_dir, backup_dir, category=category)
+
+    def archive_selected_fn(staging_dir: Path, product_dir: Path, backup_dir: Path,
+                            category: str | None, selected: dict[str, str],
+                            selection: Selection) -> object:
+        return staging.archive_selected(staging_dir, product_dir, backup_dir, category,
+                                        selection, selected, cfg.variants)
+
+    def archive_finals_fn(staging_dir: Path, product_dir: Path, backup_dir: Path,
+                          selection: Selection, selected: dict[str, str]) -> object:
+        return staging.archive_finals(staging_dir, product_dir, backup_dir,
+                                      selection, selected, cfg.variants)
+
+    def notify_fn(card: dict) -> str:
+        return feishu.send_card(chat_id, card, lark_cli=lark_cli, identity=identity)
+
+    def upload_fn(path: Path) -> str:
+        return feishu.upload_image(path, lark_cli=lark_cli, identity=identity)
+
+    def send_images_fn(paths: list[Path]) -> list[str]:
+        return feishu.send_images(chat_id, paths, lark_cli=lark_cli, identity=identity)
+
+    def send_text_fn(text: str) -> str:
+        return feishu.send_text(chat_id, text, lark_cli=lark_cli, identity=identity)
+
+    return Deps(
+        select_fn=select_fn,
+        refine_fn=refine_fn,
+        verify_main_fn=verify_main_fn,
+        verify_detail_fn=verify_detail_fn,
+        layout_fn=layout_fn,
+        archive_fn=archive_fn,
+        archive_selected_fn=archive_selected_fn,
+        archive_finals_fn=archive_finals_fn,
+        size_fn=size_fn,
+        notify_fn=notify_fn,
+        run_doubao=limited,
+        upload_fn=upload_fn,
+        send_images_fn=send_images_fn,
+        send_text_fn=send_text_fn,
+    )

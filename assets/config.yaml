@@ -4,7 +4,8 @@ watch:
   input_dir: "01_原始资料"
   settle_seconds: 120
   run_window: ["19:00", "08:00"]
-staging: {root: ".tmp/p1b/staging"}
+staging: {root: ".state/staging"}
+state: {root: ".state"}
 doubao: {cli: "doubao.cmd", model: "Auto", timeout_seconds: 900, occupied_retries: 2, occupied_retry_delay: 10,
          kill_gui: false, kill_image: "DoubaoWork.exe", work_max_edge: 2000, daily_task_limit: 100,
          parallel_tasks: 3, permission_mode: "always_allow"}

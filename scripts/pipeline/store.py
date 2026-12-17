@@ -1,4 +1,4 @@
-"""SQLite 状态库：任务、版本、决策与事件四张表，WAL 模式便于编排器与卡片回调并发读写。
+"""SQLite 状态库：任务、版本、决策、事件与选择结果五张表，WAL 模式便于编排器与卡片回调并发读写。
 
 所有写操作都用 `with self._conn:` 统一提交；`put_decision` 依赖主键冲突忽略
 实现"先点生效"，无需额外加锁。决策按 (task_id, version, review_round) 去重，
@@ -6,6 +6,7 @@ review_round 每次送出送审卡或待处理卡时递增，使旧轮次的按�
 库为新建，表结构直接定义，不做迁移。
 """
 
+import json
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -22,12 +23,17 @@ CREATE TABLE IF NOT EXISTS decisions(task_id TEXT, version INTEGER, review_round
   action TEXT, actor TEXT, decided_at REAL, PRIMARY KEY(task_id, version, review_round));
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT,
   at REAL, kind TEXT, payload TEXT);
+CREATE TABLE IF NOT EXISTS selections(id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL, task_id TEXT NOT NULL, version INTEGER NOT NULL,
+  review_round INTEGER NOT NULL DEFAULT 0, payload TEXT NOT NULL, at REAL NOT NULL,
+  UNIQUE(kind, task_id, version, review_round));
 """
 
 # 按款取某类事件（run_now / resume 等标记的读写判断）与按 kind+token 找审核链接
 _INDEXES = """
 CREATE INDEX IF NOT EXISTS events_task_kind ON events(task_id, kind);
 CREATE INDEX IF NOT EXISTS events_review_link ON events(kind, json_extract(payload, '$.token'));
+CREATE INDEX IF NOT EXISTS selections_task_version ON selections(task_id, version);
 """
 
 _TASK_COLUMNS = ("task_id, product, dir, status, version, fingerprint, updated_at,"
@@ -189,6 +195,42 @@ class Store:
             (task_id, version, review_round),
         ).fetchone()
         return None if row is None else Decision(*row)
+
+    def put_selection(self, kind: str, task_id: str, version: int, payload: dict,
+                      now: float, *, review_round: int = 0) -> None:
+        """保存选图/审核选择结果；同一 (kind, task_id, version, round) 只保留最新一份。"""
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO selections(kind, task_id, version, review_round, payload, at)"
+                " VALUES (?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(kind, task_id, version, review_round) DO UPDATE SET"
+                " payload=excluded.payload, at=excluded.at",
+                (kind, task_id, version, review_round,
+                 json.dumps(payload, ensure_ascii=False, default=str), now),
+            )
+
+    def get_selection(self, kind: str, task_id: str, version: int, *,
+                      review_round: int | None = None) -> dict | None:
+        """读取选择结果；review_round 为 None 时取该版本最新一份，无则返回 None。"""
+        if review_round is None:
+            row = self._conn.execute(
+                "SELECT payload FROM selections WHERE kind=? AND task_id=? AND version=?"
+                " ORDER BY id DESC LIMIT 1",
+                (kind, task_id, version),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT payload FROM selections WHERE kind=? AND task_id=? AND version=?"
+                " AND review_round=? ORDER BY id DESC LIMIT 1",
+                (kind, task_id, version, review_round),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row[0])
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
 
     def append_event(self, task_id: str, kind: str, payload: str, now: float) -> None:
         """追加一条事件流水。"""

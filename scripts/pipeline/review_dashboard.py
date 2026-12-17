@@ -12,9 +12,8 @@ import sys
 import threading
 import time
 from collections import Counter
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import quote, unquote
 
 from PIL import Image
 
@@ -118,7 +117,8 @@ def lan_ip() -> str:
 
 def public_url_file(cfg: Config) -> Path:
     """隧道脚本把公网地址写到这里；服务发卡时优先使用。"""
-    return Path(cfg.staging_root) / "review_public_url.txt"
+    from .state_paths import PUBLIC_URL_FILE, state_file
+    return state_file(cfg, PUBLIC_URL_FILE)
 
 
 def review_base_url(cfg: Config) -> str:
@@ -180,6 +180,9 @@ def _events(store: Store, task_id: str, kind: str) -> list[dict]:
 
 
 def _selection(store: Store, task: Task) -> Selection:
+    data = store.get_selection("selected", task.task_id, task.version)
+    if data is not None:
+        return Selection.from_dict(data)
     for payload in reversed(_events(store, task.task_id, "selected")):
         if payload.get("version") == task.version:
             return Selection.from_dict(payload["selection"])
@@ -187,6 +190,9 @@ def _selection(store: Store, task: Task) -> Selection:
 
 
 def _chosen(store: Store, task: Task) -> dict[str, str]:
+    data = store.get_selection(SELECTION_EVENT, task.task_id, task.version)
+    if data is not None:
+        return {str(k): str(v) for k, v in data.items()}
     for payload in reversed(_events(store, task.task_id, SELECTION_EVENT)):
         if payload.get("version") == task.version:
             return {str(k): str(v) for k, v in (payload.get("selections") or {}).items()}
@@ -393,199 +399,3 @@ def _thumbnail(src: Path, width: int) -> Path:
             img.save(tmp, "JPEG", quality=84)
             tmp.replace(out)
     return out
-
-
-class ReviewServer:
-    """看板 HTTP 服务；每个请求自建 Store/Orchestrator，避免跨线程使用 sqlite 连接。"""
-
-    def __init__(self, cfg: Config, db_path: Path, deps, *,
-                 host: str | None = None, port: int | None = None):
-        self.cfg = cfg
-        self.db_path = Path(db_path)
-        self.deps = deps
-        self.host = host if host is not None else cfg.review.host
-        self.port = port if port is not None else cfg.review.port
-        self.httpd: ThreadingHTTPServer | None = None
-
-    def serve_forever(self) -> None:
-        handler = _handler(self)
-        self.httpd = ThreadingHTTPServer((self.host, self.port), handler)
-        self.httpd.daemon_threads = True
-        sys.stderr.write(f"审核看板已启动：{review_base_url(self.cfg)}\n")
-        try:
-            self.httpd.serve_forever()
-        finally:
-            self.httpd.server_close()
-
-    def shutdown(self) -> None:
-        if self.httpd is not None:
-            self.httpd.shutdown()
-
-
-def _handler(server: ReviewServer):
-    class Handler(BaseHTTPRequestHandler):
-        server_version = "ange-review/1.0"
-        protocol_version = "HTTP/1.1"  # 保持长连接：隧道下每张图不再新建一条 TLS 连接
-
-        def log_message(self, fmt: str, *args) -> None:
-            sys.stderr.write(f"[review] {fmt % args}\n")
-
-        def _send(self, code: int, body: bytes, content_type: str,
-                  extra: dict | None = None) -> None:
-            self.send_response(code)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "private, max-age=300")
-            for key, value in (extra or {}).items():
-                self.send_header(key, value)
-            self.end_headers()
-            self.wfile.write(body)
-
-        def _json(self, code: int, data: dict) -> None:
-            self._send(code, json.dumps(data, ensure_ascii=False).encode("utf-8"),
-                       "application/json; charset=utf-8")
-
-        def _store(self) -> Store:
-            store = Store(server.db_path)
-            store.init()
-            return store
-
-        def do_GET(self) -> None:
-            parts = urlsplit(self.path)
-            path = parts.path
-            query = parse_qs(parts.query)
-            try:
-                if path == "/healthz":
-                    self._send(200, b"ok", "text/plain; charset=utf-8")
-                    return
-                if path.startswith("/r/"):
-                    self._serve_page(path[len("/r/"):])
-                    return
-                if path.startswith("/api/r/"):
-                    self._serve_manifest(path[len("/api/r/"):])
-                    return
-                if path.startswith("/media/"):
-                    self._serve_media(path[len("/media/"):].split("/", 2),
-                                      int((query.get("w") or ["0"])[0]))
-                    return
-                self._send(404, b"not found", "text/plain; charset=utf-8")
-            except Exception as exc:
-                self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
-
-        def do_POST(self) -> None:
-            parts = urlsplit(self.path)
-            if not parts.path.startswith("/api/r/"):
-                self._json(404, {"error": "not found"})
-                return
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-                if length <= 0 or length > MAX_BODY:
-                    self._json(413, {"error": "请求体为空或过大"})
-                    return
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                if not isinstance(body, dict):
-                    self._json(400, {"error": "请求体必须是 JSON 对象"})
-                    return
-                self._serve_submit(parts.path[len("/api/r/"):], body)
-            except (ValueError, UnicodeDecodeError) as exc:
-                self._json(400, {"error": f"请求格式错误：{exc}"})
-            except Exception as exc:
-                self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
-
-        # ---------------------------------------------------------- 路由实现
-
-        def _serve_page(self, token: str) -> None:
-            store = self._store()
-            try:
-                task, payload, error = resolve_token(store, token)
-            finally:
-                store.close()
-            if task is None:
-                message = "链接已过期" if error == "expired" else "链接无效"
-                self._send(410 if error == "expired" else 404,
-                           message.encode("utf-8"), "text/plain; charset=utf-8")
-                return
-            html = Path(__file__).with_name("review_ui.html").read_bytes()
-            self._send(200, html, "text/html; charset=utf-8")
-
-        def _serve_manifest(self, token: str) -> None:
-            store = self._store()
-            try:
-                task, payload, error = resolve_token(store, token)
-                if task is None:
-                    self._json(410 if error == "expired" else 404,
-                               {"error": "链接已过期" if error == "expired" else "链接无效"})
-                    return
-                data = build_manifest(server.cfg, store, task, payload)
-                self._json(200, data)
-            finally:
-                store.close()
-
-        def _serve_media(self, bits: list[str], width: int) -> None:
-            if len(bits) != 3:
-                self._send(404, b"not found", "text/plain; charset=utf-8")
-                return
-            token, kind, name = bits
-            store = self._store()
-            try:
-                task, _payload, _error = resolve_token(store, token)
-            finally:
-                store.close()
-            if task is None:
-                self._send(404, b"not found", "text/plain; charset=utf-8")
-                return
-            path = media_path(server.cfg, task, kind, name)
-            if path is None or not path.is_file():
-                self._send(404, b"not found", "text/plain; charset=utf-8")
-                return
-            if 0 < width <= 1600:
-                path = _thumbnail(path, width)
-            content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-            # 文件名含中文，HTTP 头只能 latin-1；按 RFC 5987 用 filename* 百分号编码。
-            self._send(200, path.read_bytes(), content_type,
-                       {"Content-Disposition": f"inline; filename*=UTF-8''{quote(path.name)}"})
-
-        def _serve_submit(self, token: str, body: dict) -> None:
-            from pipeline.callbacks import CardAction
-            from pipeline.orchestrator import Orchestrator
-
-            store = self._store()
-            try:
-                task, payload, error = resolve_token(store, token)
-                if task is None:
-                    self._json(410 if error == "expired" else 404,
-                               {"error": "链接已过期" if error == "expired" else "链接无效"})
-                    return
-                if (task.status not in (state.AWAITING_REVIEW, state.REMINDED, state.ARCHIVED)
-                        or task.review_round != payload.get("round")
-                        or store.get_decision(task.task_id, task.version,
-                                              review_round=int(payload.get("round") or 0))
-                        is not None):
-                    self._json(409, {"error": "本轮已处理或已过期，请使用最新卡片"})
-                    return
-                action_name = str(body.get("action") or "")
-                if action_name == "approve":
-                    action = CardAction(task.task_id, task.version, "approve_selected",
-                                        "dashboard", time.time(),
-                                        {"selections": body.get("selections") or {}},
-                                        int(payload["round"]))
-                elif action_name == "reject":
-                    action = CardAction(task.task_id, task.version, "reject_items",
-                                        "dashboard", time.time(),
-                                        {"rejections": body.get("rejections") or {}},
-                                        int(payload["round"]))
-                else:
-                    self._json(400, {"error": "未知动作"})
-                    return
-                orch = Orchestrator(server.cfg, store, server.deps)
-                result = orch.handle_card_action(action)
-                if result in ("accepted", "form_opened"):
-                    self._json(200, {"ok": True, "result": result})
-                elif result == "already_decided":
-                    self._json(409, {"error": "本轮已经提交过，请勿重复操作"})
-                else:
-                    self._json(409, {"error": "操作未生效（页面可能已过期）"})
-            finally:
-                store.close()
-
-    return Handler

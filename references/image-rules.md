@@ -197,6 +197,7 @@
 ## 七、常用命令
 
 ```bash
-python -m compileall -q scripts   # 改动后编译自检（技能目录暂未带测试套件）
-python scripts/run.py             # 守护/编排入口（见 README）
+cd scripts && python -m pytest tests -q   # 自动化测试（见 README）
+python -m compileall -q scripts           # 改动后编译自检
+python scripts/run.py                     # 独立执行器调试入口（见 README）
 ```

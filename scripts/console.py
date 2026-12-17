@@ -7,8 +7,9 @@
 （/r/<token>、/api/r/<token>、/media/...）与控制台已合并到同一服务，
 不再单独监听第二个端口，也不做端口重定向。
 
-执行器（scripts/run.py）由本进程按需以 detached 子进程拉起；默认不自动处理，
-只有 service.auto_enabled=true 且处于运行窗口内才会自动启动。控制台自身始终常驻。
+执行器由本进程内的 ServiceManager 按需启动后台线程（不再拉起 run.py 子进程、不再用
+PID/心跳/停止标记文件）；默认不自动处理，只有 service.auto_enabled=true 且处于运行窗口内
+才会自动启动。控制台自身始终常驻。
 """
 
 import argparse
@@ -25,26 +26,18 @@ from pipeline import console_launcher  # noqa: E402
 from pipeline import prompts as prompt_store  # noqa: E402
 from pipeline.config import UNIFIED_PORT, load_config, resolve_paths  # noqa: E402
 from pipeline.console_server import ConsoleServer  # noqa: E402
+from pipeline.logging_setup import setup_logging  # noqa: E402
+from pipeline.state_paths import DB_FILE, state_file  # noqa: E402
 from pipeline.orchestrator import build_deps  # noqa: E402
 from pipeline.rules import rules_fingerprint  # noqa: E402
 from pipeline.workspace import default_root  # noqa: E402
 
 
 def _prepare_streams(cfg) -> None:
-    """pythonw（没有控制台窗口）时 sys.stdout/stderr 是 None，统一改写到日志文件。"""
+    """统一日志：pythonw（没有控制台窗口）时把 stdout/stderr 接到轮转日志。"""
     if sys.stdout is not None and sys.stderr is not None:
         return
-    try:
-        log = Path(cfg.staging_root) / "console.log"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        console_launcher.rotate_log(log)
-        stream = open(log, "a", encoding="utf-8", buffering=1)
-    except OSError:
-        return
-    if sys.stdout is None:
-        sys.stdout = stream
-    if sys.stderr is None:
-        sys.stderr = stream
+    setup_logging(cfg)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -70,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     if token and not cfg.console.token:
         cfg = dataclasses.replace(
             cfg, console=dataclasses.replace(cfg.console, token=token))
-    db = cfg.staging_root / "state.db"
+    db = state_file(cfg, DB_FILE)
     if not db.exists():
         print(f"状态库尚未创建：{db}（控制台先启动，开始处理后自动出现任务）")
 
@@ -79,7 +72,8 @@ def main(argv: list[str] | None = None) -> int:
         rules_fp=rules_fingerprint(ROOT / "assets" / "rules", prompt_store.root_of(cfg)),
         config_path=path,
     )
-    print(f"统一控制台：{console_launcher.access_url(cfg)}")
+    from pipeline.sanitize import redact_url
+    print(f"统一控制台：{redact_url(console_launcher.access_url(cfg))}")
 
     def _on_ready() -> None:
         # 托盘图标只在端口真的绑上之后才拉，避免和另一个实例抢端口时残留图标

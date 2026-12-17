@@ -44,13 +44,13 @@ description: 抖店商品图自动处理链路（薄封装）：首次运行自�
    素材放在 `<工作区>/商品素材库/<商品编码>/01_原始资料/`，平铺，不要建子目录。
 
 3. **回报**：说明本次处理了哪几款、停在什么状态、产出了什么，并带上控制台地址。结果以
-   `check_env.py --json` 的 `service` 字段和 `<工作区>/.tmp/p1b/staging/state.db` 为准，不要编造。
+   `check_env.py --json` 的 `service` 字段和 `<工作区>/.state/state.db`（旧配置在 `staging.root/state.db`）为准，不要编造。
 
 ## 首次运行与登录
 
 `check_env.py` / `run_once.py` 自动完成，无需用户输入：
 
-- 建工作区：`_商品图片模板/`（含 `00_说明/` 契约）、`商品素材库/_通用图/`（默认 9 张图）、`_参考图库/`、`prompts/`（提示词与品类补丁）、`.tmp/p1b/staging/`、`config.yaml`
+- 建工作区：`_商品图片模板/`（含 `00_说明/` 契约）、`商品素材库/_通用图/`（默认 9 张图）、`_参考图库/`、`prompts/`（提示词与品类补丁）、`.state/`（`staging/` 暂存产物 + 状态文件）、`config.yaml`
 - 检查依赖：系统 Python 已有 Pillow/numpy/opencv-contrib/PyYAML 就直接用；缺则在 `.venv/` 建环境，走清华镜像安装
 - 检查连接器：`doubao auth status`、`lark-cli auth status`，未登录时给出提示
 
@@ -109,7 +109,7 @@ npx --yes @larksuite/cli@latest install
 
 默认自动处理关闭，控制台常驻但不会自己开跑；点「启动执行器」手动常驻，
 点「停止」会在当前款完成后退出。访问口令首次启动时生成，并固定写回 `config.yaml` 的
-`console.token`（同时备份到暂存目录 `staging.root` 的 `console_token.txt`），链接里的
+`console.token`（同时备份到状态目录的 `console_token.txt`），链接里的
 `?token=` 即是它，之后不再变化；首次访问后写入 cookie，之后不带也能用。
 审核链接也走同一个 8765，不再有第二个端口。
 
@@ -118,7 +118,8 @@ npx --yes @larksuite/cli@latest install
 也会直接打开页面——控制台已在运行就不再报端口占用。`console.py --no-tray` 可关掉托盘。
 
 控制台本身用 pythonw 跑在后台（`scripts/start_console.py` 负责拉起并开页面），
-没有黑窗口、不需要保持命令行窗口；日志在 `<staging>/console.log`。
+没有黑窗口、不需要保持命令行窗口；日志在 `<state>/console.log`（2 MB 轮转，口令已脱敏）。
+执行器运行在控制台进程内的后台线程，不再有独立的 `run.py` 子进程与心跳/停止标记文件。
 
 ## 提示词与品类
 

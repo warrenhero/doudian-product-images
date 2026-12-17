@@ -1,8 +1,8 @@
 """统一控制台的访问口令、探测与自启。
 
 审核页与控制台已合并为一个 Web 应用，统一监听 8765：
-`console.py` 是唯一常驻入口，页面内提供队列、成品总览、逐图审核、系统设置。
-`run.py` 只做执行器，不再附带任何 HTTP 服务。
+`console.py` 是唯一常驻入口，页面内提供队列、成品总览、逐图审核、系统设置；
+执行器在进程内由 ServiceManager 启动线程运行，`run.py` 仅作独立调试 CLI。
 """
 
 import json
@@ -16,13 +16,13 @@ import urllib.request
 from pathlib import Path
 
 from .config import UNIFIED_PORT
+from .logging_setup import rotate_log
+from .state_paths import PUBLIC_URL_FILE, TOKEN_FILE, state_file
 
 ROOT = Path(__file__).resolve().parents[2]
 
 OPEN_COOLDOWN = 600  # 同一会话重复调用时，10 分钟内不重复开浏览器标签
 START_TIMEOUT = 8.0
-TOKEN_FILE = "console_token.txt"
-PUBLIC_URL_FILE = "review_public_url.txt"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -51,7 +51,7 @@ def console_token(cfg) -> str:
     configured = str(getattr(cfg.console, "token", "") or "")
     if configured:
         return configured
-    path = Path(cfg.staging_root) / TOKEN_FILE
+    path = state_file(cfg, TOKEN_FILE)
     try:
         saved = path.read_text(encoding="utf-8").strip()
         if saved:
@@ -103,16 +103,6 @@ def persist_token(cfg, config_path) -> str:
     return token
 
 
-def rotate_log(path: Path, limit: int = 2 * 1024 * 1024) -> None:
-    """控制台日志超过 limit 就挪成 `.log.1`，避免长期运行把磁盘写满。"""
-    path = Path(path)
-    try:
-        if path.exists() and path.stat().st_size > limit:
-            path.replace(path.with_name(path.name + ".1"))
-    except OSError:
-        pass
-
-
 def base_url(cfg) -> str:
     """控制台根地址；监听 0.0.0.0 时给局域网 IP，手机才连得上。端口固定 8765。"""
     host = str(getattr(cfg.console, "host", "127.0.0.1"))
@@ -156,7 +146,7 @@ def lan_url(cfg) -> str:
 def tunnel_url(cfg) -> str:
     """隧道脚本写入的公网根地址；没有隧道或地址为空时返回空串。"""
     try:
-        saved = (Path(cfg.staging_root) / PUBLIC_URL_FILE).read_text(
+        saved = state_file(cfg, PUBLIC_URL_FILE).read_text(
             encoding="utf-8").strip()
     except OSError:
         return ""
