@@ -9,7 +9,7 @@
 
 设计文档：`docs/superpowers/specs/2026-12-01-商品图自动处理链路-design.md`
 
-日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.5.7.md`。
+日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.0.md`。
 
 ## 目录约定（单品）
 
@@ -141,7 +141,7 @@
 ```
 SKILL.md                   技能入口
 README.md                  本文件（技术细节）
-抖店商品图自动处理-使用说明-v1.5.7.md   使用手册
+抖店商品图自动处理-使用说明-v1.6.0.md   使用手册
 交付清单.md                 交给客户/管理员时的打包与装机清单
 VERSION                    当前版本号（1.6.0，发布 tag 为 vX.Y.Z）
 .github/workflows/release.yml  推送 v*.*.* tag 时自动测试、构建并发布 GitHub Release
@@ -446,7 +446,7 @@ python scripts/run_once.py --max-tasks 1
 
 ## 版本变更记录
 
-### 未发布（单进程与工程化整改）
+### v1.6.0（2026-12-19）
 
 - 运行方式收口：新增统一入口 `scripts/app.py` / `app.bat`（install/start/stop/restart/status/
   open/logs/doctor/run-once），旧 `start_console.py` / `restart_console.py` 与根目录 bat 保留为
@@ -488,6 +488,10 @@ python scripts/run_once.py --max-tasks 1
   requirements 变化在重启后新进程启动阶段自动 pip、失败回滚与 `last_result.json`（含回滚结果与备份路径）记录；暂存/备份统一在
   `<state>/updates/`，成功应用后清理暂存并按策略保留最近 1 份备份；`update.repo` 可覆盖仓库地址（发布前需将 `updater.GITHUB_REPO` 从占位改为真实仓库）。
   控制台首次从旧版本升级到 1.6.0 仍建议重新运行一次 `安装.bat` 以迁移计划任务名。
+- 修复 `app.bat` 使用 LF 换行且包含 UTF-8 中文内容导致 Windows 下批处理入口无响应：
+  `app.bat` 改为 CRLF + 纯 ASCII，新增 `.gitattributes` 固定 `*.bat`/`*.cmd` 为 CRLF，
+  发布包构建时统一把 `.bat`/`.cmd` 规范为 CRLF 并补充回归测试。
+- 使用说明同步更新为 `抖店商品图自动处理-使用说明-v1.6.0.md`。
 
 ### v1.5.7（2026-12-12）
 
