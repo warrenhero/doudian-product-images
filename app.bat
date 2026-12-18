@@ -9,19 +9,19 @@ if "%WS%"=="" set "WS=%USERPROFILE%\ange_doubao_workspace"
 
 call :find_python
 if not defined PY if /i "%~1"=="install" (
-  echo [i] 没有找到可用的 Python，先尝试从国内镜像静默安装 Python 3.11 ...
+  echo [i] Python 3.10+ not found, trying silent install from mirror ...
   powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\install_python.ps1"
   call :find_python
 )
 if not defined PY if /i "%~1"=="install" (
-  echo [i] 镜像安装未成功，再尝试 winget ...
+  echo [i] Mirror install failed, trying winget ...
   winget install -e --id Python.Python.3.11 --source winget --scope user --silent --disable-interactivity ^
     --accept-package-agreements --accept-source-agreements
   call :find_python
 )
 if not defined PY (
-  echo [X] 没有找到可运行的 Python 3.10+。
-  echo     请安装 Python 并勾选 Add Python to PATH，或双击「安装.bat」自动安装。
+  echo [X] Python 3.10+ not found.
+  echo     Install Python and check "Add Python to PATH", or double-click install script.
   exit /b 1
 )
 
@@ -29,10 +29,9 @@ if not defined PY (
 exit /b %errorlevel%
 
 :find_python
-rem 依次尝试：工作区虚拟环境 → PATH 里真正可运行的 python（≥3.10）
-rem → py 启动器 → winget 按用户安装的默认目录（装完当次 PATH 还没刷新）。
-rem 必须执行并校验版本才算数：Microsoft Store 的应用执行别名能让
-rem where python 命中，但一运行就提示去商店安装。
+rem Try in order: workspace venv, real python on PATH (>=3.10),
+rem py launcher, per-user install dir, system install dir.
+rem Must execute and check version: Store aliases appear in PATH but fail when run.
 set "PY="
 set "PYARG="
 if exist "%WS%\.venv\Scripts\python.exe" (

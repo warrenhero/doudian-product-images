@@ -34,6 +34,13 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _release_bytes(path: Path) -> bytes:
+    data = path.read_bytes()
+    if path.suffix.lower() in {".bat", ".cmd"}:
+        data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n").replace(b"\n", b"\r\n")
+    return data
+
+
 def _collect(root: Path, out_dir: Path) -> list[Path]:
     root = root.resolve()
     out_resolved = out_dir.resolve()
@@ -88,7 +95,7 @@ def build_release(root: Path, out_dir: Path, version: str | None = None) -> dict
     zip_path = out_dir / ZIP_NAME
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for path, rel in zip(files, rels):
-            data = path.read_bytes()
+            data = _release_bytes(path)
             hashes[rel] = _sha256(data)
             zf.writestr(rel, data)
         manifest = {"version": version, "files": hashes, "remove": list(LEGACY_REMOVE)}

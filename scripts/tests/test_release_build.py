@@ -75,6 +75,28 @@ def test_build_release_keeps_workspace_template_placeholder_dirs(tmp_path):
     assert rel in res["files"]
 
 
+def test_build_release_normalizes_bat_line_endings(tmp_path):
+    root = _make_root(tmp_path)
+    (root / "app.bat").write_text("@echo off\ncall :x\nexit /b\n:x\necho ok\n",
+                                  encoding="utf-8", newline="\n")
+
+    res = build_release.build_release(root, tmp_path / "out", "1.6.0")
+
+    with zipfile.ZipFile(res["zip"]) as zf:
+        data = zf.read("app.bat")
+        manifest = json.loads(zf.read(".release-manifest.json"))
+    assert b"\n" not in data.replace(b"\r\n", b"")
+    assert data == b"@echo off\r\ncall :x\r\nexit /b\r\n:x\r\necho ok\r\n"
+    assert manifest["files"]["app.bat"] == hashlib.sha256(data).hexdigest()
+
+
+def test_repo_batch_files_are_ascii_with_crlf():
+    for path in sorted(build_release.ROOT.glob("*.bat")):
+        data = path.read_bytes()
+        data.decode("ascii")
+        assert b"\n" not in data.replace(b"\r\n", b""), path.name
+
+
 def test_build_release_rejects_missing_required_files(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()
