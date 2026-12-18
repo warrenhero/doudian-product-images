@@ -1,7 +1,7 @@
 """工作区：首次运行自动建目录、拷模板、装依赖、检查登录。
 
 默认位置：Windows 优先 ``D:\\ange_doubao_workspace``（无 D 盘时用用户目录），
-macOS/Linux 用 ``~/ange_doubao_workspace``；环境变量 ``ANGE_WORKSPACE`` 可覆盖。
+macOS/Linux 用 ``~/ange_doubao_workspace``；环境变量 ``PRODUCT_IMAGE_WORKSPACE`` 可覆盖。
 所有操作幂等：已存在的文件不覆盖，重复运行只补缺失项。
 """
 
@@ -18,7 +18,7 @@ from pipeline.prompts import ensure_prompts
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 ASSETS = SKILL_ROOT / "assets" / "workspace"
-WORKSPACE_ENV = "ANGE_WORKSPACE"
+WORKSPACE_ENV = "PRODUCT_IMAGE_WORKSPACE"
 WORKSPACE_NAME = "ange_doubao_workspace"
 TEMPLATE_DIR = "_商品图片模板"
 LIBRARY_DIR = "商品素材库"
@@ -29,7 +29,7 @@ STATE_SUBDIR = Path(".state")
 REQUIREMENTS = SKILL_ROOT / "scripts" / "requirements.txt"
 # 依次尝试的 pip 源：环境变量优先，然后是常用国内镜像，最后官方源
 PIP_INDEXES = (
-    os.environ.get("ANGE_PIP_INDEX", "https://pypi.tuna.tsinghua.edu.cn/simple"),
+    os.environ.get("PIP_INDEX_URL", "https://pypi.tuna.tsinghua.edu.cn/simple"),
     "https://mirrors.aliyun.com/pypi/simple",
     "https://mirrors.ustc.edu.cn/pypi/simple",
     "",

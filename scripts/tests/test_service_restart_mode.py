@@ -1,6 +1,8 @@
 from datetime import time as clock_time
 from types import SimpleNamespace
 
+import pytest
+
 from pipeline.service_manager import ServiceManager
 
 
@@ -75,6 +77,25 @@ def test_set_config_keeps_pause_when_auto_already_on(tmp_path):
     mgr.set_config(cfg)
 
     assert mgr._paused is True
+
+
+def test_begin_shutdown_requests_stop_and_blocks_executor_actions(tmp_path, monkeypatch):
+    mgr = _manager(tmp_path, auto_enabled=True)
+    spawned, stopped = [], []
+    monkeypatch.setattr(mgr, "_spawn", lambda: spawned.append(True))
+    mgr._service = SimpleNamespace(request_stop=lambda: stopped.append(True))
+
+    mgr.begin_shutdown()
+
+    assert mgr._exiting is True
+    assert stopped == [True]
+    for action in (lambda: mgr.start(), lambda: mgr.restart(), lambda: mgr.run_now()):
+        with pytest.raises(RuntimeError, match="退出"):
+            action()
+    mgr._manual_run = True
+    mgr.tick()
+    assert spawned == []
+    assert mgr.status()["exiting"] is True
 
 
 def _tick_setup(tmp_path, monkeypatch, status):

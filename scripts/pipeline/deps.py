@@ -10,7 +10,7 @@ import json
 import shutil
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -285,7 +285,8 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
         return verify.verify_detail(product, original, cfg.verify)
 
     def layout_fn(refined: RefineResult, out_dir: Path, category: str, material: str) -> list[Path]:
-        return layout.render_all(refined, out_dir, category, material, layout_rules)
+        return layout.render_all(refined, out_dir, category, material, layout_rules,
+                                 asdict(cfg.watermark))
 
     def archive_fn(staging_dir: Path, product_dir: Path, backup_dir: Path,
                    category: str | None) -> object:

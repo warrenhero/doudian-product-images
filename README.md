@@ -54,7 +54,7 @@
    每色规格图；多色组合图；细节图逐张走模型整理版型与褶皱；
    水洗标逐张走 Seedream 摆正、去反光与干净背景，等比 contain 到 1200×1200（文字原样保留）。
    某个会话被判定为占用时，线程池结束后串行补跑一次；仍失败才记该图失败。
-5. `layout`：细节图按版本各出一张 1200×1200，灰底 `#DCDBD5` + 白色品牌字。
+5. `layout`：细节图按版本各出一张 1200×1200，灰底 `#DCDBD5` + 可配置文字水印（默认留空不加水印）。
    `detail3x4`：归档时把排版好的 1:1 细节图按 3:4 居中裁切（保持全高、左右各裁
    150px，900×1200），不调生成模型。
    `size_chart`：分类为 `model_size` 的原图交给豆包读成表格 JSON，校验后用 Pillow
@@ -80,32 +80,59 @@
 
 ## 提示词与品类
 
-- 工作区 `config.yaml` 同级的 `prompts/` 是运行用提示词：`classify.md`（分类）、`retouch.md`
-  （抠图/修图）、`seedream.md`（生图）、`size.md`（尺码识别）加 `categories/`（外套、裤子、上衣、
-  连衣裙、配饰五个品类补丁）。首次运行时从技能里的 `assets/prompts/` 复制；升级只补缺失文件，
-  客户改过的内容不会被覆盖；`config.yaml` 的 `prompts_root` 可显式指定别的目录。
+### 提示词目录
+
+运行用的提示词都在工作区 `config.yaml` 同级的 `prompts/`（默认 `D:\ange_doubao_workspace\prompts\`；
+`config.yaml` 的 `prompts_root` 可显式指定别的目录，相对路径按技能仓库根解析）：
+
+```
+<工作区>/prompts/
+├─ classify.md        # 分类与选图（视觉模型，整份模板）
+├─ retouch.md         # 局部修图 / 去背景（整份模板）
+├─ size.md            # 水洗标 / 尺码表识别（整份模板）
+├─ seedream.md        # Seedream 生图基础模板（含可覆盖 block 与水洗标分支）
+├─ select.md          # 随包附带，当前没有代码读取（编辑不生效）
+├─ categories/        # 品类补丁：outerwear / pants / top / dress / accessory.md
+└─ .versions/         # 控制台保存提示词时的自动快照（最多保留最近 6 份）
+```
+
+- 首次运行/升级时从技能自带 `assets/prompts/` 复制**缺失**文件到工作区，已存在的文件不覆盖；
+  官方更新默认提示词后，已有工作区需要手工合并（或备份后删除对应文件，让程序重新落盘默认版）。
 - `select.md` 随包附带但当前没有代码读取（选图数量与朝向在 `assets/rules/select.yaml`），
   编辑它不生效。
 - 品类补丁只作用于 Seedream 生图提示词（`prompts.seedream_template` → `refine.py`）；
-  分类、抠图、尺码识别的提示词只能直接改工作区对应 `.md`，控制台没有入口。
+  分类、修图、尺码识别的提示词只能直接改工作区对应 `.md`，控制台没有入口。
 - 合并规则：基础模板里可覆盖的段落用 `<!-- block: 名称 -->…<!-- /block -->` 包住，
   品类文件只写要改的 block（`texture` / `parts` / `shape` / `forbid` / `extra`），
   没写的沿用基础版，写成空 block 表示删除该段。旧品类 `knit`/`woven` 归到 `top`，
-  `bag`/`tie` 归到 `accessory`。
+  `bag`/`tie` 归到 `accessory`；手工新增的 `categories/<新品类>.md` 也会出现在控制台下拉框。
 - 占位符在运行时由代码填充：`{{part}} {{color}} {{canvas}} {{background}} {{beautify}}
   {{iron}} {{detail}}`，其中 `{{detail}}`（细节图只留最突出褶皱、背景边角平整）文案写在
-  `pipeline/seedream.py` 的 `build_prompt` 里，客户改不了；水洗标走 `_wash_template` 独立分支。
-- 热加载：按文件 mtime+size 缓存，保存后下一次生图就用新内容，不用重启控制台或执行器。
-- 版本：控制台「系统设置 → 提示词」保存**完成后**把整套提示词留档一份，只保留最近 6 份，可一键
-  回滚；回滚前也会先给当前内容留一份。首次保存前工作区里的出厂品类补丁不单独留档，需要保留就先
-  复制 `categories/<品类>.md`。
-- 反哺：审核页打回原因按品类记入事件；提示词卡片下方列出当前品类最近的高频原因，
-  点「写入」把「避免出现：…」追加到补充说明，由用户确认保存后生效。
-- 影响面：`rules_fingerprint` 计入 `prompts/**/*.md` 与 `prompts/categories/*.md`（不含
-  `.versions/`），改提示词后排队/待审核/失败的款会按新内容新开一版重做；已归档且 `03_成图/`
-  有成品的款不再自动重做。
+  `pipeline/seedream.py` 的 `build_prompt` 里，客户改不了；水洗标走 `_wash_template` 独立分支
+  （`seedream.md` 里的 `<!-- wash:begin -->…<!-- wash:end -->`）。`classify.md` / `retouch.md` /
+  `size.md` 同样含 `{{inputs}} {{rule}} {{feedback}}` 等占位符，手工编辑时需保留。
 - 品类同时决定选图数量（`assets/rules/select.yaml`）：外套/裤子/上衣/连衣裙 4–7 张细节图，
   配饰/领带 4–6 张；领带额外做 90° 朝向校正，包袋已改为自动出图。
+
+### 更新与维护
+
+- **常规维护（控制台）**：`系统设置 → 提示词` 选品类后编辑五个字段（材质纹理、不可改部件、
+  版型要求、禁止内容、补充说明），可预览合并后的最终提示词；每字段最多 2000 字、至少填一项。
+  保存时只重写 `categories/<品类>.md` 的这五个 block，并立即对下一次生图生效（按 mtime+size
+  热加载，不需要重启控制台或执行器）。若在品类文件里手写了额外 block 或注释，再经控制台保存会被丢弃。
+- **版本与回滚（控制台）**：每次保存**完成后**把整套提示词快照到 `.versions/<时间戳>/`，只保留最近 6 份，
+  可一键回滚；回滚前也会先给当前内容留一份。首次保存前工作区里的出厂品类补丁不单独留档，
+  需要保留就先复制 `categories/<品类>.md`。回滚只还原提示词文件，不会删除已有版本记录。
+- **手工维护**：直接编辑工作区 `prompts/` 下的文件，下一次生图自动读取新内容（无需重启）。
+  改品类补丁时保留 `<!-- block: 名称 -->…<!-- /block -->` 标记，否则整份文件会被当成「补充说明」；
+  改 `seedream.md` 时保留 `<!-- block -->` 与 `<!-- wash:begin/end -->` 标记，否则对应段落无法被
+  品类覆盖或分支解析失败；改任何模板都要保留 `{{...}}` 占位符。手工修改**不会**自动生成版本快照，
+  改前请备份原文件（例如同目录另存为 `classify.md.bak-<日期>`，不要用 `.md` 后缀，避免计入快照与指纹）。
+- **反哺**：审核页打回原因按品类记入事件；提示词卡片下方列出当前品类最近的高频原因，
+  点「写入」把「避免出现：…」追加到补充说明，由用户确认保存后生效。
+- **影响面**：`rules_fingerprint` 计入 `prompts/**/*.md` 与 `prompts/categories/*.md`（不含
+  `.versions/`），改提示词后排队/待审核/失败的款会按新内容新开一版重做；已归档且 `03_成图/`
+  有成品的款不再自动重做。
 
 ## 目录结构
 
@@ -116,24 +143,31 @@ SKILL.md                   技能入口
 README.md                  本文件（技术细节）
 抖店商品图自动处理-使用说明-v1.5.7.md   使用手册
 交付清单.md                 交给客户/管理员时的打包与装机清单
-安装.bat                   一键安装（依赖 + 工作区 + 计划任务）
+VERSION                    当前版本号（1.6.0，发布 tag 为 vX.Y.Z）
+.github/workflows/release.yml  推送 v*.*.* tag 时自动测试、构建并发布 GitHub Release
+app.bat                   统一命令行入口（转发到 scripts/app.py，按需定位 Python）
+安装.bat                   一键安装（依赖 + 工作区 + 计划任务；转发 app.bat install）
 启动控制台.bat             双击启动控制台（后台运行、窗口可关；已在运行就直接打开页面）
-重启控制台.bat             双击重启控制台（先等执行器处理完当前款）
+重启控制台.bat             双击重启控制台（先等执行器处理完当前款；转发 app.bat restart）
 scripts/                   可执行入口
+  app.py                  统一 CLI：install / start / stop / restart / status / open / logs / doctor / run-once
+  supervisor.py            后台托管进程：拉起并守护控制台、独立托盘与临时隧道（退出码 42 重启）
+  tray_app.py              独立托盘进程入口（退出托盘不影响控制台）
   check_env.py             环境自检
   bootstrap.py             建/补齐工作区
   install_all.py           一键安装：Python 依赖 + 工作区 + 外部 CLI
   ensure_group.py          首次运行创建飞书审核群（bootstrap 子进程调用）
   console_url.py           打印带口令的控制台链接（--open：已在运行就直接打开页面）
-  start_console.py         双击「启动控制台」的实际入口：后台拉起控制台再开页面
-  restart_console.py       重启控制台（全部走 HTTP：优雅停执行器 → 旧进程退出 → 拉起新进程）
-  run_once.py              单次入口（自动拉起控制台）
-  run.py                   独立执行器调试 CLI（不监听 HTTP；默认由控制台进程内线程运行）
+  start_console.py         兼容入口：转发到统一 CLI 的 start 流程
+  restart_console.py       兼容入口：转发到统一 CLI 的 restart
+  run_once.py              单次入口（与控制台执行器互斥，可拉起控制台）
+  run.py                   独立执行器调试 CLI（不监听 HTTP；与控制台执行器互斥）
   review_server.py         兼容入口：转发到统一控制台（原单独审核看板已合并）
   console.py               统一常驻控制台（唯一 Web 入口 + 进程内执行器，固定 8765）
-  tunnel.py                公网隧道
+  tunnel.py                公网隧道（通常由 supervisor 按配置托管）
+  build_release.py         构建发布包 doudian-product-images.zip + SHA256SUMS.txt（带清单）
   resend_card.py           刷新卡片链接
-  install_tasks.ps1        计划任务（只注册 AngeConsole 登录自启；不再注册看门狗）
+  install_tasks.ps1        计划任务（只注册 ProductImageConsole：登录时用 pythonw 启动 supervisor）
   probe_ab.py              A/B 探针
   requirements.txt         依赖清单
   pipeline/                业务模块（settle、orchestrator、deps、executor、intake、classify、
@@ -141,8 +175,9 @@ scripts/                   可执行入口
                            size_chart、staging、feishu、feishu_group、install_cli、store、
                            state_paths、logging_setup、sanitize、health、workspace、prompts、
                            review_dashboard、review_routes、console_server、console_launcher、
-                           console_ui.html、review_ui.html、static/（CSS/JS）、jobs、
-                           service_manager、proc、tray）
+                           lifecycle、exec_lock、console_ui.html、review_ui.html、
+                           static/（CSS/JS）、jobs、service_manager、proc、tray、
+                           app_version、updater）
 references/                文档
   image-rules.md           生图规格与验收口径
 assets/                    静态资源
@@ -156,6 +191,22 @@ assets/                    静态资源
 
 ## 运行
 
+日常统一用 `scripts/app.py`（根目录 `app.bat` 会定位 Python 后转发）：
+
+```powershell
+python scripts/app.py install              # 依赖 + 工作区 + 注册登录自启
+python scripts/app.py start [--no-tray] [--no-open]   # 启动或打开控制台
+python scripts/app.py stop                 # 当前款完成后退出（supervisor 随之结束）
+python scripts/app.py restart              # 当前款完成后重启控制台
+python scripts/app.py status               # 控制台 / 托管 / 执行器 / 公网访问状态
+python scripts/app.py open                 # 浏览器打开控制台
+python scripts/app.py logs [--lines 50]    # 查看控制台日志
+python scripts/app.py doctor               # 环境自检
+python scripts/app.py run-once [--max-tasks 1]  # 单次处理（与控制台执行器互斥）
+```
+
+底层入口仍可直接使用（旧批处理与脚本保留为兼容薄壳）：
+
 ```powershell
 python scripts/console.py --config D:/ange_doubao_workspace/config.yaml
                                      # 唯一常驻入口：统一控制台 + 执行器调度（8765）
@@ -163,7 +214,7 @@ python scripts/console.py --config D:/ange_doubao_workspace/config.yaml --host 1
                                      # 只允许本机访问
 
 python scripts/run.py --config D:/ange_doubao_workspace/config.yaml
-                                     # 独立执行器调试 CLI（不启动 HTTP；不要与控制台同时跑）
+                                     # 独立执行器调试 CLI（不启动 HTTP；与控制台执行器互斥）
 python scripts/run.py --once         # 跑一轮后退出（扫描+入队+执行一款）
 python scripts/run.py --scan-only    # 只扫描入队，不执行、不收卡片
 python scripts/run.py --requeue TASK # failed 的款重新排队
@@ -175,6 +226,13 @@ python scripts/run_once.py --open-console
                                      # 交互调用：拉起控制台并打开浏览器
 ```
 
+- 后台运行模型：`supervisor.py` 负责拉起并守护 `console.py`、独立托盘（`tray_app.py`）
+  与临时隧道；控制台重启时返回退出码 `42`，由 supervisor 重新拉起（临时隧道不断），
+  正常停止返回 `0`，supervisor 随之结束。`stop` / `restart` 直接调用控制台 HTTP 接口，
+  当前款完成后才退出/重启。
+- 执行器互斥：控制台内执行器与 `run.py` / `run_once.py` 共用 `.state/executor.lock`
+  文件锁；已有执行器在跑时另一个入口会明确提示并退出，不会重复处理同一批款。
+
 - 统一控制台固定 `0.0.0.0:8765`，链接形如 `http://192.168.x.x:8765/?token=…`，手机同网可开。
   页面四个页签：
   - **队列**：状态分组、失败原因与重试；排队中的款可「继续处理」（保留已生成的图）或「重新处理」（清空重来）；
@@ -182,14 +240,14 @@ python scripts/run_once.py --open-console
   - **成品总览**：按款并列浏览 `03_成图/`（缩略图服务端生成，点击看原图）；
   - **逐图审核**：默认列最近 24 小时动过的款，按“待审核 / 已完成·可复核”分组折叠，
     右上角可切到某个历史批次（按日期）；水洗标也可标不合格；自动重跑用尽的款可「继续重跑 / 人工接手」；
-  - **系统设置**：执行器启停/调度、豆包与飞书登录、飞书审核群 `chat_id`、环境与依赖自检。
+  - **系统设置**：执行器启停/调度、水印（文案/字体/字号/颜色/垂直位置）、版本与更新（检查并安装远程更新）、豆包与飞书登录、飞书审核群 `chat_id`、环境与依赖自检。
     每项是一张可折叠卡片：点标题展开/收起，收起时标题行保留关键状态胶囊；
     右上角「全部展开 / 收起」一键切换，状态存在浏览器 `localStorage`（每台机器各自记忆）。
   页面、`/api/*` 与图片都要求访问口令（`?token=` 或首次访问写入的 cookie），
   口令首次启动时生成并固定写入 `config.yaml` 的 `console.token`（同时备份到
   `<state>/console_token.txt`，`<state>` 默认是 `<工作区>/.state`，旧配置沿用 `staging.root`），换链接后一直有效；链接即权限，不要外传。
 - 左栏「环境与依赖」是常驻自检区：运行依赖（Pillow、numpy、opencv、PyYAML 逐项列出）、
-  豆包、飞书、工作区、执行器、公网隧道各成一张折叠卡片。展开可看完整账号、安装与登录命令，
+  豆包、飞书、工作区、执行器、公网访问各成一张折叠卡片。展开可看完整账号、安装与登录命令，
   卡片内的「一键安装 / 修复」直接运行 `scripts/install_all.py`；豆包/飞书默认只显示尾号，
   折叠展开或点击「系统设置」里的账号状态胶囊可看完整 ID / 名称。
   窄屏（≤900px）下该栏收成一行总状态（如「6/6 正常」），点标题展开/收起，选择记在 `localStorage`。
@@ -211,31 +269,35 @@ python scripts/run_once.py --open-console
 - 首次启动时已存在的款登记为历史，不自动处理；历史款放 `_ready.flag` 只做暂存（不推卡、不归档）。
   控制台「立即处理 → 全部未完成」会把历史里 `03_成图/` 为空的款强制入队，已有成品的历史/已完成款跳过。
 - 生成并发：同一款内最多 3 个豆包会话并发生图；不同商品之间仍串行，一次只推进一款。
-- 控制台以 **pythonw 后台进程** 运行：双击 `启动控制台.bat` / 开机自启都不会留黑窗口，
+- 控制台由 supervisor 用 **pythonw 后台拉起**：`启动控制台.bat` / 开机自启都不留黑窗口，
   脚本确认 `/healthz` 起来后自动打开页面就退出，窗口可以直接关掉；
-  输出写到 `<state>/console.log`（轮转：单文件 2 MB，保留 3 份历史），排查问题看这个文件；
-  日志与启动打印中的访问口令会被脱敏为 `***`。
-- 右下角托盘图标（`pipeline/tray.py`，控制台绑定端口成功后拉起）：双击图标用带口令的链接
-  打开页面，右键可复制链接、重启控制台、退出托盘；`console.py --no-tray` 可关闭。
-  忘了链接时重新双击 `启动控制台.bat` 也行——控制台已在运行就直接打开页面（退出码 2），
-  不会再提示「端口被占用 / 启动失败」。
+  日志由 console 进程内 `logging_setup.setup_logging` 独占接管（非终端即接管），
+  写到 `<state>/console.log`（UTF-8，轮转：单文件 2 MB，保留 3 份历史），
+  supervisor 日志在 `<state>/supervisor.log`；日志与启动打印中的访问口令会被脱敏为 `***`。
+- 右下角托盘是独立小进程（`scripts/tray_app.py`，单实例互斥）：双击图标用带口令的链接
+  打开页面，右键可复制链接、重启控制台、打开日志目录、退出控制台、退出托盘；
+  退出托盘不影响控制台继续运行，`start --no-tray` 可关闭托盘。
+  忘了链接时重新双击 `启动控制台.bat` 也行——控制台已在运行就只补开托盘并打开页面。
 - 登录自启：`powershell -ExecutionPolicy Bypass -File scripts/install_tasks.ps1 -Apply`
-  只注册 `AngeConsole`（登录时启动控制台）；不带 `-Apply` 只打印定义。旧的
-  `AngePipeline` / `AngePipelineWatchdog` / `AngeWatchdog` 需要到任务计划程序手动删除。
+  只注册 `ProductImageConsole`（登录时用 pythonw 启动 `supervisor.py`）；不带 `-Apply` 只打印定义。
+  重新安装会自动清理旧版同功能计划任务；更早的 `AngePipeline` / `AngePipelineWatchdog` / `AngeWatchdog` 看门狗任务需要到任务计划程序手动删除。
 - 分类选图、尺码识别、排版、验收、飞书通知仍串行，不并发。
 - `config.yaml` 的相对路径以仓库根解析，任意工作目录执行均可。
 
 ## 交付与安装
 
-本程序是独立运行的本机服务，不依赖豆包工作或任何云端技能宿主。交给客户时打包整个
-技能目录，客户解压后双击 `安装.bat` 即可，不需要执行命令行。
+本程序是独立运行的本机服务，不依赖豆包工作或任何云端技能宿主。发布与首次安装走 GitHub Releases：
+管理员修改 `VERSION` → 提交并打 tag `vX.Y.Z` → 推送 tag 触发 `.github/workflows/release.yml`（Windows 上跑全量测试、
+校验 tag 与 `VERSION` 一致、构建 `doudian-product-images.zip` 与 `SHA256SUMS.txt` 并创建 Release）。客户从
+Releases 下载 zip 解压一次后双击 `安装.bat` 即可，不需要执行命令行；之后直接在控制台「系统设置 → 版本与更新」
+检查并安装新版本，无需管理员每次发压缩包。本地需要出包时也可执行 `python scripts/build_release.py --out dist`。
 
 管理员一侧只需要提前保证一件事：目标机有 **Python ≥3.10**（勾选 Add to PATH）。
 其余组件由 `安装.bat` 里的 `scripts/install_all.py` 自动补齐：
 
 | 组件 | 安装方式 | 来源 |
 |---|---|---|
-| Node | `scripts/install_node.ps1` 下载便携版解压到 `%LOCALAPPDATA%\ange_node`，失败再 `winget install --id OpenJS.NodeJS.LTS -e --silent` | npmmirror / winget |
+| Node | `scripts/install_node.ps1` 下载便携版解压到 `%LOCALAPPDATA%\product_image_node`，失败再 `winget install --id OpenJS.NodeJS.LTS -e --silent` | npmmirror / winget |
 | 豆包 CLI | `npm install -g @bytedance/doubao-cli --registry=https://registry.npmjs.org/` | 官方 npm 源，失败回退 npmmirror |
 | lark-cli | `npx --yes @larksuite/cli@latest install` | 飞书官方 CLI |
 
@@ -248,17 +310,37 @@ lark-cli 装到 `~/.lark-cli/bin`、豆包装到 `%APPDATA%\npm` 后当前进程
 解压后约 2 GB，C 盘空间不足会失败，装完用 `doubao --version` 验证；
 lark-cli 首次使用要先 `lark-cli config init --new`（输出授权链接），再 `lark-cli auth login`。
 
-`安装.bat` 依次执行：`install_all.py` → `install_tasks.ps1 -Apply` → 打印控制台链接。
-`install_tasks.ps1 -Apply` 注册两个计划任务：
+`安装.bat` 依次执行：`app.bat install` → `install_all.py` → `install_tasks.ps1 -Apply` → 打印控制台链接。
+`install_tasks.ps1 -Apply` 只注册一个计划任务：
 
 | 任务 | 触发 | 作用 |
 |---|---|---|
-| `AngeConsole` | 登录时 | 启动控制台（pythonw，无窗口）；RestartCount=999，进程退出 1 分钟内重启 |
-| `AngeWatchdog` | 每 2 分钟 | 检查 8765 健康；不响应就用启动标记防抖后重新拉起控制台 |
+| `ProductImageConsole` | 登录时 | 用 pythonw 启动 `supervisor.py`（无窗口）；由 supervisor 拉起并守护控制台、托盘、临时隧道；进程退出 1 分钟内重启 |
 
 首次 bootstrap 时若 `config.yaml` 的 `feishu.chat_id` 为空且 lark-cli 已登录，
 `ensure_group.py` 会用机器人建群（群名 `商品图审核-<计算机名>`）、把当前登录用户拉进群
 并直接设为群主，然后写回 `config.yaml`。Python 缺 PyYAML 时这一步由虚拟环境解释器执行。
+
+## 远程更新
+
+- 版本号在根目录 `VERSION`（当前 `1.6.0`）；发布前管理员需把 `scripts/pipeline/updater.py` 的
+  `GITHUB_REPO` 从占位 `OWNER/REPO` 改为真实公开仓库 `owner/repo`，或在工作区 `config.yaml`
+  的 `update.repo` 填写（优先于代码常量）。未配置时控制台检查更新会直接提示「未配置更新仓库」。
+- 控制台「系统设置 → 版本与更新」显示当前版本，可手动「检查更新」并安装新版本；有更新时显示新版本号、发布时间、大小和 Release 说明。只允许在
+  supervisor 托管模式（通过 `启动控制台.bat` / 计划任务正常运行）下触发；直接调试启动
+  `python scripts/console.py` 时会被拒绝，不会在后台静默升级。
+- 更新流程：点击「更新到 vX.Y.Z」→ 下载 Release 的 `SHA256SUMS.txt` 与 `doudian-product-images.zip`
+  到 `<state>/updates/`（默认 `D:\ange_doubao_workspace\.state\updates\`）→ 校验大小、SHA256、
+  zip 路径安全与 `.release-manifest.json` 版本/文件哈希/必需文件 → 等执行器处理完当前款并停止后
+  应用更新。应用时先备份将被覆盖/删除的文件与旧清单到 `<state>/updates/backup-<旧版本>-<时间戳>/`，
+  逐文件临时写入 + `os.replace`，删除旧清单已移除的文件与 `manifest["remove"]` 里的遗留文件
+  （如 `ange.bat`、`scripts/ange.py`），再写入新清单。
+- 应用更新只改程序目录；`requirements.txt` 变化时不在旧控制台进程内升级依赖，而是写待安装标记，重启后由新控制台在加载业务模块前用当前 Python 环境执行 pip（`PIP_INDEXES` 顺序尝试镜像）；安装成功才清理标记，失败则回滚程序文件并由 supervisor 拉起旧版本。
+- 任一环节失败都会尝试回滚到更新前文件，回滚结果（`rollback_ok`、`rollback_error`）与备份路径写入 `<state>/updates/last_result.json`；若自动回滚未能完成，卡片会显示未完成原因和备份位置，需要按备份手工恢复。更新成功后清理本次暂存目录并只保留最近 1 份备份（更新失败时保留暂存与备份便于排查）；控制台下次启动/刷新时在「版本与更新」显示上次结果与失败原因。更新只改程序目录，不覆盖工作区
+  `config.yaml`、`prompts/`、素材、成品和日志；更新成功后控制台自动重启（退出码 42 由 supervisor 拉起），
+  `supervisor.py` 与托盘程序本身仍由旧进程运行，需下次完整停止并重新启动控制台后生效。
+- 客户机不需要 Git 或 GitHub token；GitHub 访问失败（网络/代理/限流/503）时控制台会给出可读错误，
+  可稍后重试，或由管理员从 Releases 手动下载 zip 覆盖程序目录（先停止控制台并保留工作区）。
 
 ## 逐图审核
 
@@ -266,11 +348,17 @@ lark-cli 首次使用要先 `lark-cli config init --new`（输出授权链接）
 纯文本通知：`款名 · 批次 已完成并归档，请复核` + `逐图审核：<链接>`，不附预览图、
 不带卡片按钮（卡片回调依赖后台订阅，默认不可用）。一次性 token 写入 `review_link`
 事件，也可以从控制台「逐图审核」页进入。链接默认指向 `http://<局域网IP>:8765/r/<token>`；
-只有 `review.tunnel_enabled` 开启时才用隧道公网地址。
+只有配置了固定域名 `review.base_url`，或 `review.tunnel_enabled` 开启且隧道正在运行时，才用公网地址。
 
-远端（手机不在同一局域网）用公网隧道。控制台「系统设置 → 公网隧道」有启动/停止按钮，
-`review.tunnel_enabled` 默认 `false`（按需手动开启），开启后控制台启动时会自动拉起，地址直接显示在卡片里；
-也可以手动运行：
+远端（手机不在同一局域网）优先用**固定域名**，临时隧道只作兜底。控制台「系统设置 → 公网访问」
+第一行就是「固定域名（推荐）」：填自己的域名（需自备反向代理或命名隧道）保存后写入
+`review.base_url`，所有分享链接都走它，链接长期不变，同时自动停用临时隧道
+（写 `review.tunnel_enabled: false`）。未配固定域名时，才用下方的「临时隧道（兜底）」：
+点「启动临时隧道」只把 `review.tunnel_enabled` 的期望状态写入配置，由 supervisor 实际拉起；
+`review.tunnel_enabled` 默认 `false`，配置了固定域名时 supervisor 不会运行临时隧道。
+临时隧道每次重连都会换地址，失效后需要重新发送审核通知；长期使用请配固定域名。
+
+也可以手动运行（调试用；`PRODUCT_IMAGE_SUPERVISED=1` 或控制台由 supervisor 托管时不要重复起）：
 
 ```powershell
 # 默认 tunnelmole；也可 --provider serveo / pinggy / cloudflare
@@ -280,19 +368,17 @@ python scripts/resend_card.py wt26101392 --config D:\ange_doubao_workspace\confi
 ```
 
 隧道脚本把地址写到配置里 `staging.root/review_public_url.txt`，仅在 `review.tunnel_enabled`
-开启时才会被用于生成审核链接；关闭时即使文件里有残留地址也一律用局域网 IP。
+开启且未配置 `review.base_url` 时才会被用于生成审核链接。
 `--config` 必须与执行器一致（本机是 `D:\ange_doubao_workspace\config.yaml`），
 否则执行器读不到地址，链接会退回局域网 IP。
 免费隧道被服务端断开是常态（tunnelmole 免费模式不会自己重连，进程会静默退出）；
-`tunnel.py` 现在会守着子进程，掉线后 5 秒起按退避自动重连并把新地址写回文件，
-控制台状态会先显示「启动中…」直到新地址就绪。地址每次重连都会变化，
-需要重新执行 `resend_card.py` 重发通知，旧链接不会恢复。
-tunnelmole 免费隧道无 60 分钟上限，浏览器也没有警告页，日常优先用它。
+`tunnel.py` 会守着子进程，掉线后 5 秒起按退避自动重连并把新地址写回文件，
+supervisor 托管时发现隧道退出会间隔 5 秒重新拉起；控制台状态会先显示「启动中…」直到新地址就绪。
+tunnelmole 免费隧道无 60 分钟上限，浏览器也没有警告页，兜底时优先用它。
 pinggy 免费隧道首次用浏览器打开会先出现一次 “Caution” 页，点 **Enter site** 即可；
 60 分钟后失效，传输量稍大还会被远端断开。serveo 匿名转发约 10~12 分钟过期。
 Cloudflare 免费临时隧道近期常返回 429；localhost.run 带宽极低，大图会卡住。
-需要稳定地址时把 `config.yaml` 的 `review.base_url` 固定为自有域名/命名隧道
-（也可以在控制台「系统设置 → 公网隧道 → 固定域名」直接填，保存即写回该项）。
+固定域名也可以在控制台「系统设置 → 公网访问 → 固定域名」直接填，保存即写回该项。
 看板缩略图 600px、点开大图 1600px，不直接传 4000/6000px 原件，避免公网隧道超时。
 注意：token 即审核口令，公网链接不要转发；长期使用建议再加一层登录。
 
@@ -308,7 +394,7 @@ Cloudflare 免费临时隧道近期常返回 429；localhost.run 带宽极低，
 ## 配置
 
 - 工作区由 `scripts/bootstrap.py` / `scripts/run_once.py` 首次运行自动生成：
-  `D:/ange_doubao_workspace/`（无 D 盘退用户目录，`ANGE_WORKSPACE` 可覆盖），
+  `D:/ange_doubao_workspace/`（无 D 盘退用户目录，`PRODUCT_IMAGE_WORKSPACE` 可覆盖），
   内含 `_商品图片模板/`、`商品素材库/_通用图/`、`_参考图库/`、`.state/`（`staging/` 暂存产物 + 状态文件）和 config。
   旧工作区的 `.tmp/p1b/staging/` 配置继续兼容；可把 `staging.root` 改为 `.state/staging` 并新增 `state.root: .state` 迁移。
 - `config.yaml`：工作区里自动生成的那份才是运行配置（`watch.root`、`staging.root`、
@@ -323,15 +409,22 @@ Cloudflare 免费临时隧道近期常返回 429；localhost.run 带宽极低，
 - `service` 段控制执行器调度：`auto_enabled`（默认 `false`）、`run_window`（默认 `19:00–08:00`，
   缺省时回退到 `watch.run_window`）、`scan_seconds`（默认 5）。面板保存设置会写回工作区
   `config.yaml`，并保留一份 `.bak-<时间戳>` 备份；YAML 注释不会保留。
+- `watermark` 段控制细节图文字水印：`text`（文案，默认空=不加水印，最多 60 字）、`font`
+  （字体文件名或绝对路径，默认 `msyh.ttc`）、`size`（字号 12–300，默认 68）、`color`
+  （`#RRGGBB`，默认 `#FFFFFF`）、`position_y`（垂直位置 0–1，默认 0.5 居中）。水印只叠加在
+  细节图上，白底主图不加字；控制台「系统设置 → 水印」保存会写回工作区 `config.yaml` 并留备份，
+  执行器运行中会在当前款完成后重启生效。旧工作区升级后默认无水印，需要时在控制台首次设置。
+- `update` 段可选 `repo`（默认空串，如 `"owner/repo"`）：覆盖 `scripts/pipeline/updater.py` 内的
+  `GITHUB_REPO`，用于把客户机指向实际的公开 GitHub 仓库；留空时使用代码常量，常量仍是占位
+  `OWNER/REPO` 时检查更新会提示未配置。工作区配置里的修改优先，不需要改程序文件即可切换仓库。
 - `feishu` 段：`identity` 默认 `bot`（机器人身份发消息）；写 `user` 用用户身份，
   旧版 lark-cli 不支持 `--as` 时显式留空；`callbacks` 默认 `true`，执行器启动时自动探测
   `card.action.trigger` 订阅：探测成功卡片带按钮，飞书应用没订阅时自动降级为纯通知、
   审核走控制台（不需要客户改任何配置），探测结果落在 `<state>/lark_callbacks.enabled`。
-- `review.tunnel_enabled`（默认 `false`，需要开机自动拉起时设为 `true`）；
-  `review.tunnel_provider` 默认 `tunnelmole`，可选 `serveo` / `pinggy` / `cloudflare` / `localhostrun`。
-  临时隧道每次重启都会换地址；需要固定链接就在控制台「系统设置 → 公网隧道 → 固定域名」
-  填自己的域名（写入 `review.base_url`，需自备反代或命名隧道），填了所有分享链接都走它，
-  留空则回到临时隧道/局域网自动地址。
+- `review.base_url`（推荐优先配置的固定域名）；`review.tunnel_enabled`（默认 `false`，
+  作为临时隧道兜底开关）；`review.tunnel_provider` 默认 `tunnelmole`，可选 `serveo` / `pinggy` /
+  `cloudflare` / `localhostrun`。supervisor 只在 `tunnel_enabled=true` 且 `base_url` 为空时运行
+  临时隧道；配置固定域名后所有分享链接都走它，不再依赖临时隧道。未配置时退回临时隧道/局域网自动地址。
 - 提示词目录默认是 `config.yaml` 同级的 `prompts/`（不写在 config 里也能用）；
   `prompts_root` 可显式指定别的路径，相对路径按技能仓库根解析。
 - 豆包提示词一律经 stdin 传（`-p -`）：Windows 的 `doubao.cmd` 是 cmd.exe shim，命令行参数里的换行会被截断。
@@ -355,6 +448,20 @@ python scripts/run_once.py --max-tasks 1
 
 ### 未发布（单进程与工程化整改）
 
+- 运行方式收口：新增统一入口 `scripts/app.py` / `app.bat`（install/start/stop/restart/status/
+  open/logs/doctor/run-once），旧 `start_console.py` / `restart_console.py` 与根目录 bat 保留为
+  转发薄壳；新增 `supervisor.py` 拉起并守护控制台、独立托盘与临时隧道，控制台重启以退出码 `42`
+  通知 supervisor 重新拉起（当前款完成后才退出/重启，隧道不断）。
+- 托盘改为独立进程 `scripts/tray_app.py`（单实例互斥、控制台健康检查），退出托盘不影响控制台；
+  菜单补齐「打开日志目录」「退出控制台」「退出托盘」。
+- 日志由 console 进程内 `setup_logging` 独占接管（非终端即接管，强制 UTF-8、2 MB×3 轮转、
+  口令脱敏），supervisor 日志单独写 `<state>/supervisor.log`。
+- 公网访问改为固定域名优先、临时隧道兜底：控制台「系统设置 → 公网访问」固定域名前置并标推荐，
+  保存固定域名时自动关闭临时隧道；临时隧道期望状态写入配置，由 supervisor 托管启停。
+- 新增跨进程执行锁 `pipeline/exec_lock.py`（`.state/executor.lock`）：控制台内执行器与
+  `run.py` / `run_once.py` 互斥，避免重复处理同一批款。
+- 计划任务改用 pythonw 启动 `supervisor.py`（修复 Apply 时误用 python 弹黑窗），只注册
+  `ProductImageConsole` 一个任务，删除旧看门狗死分支；相对路径统一按技能根目录解析。
 - 执行器并入控制台进程（`pipeline/executor.py` + 进程内 `ServiceManager`）：去掉 `run.py` 子进程、
   PID/心跳/停止标记文件与外部看门狗计划任务；`restart_console.py` 全部走 HTTP 接口优雅重启。
 - 口令脱敏（`pipeline/sanitize.py`）：控制台日志与启动打印中的 `token`/审核路径一律替换为 `***`。
@@ -362,10 +469,25 @@ python scripts/run_once.py --max-tasks 1
   `config.yaml` 备份只保留最近 10 份。
 - 拆分大文件：`review_routes.py`、`deps.py`、`executor.py`，控制台与审核页的 CSS/JS 抽到
   `pipeline/static/`，HTML 仅保留页面骨架。
+- 文档：README 与使用说明补充提示词目录结构（工作区 `prompts/`、`categories/`、`.versions/`）
+  及更新维护方法（控制台维护、手工修改约束、版本回滚与备份、升级覆盖边界）。
 - 选图与逐图版本选择结果落 `selections` 表（查询优先读表，事件流水保留作审计并兼容旧库回退）。
 - 统一日志（`logging_setup.py`，2 MB × 3 轮转并脱敏）与状态目录（`state_paths.py`）：
   新工作区默认 `.state/`（状态文件）与 `.state/staging/`（暂存产物），配置 `state.root` 可覆盖，
   旧配置继续沿用 `staging.root`。
+- 水印通用化：文案、字体、字号、颜色、垂直位置改由工作区 `config.yaml` 的 `watermark` 段控制，
+  控制台「系统设置 → 水印」可直接编辑保存并在执行器运行中热重启生效；留空不加水印，只作用于细节图，
+  旧工作区默认无水印。
+- 去品牌命名：入口改为根目录 `app.bat` / `scripts/app.py`，环境变量改为 `PRODUCT_IMAGE_WORKSPACE` /
+  `PRODUCT_IMAGE_SUPERVISED` / `PIP_INDEX_URL`，计划任务改为 `ProductImageConsole`，内部 Cookie、响应头、
+  托盘标识与便携 Node 目录同步通用化（旧 `ange_node` 仍兼容读取，旧同功能任务重装自动清理）；
+  默认工作区目录名保留 `ange_doubao_workspace`。
+- 远程更新：新增 `VERSION`（1.6.0）、`pipeline/app_version.py`、`pipeline/updater.py`、
+  `scripts/build_release.py`、`.github/workflows/release.yml` 与控制台「系统设置 → 版本与更新」卡片；
+  支持 GitHub Releases 检查、下载校验（SHA256 / 清单 / zip 路径安全）、等待当前款完成后平滑重启安装、
+  requirements 变化在重启后新进程启动阶段自动 pip、失败回滚与 `last_result.json`（含回滚结果与备份路径）记录；暂存/备份统一在
+  `<state>/updates/`，成功应用后清理暂存并按策略保留最近 1 份备份；`update.repo` 可覆盖仓库地址（发布前需将 `updater.GITHUB_REPO` 从占位改为真实仓库）。
+  控制台首次从旧版本升级到 1.6.0 仍建议重新运行一次 `安装.bat` 以迁移计划任务名。
 
 ### v1.5.7（2026-12-12）
 
@@ -524,7 +646,7 @@ python scripts/run_once.py --max-tasks 1
   完整路径；同时会到 `%APPDATA%\npm` 与 `~/.lark-cli/bin` 查找刚装好的豆包 / lark-cli，
   PATH 未刷新也能识别
 - 新增 Node.js 自动安装：`scripts/install_node.ps1` 从 npmmirror 下载 LTS 便携版解压到
-  `%LOCALAPPDATA%\ange_node`（免管理员、不弹 UAC），失败再走 winget
+  `%LOCALAPPDATA%\product_image_node`（免管理员、不弹 UAC），失败再走 winget
 - 豆包 CLI 安装后先验证能实际运行（`doubao --version`）；shim 存在但包文件缺失时
   自动卸载重装
 - 飞书登录兼容新版 lark-cli：未初始化时自动执行 `config init --new`，把授权链接打印到
@@ -568,8 +690,8 @@ python scripts/run_once.py --max-tasks 1
   运行窗口、扫描间隔可在面板修改，保存后原子写回 `config.yaml` 并备份
 - 系统设置新增豆包/飞书账号状态、登录、退出（后台任务原样显示链接/二维码），
   以及飞书审核群 `chat_id` 保存与测试消息
-- `install_tasks.ps1` 只注册登录时启动 `AngeConsole`，不再注册业务定时任务与看门狗
-- 送审只发审批卡片，不再逐张推送图片；每轮审核全量展示磁盘上的成品（含加 logo 的排版图）
+- `install_tasks.ps1` 只注册登录时启动 `ProductImageConsole`，不再注册业务定时任务与看门狗
+- 送审只发审批卡片，不再逐张推送图片；每轮审核全量展示磁盘上的成品（含水印的排版图）
 - 部分重跑不再清空整个 `layout/`，未重做的排版图保留；主图部分重跑会带入其他颜色旧主图，
   用于重算白底、规格与组合图
 - 新增 `03_成图/细节图3x4/`：由已审核的 1:1 细节图居中裁切派生 3:4（900×1200），

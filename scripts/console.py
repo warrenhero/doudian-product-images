@@ -18,24 +18,25 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = ROOT.parents[1]
+REPO_ROOT = ROOT
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from pipeline import console_launcher  # noqa: E402
-from pipeline import prompts as prompt_store  # noqa: E402
+from pipeline import updater  # noqa: E402
 from pipeline.config import UNIFIED_PORT, load_config, resolve_paths  # noqa: E402
-from pipeline.console_server import ConsoleServer  # noqa: E402
-from pipeline.logging_setup import setup_logging  # noqa: E402
-from pipeline.state_paths import DB_FILE, state_file  # noqa: E402
-from pipeline.orchestrator import build_deps  # noqa: E402
-from pipeline.rules import rules_fingerprint  # noqa: E402
+from pipeline.logging_setup import is_interactive, setup_logging  # noqa: E402
+from pipeline.state_paths import DB_FILE, state_file, state_root  # noqa: E402
 from pipeline.workspace import default_root  # noqa: E402
 
 
 def _prepare_streams(cfg) -> None:
-    """统一日志：pythonw（没有控制台窗口）时把 stdout/stderr 接到轮转日志。"""
-    if sys.stdout is not None and sys.stderr is not None:
+    """统一日志：后台启动（pythonw、重定向、管道）时由进程内日志独占接管。
+
+    pythonw 的 stdout 重定向到 NUL 时 isatty() 仍可能返回 True，必须用
+    is_interactive() 识别真实终端，否则后台日志会全部丢失。
+    """
+    if is_interactive():
         return
     setup_logging(cfg)
 
@@ -51,6 +52,17 @@ def main(argv: list[str] | None = None) -> int:
             else default_root() / "config.yaml")
     cfg = resolve_paths(load_config(path), REPO_ROOT)
     _prepare_streams(cfg)
+    try:
+        updater.run_pending_requirements(state_root(cfg), sys.executable, ROOT)
+    except Exception as exc:
+        sys.stderr.write(f"安装更新依赖失败：{type(exc).__name__}: {exc}\n")
+        print(f"安装更新依赖失败：{exc}")
+        # 失败时已回滚程序文件；退出码 42 让 supervisor 拉起回滚后的旧版本。
+        return console_launcher.EXIT_RESTART
+    from pipeline import prompts as prompt_store
+    from pipeline.console_server import ConsoleServer
+    from pipeline.orchestrator import build_deps
+    from pipeline.rules import rules_fingerprint
     host = args.host if args.host is not None else cfg.console.host
     # 端口强制统一 8765：审核链接与面板链接必须落在同一个应用上。
     cfg = dataclasses.replace(
@@ -75,14 +87,8 @@ def main(argv: list[str] | None = None) -> int:
     from pipeline.sanitize import redact_url
     print(f"统一控制台：{redact_url(console_launcher.access_url(cfg))}")
 
-    def _on_ready() -> None:
-        # 托盘图标只在端口真的绑上之后才拉，避免和另一个实例抢端口时残留图标
-        if not args.no_tray:
-            from pipeline import tray
-            tray.start(cfg, path)
-
     try:
-        server.serve_forever(on_ready=_on_ready)
+        server.serve_forever()
     except KeyboardInterrupt:
         print("已停止")
     except OSError as exc:
@@ -96,6 +102,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     finally:
         server.shutdown()
+    if server.restart_requested:
+        return console_launcher.EXIT_RESTART
     return 0
 
 

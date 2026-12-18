@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from pipeline.proc import find_cli, no_window, resolve_cli
+from pipeline.proc import find_cli, no_window, portable_node_dirs, resolve_cli
 
 RunFn = Callable[[list[str], int], tuple[int, str]]
 
@@ -71,11 +71,9 @@ def _cli(*names: str) -> str | None:
 
 def _prepend_node_path() -> None:
     """便携 Node 装到 LOCALAPPDATA 后，让当前进程里的 npm/doubao 子进程也能找到 node。"""
-    local = os.environ.get("LOCALAPPDATA")
-    if not local:
-        return
-    folder = Path(local) / "ange_node" / "node"
-    if not (folder / "node.exe").is_file():
+    folder = next((item for item in portable_node_dirs()
+                   if (item / "node.exe").is_file()), None)
+    if folder is None:
         return
     current = os.environ.get("PATH", "")
     if str(folder).lower() not in current.lower():

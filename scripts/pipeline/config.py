@@ -1,5 +1,6 @@
 import dataclasses
 import os
+import re
 import shutil
 import time as _time
 from dataclasses import dataclass
@@ -7,6 +8,8 @@ from datetime import time
 from pathlib import Path
 
 import yaml
+
+_WATERMARK_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 # 统一控制台端口：审核看板、管理面板、服务控制都在同一个 Web 应用里。
 UNIFIED_PORT = 8765
@@ -92,6 +95,17 @@ class ServiceConfig:
 
 
 @dataclass(frozen=True)
+class WatermarkConfig:
+    """细节图水印：文案为空不绘制；字号/位置按 1200×1200 画布定义。"""
+
+    text: str = ""
+    font: str = "msyh.ttc"
+    size: int = 68
+    color: str = "#FFFFFF"
+    position_y: float = 0.5
+
+
+@dataclass(frozen=True)
 class Config:
     watch_root: Path
     staging_root: Path
@@ -108,6 +122,8 @@ class Config:
     review: ReviewConfig = ReviewConfig()
     console: ConsoleConfig = ConsoleConfig()
     service: ServiceConfig = ServiceConfig()
+    watermark: WatermarkConfig = WatermarkConfig()
+    update_repo: str = ""             # GitHub Releases 仓库 owner/repo；留空用 updater 常量
     prompts_root: Path | None = None  # 留空时用技能自带 assets/prompts（只读默认）
     state_root: Path | None = None    # 运行时状态目录；None 时沿用 staging_root（兼容旧配置）
 
@@ -115,6 +131,28 @@ class Config:
 def _parse_time(text: str) -> time:
     hour, minute = text.split(":")
     return time(int(hour), int(minute))
+
+
+def _watermark_config(data: dict) -> WatermarkConfig:
+    """读取并清洗水印配置；旧工作区没有该段或值非法时回落默认值。"""
+    raw = data.get("watermark") if isinstance(data.get("watermark"), dict) else {}
+    text = str(raw.get("text") or "").strip()
+    font = str(raw.get("font") or "").strip() or "msyh.ttc"
+    try:
+        size = int(raw.get("size", 68))
+    except (TypeError, ValueError):
+        size = 68
+    size = min(300, max(12, size))
+    color = str(raw.get("color") or "").strip()
+    if not _WATERMARK_COLOR_RE.match(color):
+        color = "#FFFFFF"
+    try:
+        position_y = float(raw.get("position_y", 0.5))
+    except (TypeError, ValueError):
+        position_y = 0.5
+    position_y = min(1.0, max(0.0, position_y))
+    return WatermarkConfig(text=text, font=font, size=size, color=color,
+                           position_y=position_y)
 
 
 def load_config(path: Path) -> Config:
@@ -137,6 +175,7 @@ def load_config(path: Path) -> Config:
     review = data.get("review") or {}
     console = data.get("console") or {}
     service = data.get("service") or {}
+    update = data.get("update") if isinstance(data.get("update"), dict) else {}
     service_start, service_end = service.get("run_window") or (start, end)
     return Config(
         watch_root=Path(watch["root"]),
@@ -200,6 +239,8 @@ def load_config(path: Path) -> Config:
             callbacks=bool(feishu.get("callbacks", True)),
         ),
         verify=verify,
+        watermark=_watermark_config(data),
+        update_repo=str(update.get("repo") or "").strip(),
         reference=ReferenceConfig(
             enabled=reference["enabled"],
             max_images=reference["max_images"],

@@ -27,12 +27,13 @@ from PIL import Image
 from . import state
 from .callbacks import CallbacksNotSubscribed, consume, mark_available, parse_action
 from .config import Config
+from .exec_lock import ExecutionLock, ExecutorBusy
 from .feishu import _run_in
 from .orchestrator import ENQUEUE_REFUSED, Deps, Orchestrator, local_now, task_id_of
 from .prompts import root_of
 from .rules import rules_fingerprint
 from .settle import Snapshot, SettleTracker, has_ready_flag, input_root, iter_products, snapshot
-from .state_paths import state_root
+from .state_paths import EXEC_LOCK_FILE, state_root
 
 ROOT = Path(__file__).resolve().parents[2]
 EXCLUDE_DIRS = {"新建文件夹", "抖音", "03_成图"}  # 产物子目录，不参与落定统计
@@ -143,6 +144,8 @@ class Service:
                                layout=cfg.watch_layout, input_dir=cfg.input_dir)
         self.work: queue.Queue[Path] = queue.Queue()
         self.stop = threading.Event()
+        self._exec_lock = ExecutionLock(self.db_path.parent / EXEC_LOCK_FILE)
+        self._lock_held = False
 
     @property
     def stop_requested(self) -> bool:
@@ -151,6 +154,21 @@ class Service:
     def request_stop(self) -> None:
         """请求优雅停止：当前款处理完后 worker 退出。"""
         self.stop.set()
+
+    def acquire_lock(self) -> None:
+        """占用状态库执行锁；已被其他执行器占用时抛 ExecutorBusy。"""
+        if self._lock_held:
+            return
+        if not self._exec_lock.acquire():
+            raise ExecutorBusy(
+                "已有执行器在运行（控制台执行器或 run.py），请先停止当前执行器后再试")
+        self._lock_held = True
+
+    def release_lock(self) -> None:
+        if not self._lock_held:
+            return
+        self._lock_held = False
+        self._exec_lock.release()
 
     def init_store(self) -> None:
         """建库与建表（幂等）。"""
@@ -315,6 +333,8 @@ class Service:
         worker=False（--scan-only）时主线程直接入队，不启动执行/回调线程。
         优雅停止时先等工作线程把当前款跑完，再停止回调线程。
         """
+        if worker:
+            self.acquire_lock()
         threads: list[threading.Thread] = []
         worker_thread: threading.Thread | None = None
 
@@ -370,14 +390,20 @@ class Service:
                     _log(f"线程 {thread.name} 未在 {THREAD_JOIN_SECONDS} 秒内退出，进程结束时强制终止")
             if graceful:
                 _log("执行器已停止")
+            if worker:
+                self.release_lock()
 
     def run_once(self) -> str:
         """单轮：启动检查、扫描入队、过期检查、执行一款。返回执行的 task_id，无事可做为空串。"""
         # 单次运行没有“下一轮扫描”，已静置够 settle_seconds 的款当轮就要入队
         self.watcher.tracker.allow_mtime_seed = True
-        with self._open() as orch:
-            self._startup(orch)
-            now = self.clock()
-            self._drain(orch, self.watcher.scan(now), now)
-            orch.expire_cycle(now)
-            return orch.run_cycle(now)
+        self.acquire_lock()
+        try:
+            with self._open() as orch:
+                self._startup(orch)
+                now = self.clock()
+                self._drain(orch, self.watcher.scan(now), now)
+                orch.expire_cycle(now)
+                return orch.run_cycle(now)
+        finally:
+            self.release_lock()

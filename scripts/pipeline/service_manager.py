@@ -45,6 +45,8 @@ class ServiceManager:
         self._scheduler: threading.Thread | None = None
         self._paused = False
         self._restart_pending = False
+        # 退出/更新期间禁止再启动执行器，避免与新版本文件替换交叉执行。
+        self._exiting = False
         # 手动启动：不受自动开关与运行窗口约束，一直保持到用户停止或重启。
         self._manual_run = False
         self._service: Service | None = None
@@ -104,6 +106,7 @@ class ServiceManager:
             "paused": self._paused,
             "manual_run": self._manual_run,
             "in_window": self._in_window(),
+            "exiting": self._exiting,
             "config_path": str(self.config_path),
         }
 
@@ -120,8 +123,23 @@ class ServiceManager:
 
     # ------------------------------------------------------------ 启动/停止
 
+    def _ensure_active(self) -> None:
+        if self._exiting:
+            raise RuntimeError("控制台正在退出，无法启动或重启执行器")
+
+    def begin_shutdown(self) -> None:
+        """控制台开始退出/应用更新：永久禁止再拉起执行器，并请求当前款完成后停止。"""
+        with self._lock:
+            self._exiting = True
+            self._paused = True
+            self._manual_run = False
+            self._restart_pending = False
+            if self._service is not None:
+                self._stop_service()
+
     def start(self, *, manual: bool = True) -> tuple[dict, str]:
         with self._lock:
+            self._ensure_active()
             st = self.status()
             if st["running"]:
                 return st, "already_running"
@@ -133,6 +151,7 @@ class ServiceManager:
 
     def _spawn(self) -> None:
         """在当前进程内启动执行器线程。"""
+        self._ensure_active()
         if not self.config_path.is_file():
             raise FileNotFoundError(f"配置文件不存在：{self.config_path}")
         self.staging.mkdir(parents=True, exist_ok=True)
@@ -146,9 +165,14 @@ class ServiceManager:
         )
         thread = threading.Thread(target=self._run_service, args=(service,),
                                   name="executor-worker", daemon=True)
+        try:
+            service.acquire_lock()
+            thread.start()
+        except Exception:
+            service.release_lock()
+            raise
         self._service = service
         self._thread = thread
-        thread.start()
 
     def _run_service(self, service: Service) -> None:
         try:
@@ -171,6 +195,7 @@ class ServiceManager:
     def restart(self) -> tuple[dict, str]:
         """先让当前款跑完再在当前进程内重新启动执行器；由调度线程在旧线程退出后接续。"""
         with self._lock:
+            self._ensure_active()
             st = self.status()
             if not st["running"]:
                 self._paused = False
@@ -188,6 +213,7 @@ class ServiceManager:
     def run_now(self) -> tuple[dict, str]:
         """确保执行器在跑，并给队列里的款写入立即处理标记（越窗优先执行）。"""
         with self._lock:
+            self._ensure_active()
             self._mark_run_now()
             st = self.status()
             started = False
@@ -221,13 +247,17 @@ class ServiceManager:
 
     # ------------------------------------------------------------ 调度
 
-    def set_config(self, cfg) -> None:
+    def set_config(self, cfg, deps=None) -> None:
         with self._lock:
-            was_auto = bool(getattr(self.cfg.service, "auto_enabled", False))
+            was_auto = bool(getattr(getattr(self.cfg, "service", None),
+                                    "auto_enabled", False))
             self.cfg = cfg
+            if deps is not None:
+                self._deps = deps
             # 用户刚刚打开「自动处理」：清掉之前手动停止留下的暂停标记，
             # 否则调度线程会一直认为用户要停，到点也不会自动启动。
-            if not was_auto and cfg.service.auto_enabled:
+            if not was_auto and getattr(getattr(cfg, "service", None),
+                                        "auto_enabled", False):
                 self._paused = False
 
     def start_scheduler(self) -> None:
@@ -248,6 +278,8 @@ class ServiceManager:
     def tick(self) -> None:
         """自动开关 + 运行窗口 + 重启请求的单一决策点。"""
         with self._lock:
+            if self._exiting:
+                return
             st = self.status()
             if self._restart_pending:
                 if not st["running"]:
@@ -283,10 +315,13 @@ class ServiceManager:
             return False
 
     def shutdown(self, *, write_stop: bool = True) -> None:
-        """停止调度线程；控制台退出时顺手请求执行器在当前款完成后停止。"""
+        """停止调度线程；控制台退出时等当前款处理完再停止执行器。"""
         self._scheduler_stop.set()
         if self._scheduler is not None:
             self._scheduler.join(3)
         if write_stop and self.status()["running"]:
             self._manual_run = False
             self._stop_service()
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                thread.join()

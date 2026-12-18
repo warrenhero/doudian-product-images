@@ -1,9 +1,12 @@
 """抖音层排版：细节图落版、白底主图、单主图与功能图（全部 PIL 实现）。
 
-画布、dpi、logo 文案与宽度、背景色、注释表全部从 rules/layout.yaml 读取，
-本模块只负责按规则渲染。
+画布、dpi、背景色、注释表从 rules/layout.yaml 读取，水印文案/字体/字号/颜色/
+位置从工作区 config.yaml 的 watermark 段读取。
 """
 
+import os
+import sys
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -19,12 +22,20 @@ _LIGHT_LUMA = 200.0
 _DARK_LUMA = 45.0
 # 主色采样的缩略尺寸（取平均色用，避免对 6000×4000 逐像素计算）
 _DOMINANT_SAMPLE = (64, 64)
-# logo 字体（英文）与注释字体（需带中文字形）；缺失时回退 Pillow 默认字体
-_LOGO_FONT_NAME = "arialbd.ttf"
-_LOGO_FONT_SIZE = 90
+# 注释字体（需带中文字形）与颜色；缺失时回退 Pillow 默认字体
 _NOTE_FONT_NAME = "msyh.ttc"
 _NOTE_FONT_SIZE = 40
 _NOTE_COLOR = (60, 60, 60)
+# 水印两侧最小安全边距与常见字体候选
+_WATERMARK_MARGIN = 40
+_COMMON_FONTS = (
+    ("msyh.ttc", "微软雅黑"),
+    ("msyhbd.ttc", "微软雅黑粗体"),
+    ("simhei.ttf", "黑体"),
+    ("simsun.ttc", "宋体"),
+    ("arial.ttf", "Arial"),
+    ("arialbd.ttf", "Arial Bold"),
+)
 # 功能图布局：边距、底部注释带高、面料方图边长
 _COLLAGE_MARGIN = 60
 _COLLAGE_NOTE_BAND = 120
@@ -56,6 +67,54 @@ def _load_font(name: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.Image
         return ImageFont.truetype(name, size)
     except OSError:
         return ImageFont.load_default(size)
+
+
+@lru_cache(maxsize=64)
+def resolve_font(font: str) -> Path | None:
+    """把字体文件名或绝对路径解析为本机字体文件；找不到返回 None。"""
+    name = str(font or "").strip()
+    if not name:
+        return None
+    candidate = Path(name).expanduser()
+    if candidate.is_absolute():
+        return candidate if candidate.is_file() else None
+    if any(sep in name for sep in ("/", "\\")):
+        return None
+    dirs: list[Path] = []
+    if os.name == "nt":
+        windir = Path(os.environ.get("WINDIR") or r"C:\Windows")
+        dirs.append(windir / "Fonts")
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            dirs.append(Path(local) / "Microsoft" / "Windows" / "Fonts")
+    elif sys.platform == "darwin":
+        dirs.extend([Path("/System/Library/Fonts"), Path("/Library/Fonts"),
+                     Path.home() / "Library" / "Fonts"])
+    else:
+        dirs.extend([Path("/usr/share/fonts"), Path.home() / ".local" / "share" / "fonts"])
+    target = name.lower()
+    for folder in dirs:
+        direct = folder / name
+        if direct.is_file():
+            return direct
+        if folder.is_dir():
+            try:
+                for path in folder.rglob("*"):
+                    if path.is_file() and path.name.lower() == target:
+                        return path
+            except OSError:
+                continue
+    return None
+
+
+def font_available(font: str) -> bool:
+    return resolve_font(font) is not None
+
+
+def common_fonts() -> list[dict[str, str]]:
+    """本机可用的常见字体，供控制台水印字体下拉使用。"""
+    return [{"value": value, "label": label}
+            for value, label in _COMMON_FONTS if resolve_font(value) is not None]
 
 
 def _save(img: Image.Image, out: Path, dpi: int) -> Path:
@@ -98,24 +157,54 @@ def _fit_within(img: Image.Image, box_w: int, box_h: int) -> Image.Image:
     return img.resize(size, Image.Resampling.LANCZOS)
 
 
-def _draw_logo(canvas: Image.Image, text: str, center_y: int, rule: dict) -> None:
-    """文字先用字体栅格化并裁到墨迹 bbox，再按比例缩放到 logo_width（Image.resize，LANCZOS），水平居中、纵向中心落在 center_y。"""
-    font = _load_font(_LOGO_FONT_NAME, _LOGO_FONT_SIZE)
+def _draw_watermark(canvas: Image.Image, watermark: dict, rule: dict) -> None:
+    """按水印配置绘制文字：空文案不画；超出可用宽度时等比缩宽后水平居中。
+
+    字体/字号/颜色/位置均来自 watermark 配置；字体缺失时依次回退微软雅黑、
+    Arial Bold 与 Pillow 默认字体，保证出图不中断。
+    """
+    text = str(watermark.get("text") or "").strip()
+    if not text:
+        return
+    font_name = str(watermark.get("font") or "").strip()
+    try:
+        size = int(watermark.get("size", 68))
+    except (TypeError, ValueError):
+        size = 68
+    size = min(300, max(12, size))
+    font_path = resolve_font(font_name) or resolve_font("msyh.ttc") or resolve_font("arialbd.ttf")
+    if font_path is not None:
+        font = _load_font(str(font_path), size)
+    else:
+        font = ImageFont.load_default(size)
     left, top, right, bottom = font.getbbox(text)
     text_w, text_h = right - left, bottom - top
+    if text_w <= 0 or text_h <= 0:
+        return
     ink = Image.new("L", (text_w, text_h), 0)
     ImageDraw.Draw(ink).text((-left, -top), text, font=font, fill=255)
-    width = rule["logo_width"]
-    height = max(1, round(text_h * width / text_w))
-    ink = ink.resize((width, height), Image.Resampling.LANCZOS)
+    max_width = max(1, canvas.width - 2 * _WATERMARK_MARGIN)
+    if text_w > max_width:
+        scale = max_width / text_w
+        ink = ink.resize((max_width, max(1, round(text_h * scale))),
+                         Image.Resampling.LANCZOS)
+    width, height = ink.size
     x = (canvas.width - width) // 2
-    y = round(center_y - height / 2)
-    color = ImageColor.getrgb(rule.get("logo_color", "#FFFFFF"))
+    try:
+        position_y = min(1.0, max(0.0, float(watermark.get("position_y", 0.5))))
+    except (TypeError, ValueError):
+        position_y = 0.5
+    y = round(canvas.height * position_y - height / 2)
+    y = min(max(y, 0), max(0, canvas.height - height))
+    try:
+        color = ImageColor.getrgb(str(watermark.get("color") or "#FFFFFF"))
+    except ValueError:
+        color = (255, 255, 255)
     canvas.paste(Image.new("RGB", ink.size, color), (x, y), ink)
 
 
-def render_detail(src: Path, out: Path, bg: str, logo: str, rule: dict) -> Path:
-    """源图按主体居中裁 1:1 → 缩放到画布 → 铺背景 → 叠 logo。
+def render_detail(src: Path, out: Path, bg: str, watermark: dict, rule: dict) -> Path:
+    """源图按主体居中裁 1:1 → 缩放到画布 → 铺背景 → 叠水印。
 
     6000×4000 裁成方形时只能留中间 4000 宽，按主体 bbox 中心取窗口，
     保证本张要展示的部位（袖口/领口）不被居中裁掉。
@@ -135,7 +224,7 @@ def render_detail(src: Path, out: Path, bg: str, logo: str, rule: dict) -> Path:
     square = square.resize((w, h), Image.Resampling.LANCZOS)
     base = Image.new("RGB", (w, h), ImageColor.getrgb(bg))
     base.paste(square, (0, 0), square)
-    _draw_logo(base, logo, rule["logo_y_default"], rule)
+    _draw_watermark(base, watermark, rule)
     return _save(base, out, rule["dpi"])
 
 
@@ -148,14 +237,14 @@ def render_white_main(png: Path, out: Path, rule: dict) -> Path:
     return _save(base, out, rule["dpi"])
 
 
-def render_single_main(png: Path, out: Path, bg: str, logo: str, rule: dict) -> Path:
-    """主体居中于 logo_y_single 处（主体中部），logo 叠在同一纵坐标。"""
+def render_single_main(png: Path, out: Path, bg: str, watermark: dict, rule: dict) -> Path:
+    """主体居中单主图；保留水印绘制能力，当前主流程未调用。"""
     w, h = rule["canvas"]
-    center_y = rule["logo_y_single"]
+    center_y = round(h * min(1.0, max(0.0, float(watermark.get("position_y", 0.5)))))
     subject = _fit_within(_subject_rgba(png), w, round(h * _SUBJECT_HEIGHT_RATIO))
     base = Image.new("RGB", (w, h), ImageColor.getrgb(bg))
     base.paste(subject, ((w - subject.width) // 2, round(center_y - subject.height / 2)), subject)
-    _draw_logo(base, logo, center_y, rule)
+    _draw_watermark(base, watermark, rule)
     return _save(base, out, rule["dpi"])
 
 
@@ -196,8 +285,8 @@ def render_feature_collage(png: Path, fabric: Path | None, note: str | None,
 
 
 def render_all(refined: RefineResult, out_dir: Path, category: str, material: str,
-               rule: dict) -> list[Path]:
-    """细节图按各自主色选背景排版为 细节图-1..N；main_png 非 None 时白底图续编为 细节图-(N+1)（纯白无 logo）。
+               rule: dict, watermark: dict) -> list[Path]:
+    """细节图按各自主色选背景排版为 细节图-1..N；main_png 非 None 时白底图续编为 细节图-(N+1)（纯白无水印）。
 
     material 参数当前未使用：功能图不在此产出，由调用方另行调用 render_feature_collage。
     main_png 为 None 时只返回细节图；单主图同样由调用方产出。
@@ -212,12 +301,12 @@ def render_all(refined: RefineResult, out_dir: Path, category: str, material: st
             if asset.kind != "detail":
                 continue
             outputs.append(render_detail(asset.path, out_dir / f"{asset.path.stem}.jpg",
-                                         bg, rule["logo_text"], rule))
+                                         bg, watermark, rule))
         return outputs
     for index, src in enumerate(refined.detail_jpgs, start=1):
         bg = pick_background(_dominant_color(src), category, rule)
         outputs.append(render_detail(src, out_dir / f"细节图-{index}.jpg", bg,
-                                     rule["logo_text"], rule))
+                                     watermark, rule))
     if refined.main_png is not None:
         white_index = len(refined.detail_jpgs) + 1
         outputs.append(render_white_main(refined.main_png,

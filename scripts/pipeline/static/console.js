@@ -9,7 +9,7 @@ const GROUPS = [
 const TAB_KEYS = new Set(["pending", "running", "review", "archive", "done", "failed"]);
 
 const state = { group: "all", query: "", watchRoot: "", view: "queue", service: null,
-                promptCategory: "" };
+                promptCategory: "", publicBaseUrl: "" };
 let toastTimer = null;
 let settingsDirty = false;
 const jobWatchers = {};
@@ -22,7 +22,7 @@ function esc(value) {
 
 /* ---------------- 设置卡片：折叠状态与摘要 ---------------- */
 
-const CARD_STATE_KEY = "ange.settings.cards";
+const CARD_STATE_KEY = "console.settings.cards";
 
 function readCardState() {
   try {
@@ -63,7 +63,7 @@ function setChatChip(chatId) {
   }]);
 }
 
-const SIDE_FOLD_KEY = "ange.side.folded";
+const SIDE_FOLD_KEY = "console.side.folded";
 
 function setupSideFold() {
   const side = document.querySelector(".side");
@@ -767,6 +767,7 @@ async function savePublicBase() {
       body: JSON.stringify({ base_url: value })
     });
     input.value = value.replace(/\/+$/, "");
+    state.publicBaseUrl = input.value;
     settingsDirty = false;
     toast(out.message || "已保存");
     await loadTunnel();
@@ -997,36 +998,41 @@ function renderTunnel(data) {
   const link = document.getElementById("tunnel-url");
   const note = document.getElementById("tunnel-note");
   const output = document.getElementById("tunnel-output");
-  const linkUrl = data.access_url || "";
-  if (data.running && data.url && linkUrl) {
+  const shareUrl = data.access_url || "";
+  const fixed = state.publicBaseUrl;
+  // 固定域名已在上面输入框展示，隧道行只放临时隧道的分享链接
+  const tunnelLink = fixed ? "" : shareUrl;
+  if (data.running && data.url && (fixed || shareUrl)) {
     pill.textContent = "运行中";
-    note.textContent = "链接已带访问口令，可直接发给远程审核人";
+    note.textContent = fixed
+      ? "已配置固定域名；临时隧道仍在运行，可停止以免占用"
+      : "临时隧道运行中；链接已带访问口令，可直接发给远程审核人";
   } else if (data.running) {
     // 后端还没给出带口令的链接（刚启动，或控制台进程还是旧代码）：先别把裸地址当分享链接
     pill.textContent = "启动中…";
     note.textContent = "正在获取公网地址；若一直停在这里，重启控制台后重试";
   } else if (!data.enabled) {
     pill.textContent = "已关闭";
-    note.textContent = "默认关闭；需要手机跨网审核时点「启动隧道」，或直接填固定域名";
+    note.textContent = fixed
+      ? "已配置固定域名，链接直接可用，不依赖临时隧道"
+      : "推荐先填写固定域名；临时隧道仅作兜底，地址会变";
   } else {
     pill.textContent = "已停止";
-    note.textContent = data.detail || "点「启动隧道」生成公网地址";
+    note.textContent = fixed
+      ? "已配置固定域名，链接直接可用，不依赖临时隧道"
+      : (data.detail || "未配置固定域名时可点「启动临时隧道」兜底");
   }
-  link.hidden = !linkUrl;
-  if (linkUrl) {
-    link.href = linkUrl;
-    link.textContent = linkUrl;
-    if (!(data.running && data.url)) {
-      // 配了固定域名：隧道开不开都能分享
-      note.textContent = "已配置固定域名，链接直接可用，不依赖临时隧道";
-    }
+  link.hidden = !tunnelLink;
+  link.closest(".row-ctl").hidden = !tunnelLink;
+  if (tunnelLink) {
+    link.href = tunnelLink;
+    link.textContent = tunnelLink;
   }
   output.textContent = data.detail || "";
   output.hidden = !data.detail;
 
-  const fixed = (document.getElementById("public-base-url").value || "").trim();
   setChips("sum-tunnel", [
-    { text: fixed ? "固定域名 " + fixed : (linkUrl ? "公网地址已生成" : "使用临时隧道"),
+    { text: fixed ? "固定域名 " + fixed : (shareUrl ? "临时隧道地址已生成" : "未配置固定域名"),
       tone: fixed ? "ok" : "" }
   ]);
 
@@ -1071,15 +1077,18 @@ async function loadSettings() {
     const settings = await api("/api/settings");
     settingsDirty = false;
     document.getElementById("chat-id").value = settings.chat_id || "";
-    document.getElementById("public-base-url").value = settings.public_base_url || "";
+    state.publicBaseUrl = settings.public_base_url || "";
+    document.getElementById("public-base-url").value = state.publicBaseUrl;
     setChatChip(settings.chat_id || "");
     await loadService();
     await loadTunnel();
     await loadHealth();
+    applyWatermark(settings.watermark || {}, settings.watermark_fonts || []);
     await loadPrompts(state.promptCategory);
     if (document.getElementById("card-doubao")?.classList.contains("open")) {
       await loadDoubaoSessions();
     }
+    loadUpdateStatus().catch(() => {});
   } catch (err) {
     const el = document.getElementById("svc-state");
     el.textContent = "设置不可用";
@@ -1217,6 +1226,358 @@ async function restorePrompt(version) {
   }
 }
 
+/* ---------------- 水印 ---------------- */
+
+function applyWatermark(wm, fonts) {
+  wm = wm || {};
+  const text = wm.text || "";
+  const font = wm.font || "msyh.ttc";
+  const size = Number.isFinite(Number(wm.size)) ? Number(wm.size) : 68;
+  const color = /^#[0-9a-fA-F]{6}$/.test(wm.color || "") ? wm.color.toLowerCase() : "#ffffff";
+  const percent = Math.max(0, Math.min(100, Math.round(
+    (Number.isFinite(Number(wm.position_y)) ? Number(wm.position_y) : 0.5) * 100)));
+
+  document.getElementById("wm-text").value = text;
+  document.getElementById("wm-size").value = size;
+  document.getElementById("wm-color").value = color;
+  document.getElementById("wm-position").value = percent;
+  document.getElementById("wm-position-value").textContent = percent + "%";
+
+  const list = Array.isArray(fonts) ? fonts : [];
+  const known = list.some((item) => item.value === font);
+  const select = document.getElementById("wm-font");
+  select.innerHTML = list.map((item) =>
+    `<option value="${esc(item.value)}">${esc(item.label)}</option>`).join("") +
+    (known ? "" : `<option value="__custom__">自定义字体…</option>`);
+  select.value = known ? font : "__custom__";
+  const custom = document.getElementById("wm-font-custom");
+  custom.hidden = known;
+  custom.value = known ? "" : font;
+
+  setChips("sum-watermark", [{
+    text: text ? "已启用：" + text : "未启用（不加水印）",
+    tone: text ? "ok" : "warn"
+  }]);
+  const pill = document.getElementById("wm-state");
+  pill.textContent = text ? "已保存" : "未启用";
+  pill.className = "pill " + (text ? "ok" : "warn");
+}
+
+async function saveWatermark() {
+  const select = document.getElementById("wm-font");
+  const font = select.value === "__custom__"
+    ? document.getElementById("wm-font-custom").value.trim()
+    : select.value;
+  const btn = document.getElementById("wm-save");
+  btn.disabled = true;
+  try {
+    const out = await api("/api/settings/watermark", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: document.getElementById("wm-text").value,
+        font,
+        size: Number(document.getElementById("wm-size").value),
+        color: document.getElementById("wm-color").value,
+        position_y: Number(document.getElementById("wm-position").value) / 100
+      })
+    });
+    settingsDirty = false;
+    applyWatermark(out.watermark || {}, out.watermark_fonts || []);
+    toast(out.message || "水印设置已保存");
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ---------------- 版本与更新 ---------------- */
+
+const UPDATE_WORKING_PHASES = new Set(["downloading", "waiting", "applying", "restarting"]);
+const UPDATE_PHASE_LABELS = {
+  idle: "空闲", downloading: "下载中", waiting: "等待中",
+  applying: "安装中", restarting: "重启中", failed: "失败"
+};
+const UPDATE_IDLE_MESSAGE =
+  "更新会在当前款处理完成后自动重启；若更新失败会自动回滚。仅在通过启动控制台入口运行时可用。";
+let updatePollTimer = null;
+let updateLatestInfo = null;
+let updateInstallFlow = null;
+let updateLastPhase = "";
+let updateStatusDown = false;
+let updateCurrentVersion = "";
+
+function stopUpdatePoll() {
+  if (updatePollTimer) {
+    clearTimeout(updatePollTimer);
+    updatePollTimer = null;
+  }
+}
+
+function scheduleUpdatePoll(fn, delay = 1000) {
+  stopUpdatePoll();
+  updatePollTimer = setTimeout(fn, delay);
+}
+
+function fmtUpdateSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+
+function fmtUpdateDate(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function setUpdateMessage(text, isError = false) {
+  const el = document.getElementById("update-message");
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = "hint" + (isError ? " err" : "");
+}
+
+function renderUpdateButtons(phase) {
+  const busy = UPDATE_WORKING_PHASES.has(phase) || !!updateInstallFlow;
+  const check = document.getElementById("update-check");
+  const install = document.getElementById("update-install");
+  if (check) check.disabled = busy;
+  if (install) {
+    const available = !!(updateLatestInfo && updateLatestInfo.available && updateLatestInfo.latest);
+    install.disabled = busy || !available;
+    const label = document.getElementById("update-install-label");
+    if (label) {
+      label.textContent = available ? `更新到 v${updateLatestInfo.latest}` : "更新到新版本";
+    }
+  }
+}
+
+function summaryUpdate(current) {
+  if (updateLatestInfo && updateLatestInfo.available && updateLatestInfo.latest) {
+    setChips("sum-update", [{ text: `有新版本 v${updateLatestInfo.latest}`, tone: "warn" }]);
+  } else {
+    setChips("sum-update", current ? [{ text: `v${current}`, tone: "ok" }] : []);
+  }
+}
+
+function renderUpdateLastResult(last) {
+  if (!last || typeof last !== "object") {
+    setUpdateMessage(UPDATE_IDLE_MESSAGE);
+    return;
+  }
+  const version = last.version ? ` v${last.version}` : "";
+  if (last.status === "failed") {
+    if (last.rollback_ok === false) {
+      const backup = last.backup ? `；请从备份恢复：${last.backup}` : "";
+      const why = last.rollback_error ? `（${last.rollback_error}）` : "";
+      setUpdateMessage(`上次更新${version} 失败：${last.error || "未知错误"}；自动回滚未完成${why}${backup}`, true);
+    } else {
+      setUpdateMessage(`上次更新${version} 失败：${last.error || "未知错误"}（已自动回滚）`, true);
+    }
+  } else {
+    setUpdateMessage(`上次更新${version} 成功`);
+  }
+}
+
+async function loadUpdateStatus() {
+  let data;
+  try {
+    data = await api("/api/update/status");
+  } catch (err) {
+    if (updateInstallFlow) {
+      updateInstallFlow.sawDown = true;
+      setUpdateMessage("控制台正在重启更新…");
+      scheduleUpdatePoll(() => watchUpdateRestart(updateInstallFlow), 1000);
+      return;
+    }
+    if (UPDATE_WORKING_PHASES.has(updateLastPhase)) {
+      updateStatusDown = true;
+      setUpdateMessage("控制台正在重启更新…");
+      scheduleUpdatePoll(loadUpdateStatus, 1000);
+      return;
+    }
+    setUpdateMessage("读取更新状态失败：" + err.message, true);
+    return;
+  }
+
+  const st = data.state || { phase: "idle" };
+  const phase = st.phase || "idle";
+  updateLastPhase = phase;
+  const current = data.current_version || "";
+  updateCurrentVersion = current;
+  const currentEl = document.getElementById("update-current");
+  if (currentEl) currentEl.textContent = current ? `当前 v${current}` : "未知";
+  summaryUpdate(current);
+
+  const pill = document.getElementById("update-state");
+  if (pill) {
+    pill.textContent = UPDATE_PHASE_LABELS[phase] || phase;
+    pill.className = "pill " + (phase === "failed" ? "err"
+      : (UPDATE_WORKING_PHASES.has(phase) ? "warn" : "ok"));
+  }
+  renderUpdateButtons(phase);
+
+  if (updateInstallFlow) {
+    if (phase === "restarting") {
+      setUpdateMessage("控制台正在重启更新…");
+      scheduleUpdatePoll(() => watchUpdateRestart(updateInstallFlow), 1000);
+      return;
+    }
+    if (UPDATE_WORKING_PHASES.has(phase)) {
+      setUpdateMessage(st.message || "正在更新…");
+      scheduleUpdatePoll(loadUpdateStatus, 1000);
+      return;
+    }
+    if (phase === "failed") {
+      updateInstallFlow = null;
+      stopUpdatePoll();
+      renderUpdateButtons(phase);
+      setUpdateMessage(st.message || `更新失败：${st.error || "未知错误"}`, true);
+      return;
+    }
+    updateInstallFlow = null;
+    renderUpdateButtons(phase);
+  }
+
+  if (updateStatusDown) {
+    updateStatusDown = false;
+    stopUpdatePoll();
+    setUpdateMessage("控制台已恢复，正在刷新页面…");
+    location.reload();
+    return;
+  }
+
+  if (UPDATE_WORKING_PHASES.has(phase)) {
+    setUpdateMessage(st.message || "正在更新…");
+    scheduleUpdatePoll(loadUpdateStatus, 1000);
+    return;
+  }
+  stopUpdatePoll();
+  if (phase === "failed") {
+    setUpdateMessage(st.message || `更新失败：${st.error || "未知错误"}`, true);
+    return;
+  }
+  renderUpdateLastResult(data.last_result);
+}
+
+async function watchUpdateRestart(flow) {
+  if (!flow || updateInstallFlow !== flow) return;
+  try {
+    const info = await api("/api/console/info");
+    if (!flow.oldBootId && !flow.sawDown && info.boot_id) {
+      flow.oldBootId = info.boot_id;
+    }
+    const bootChanged = !!(flow.oldBootId && info.boot_id && info.boot_id !== flow.oldBootId);
+    if (bootChanged || (!flow.oldBootId && flow.sawDown)) {
+      updateInstallFlow = null;
+      updateStatusDown = false;
+      stopUpdatePoll();
+      setUpdateMessage("更新完成，正在刷新页面…");
+      location.reload();
+      return;
+    }
+    if (flow.sawDown) {
+      // 旧实例仍能响应（同一 boot_id），只是请求瞬时失败：回到更新状态轮询。
+      flow.sawDown = false;
+      loadUpdateStatus().catch(() => {});
+      return;
+    }
+    scheduleUpdatePoll(() => watchUpdateRestart(flow), 1000);
+  } catch (err) {
+    flow.sawDown = true;
+    scheduleUpdatePoll(() => watchUpdateRestart(flow), 1000);
+  }
+}
+
+async function checkUpdate() {
+  const btn = document.getElementById("update-check");
+  if (btn) btn.disabled = true;
+  setUpdateMessage("正在检查更新…");
+  try {
+    const out = await api("/api/update/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    updateLatestInfo = out;
+    if (out.current) updateCurrentVersion = out.current;
+    const notes = document.getElementById("update-notes");
+    if (notes) {
+      notes.textContent = out.notes || "";
+      notes.hidden = !out.notes;
+    }
+    const currentEl = document.getElementById("update-current");
+    if (currentEl && out.current) currentEl.textContent = `当前 v${out.current}`;
+    summaryUpdate(updateCurrentVersion);
+    renderUpdateButtons(updateLastPhase || "idle");
+    if (out.available) {
+      const metaParts = [];
+      const published = fmtUpdateDate(out.published_at);
+      if (published) metaParts.push(`发布于 ${published}`);
+      const size = fmtUpdateSize(out.size);
+      if (size) metaParts.push(size);
+      const meta = metaParts.length ? `（${metaParts.join("，")}）` : "";
+      setUpdateMessage(`发现新版本 v${out.latest}${meta}，点击「更新到 v${out.latest}」开始下载。`);
+      toast(`发现新版本 v${out.latest}`);
+    } else {
+      setUpdateMessage(`已是最新版本 v${out.latest || out.current || ""}`);
+      toast("当前已是最新版本");
+    }
+  } catch (err) {
+    updateLatestInfo = null;
+    const notes = document.getElementById("update-notes");
+    if (notes) {
+      notes.textContent = "";
+      notes.hidden = true;
+    }
+    summaryUpdate(updateCurrentVersion);
+    renderUpdateButtons(updateLastPhase || "idle");
+    setUpdateMessage("检查更新失败：" + err.message, true);
+    toast(err.message, true);
+  }
+}
+
+async function installUpdate() {
+  const info = updateLatestInfo;
+  if (!info || !info.available || !info.latest) {
+    toast("请先检查更新", true);
+    return;
+  }
+  const version = info.latest;
+  if (!confirm(`更新到 v${version}？会在当前款处理完成后自动重启控制台。`)) return;
+  let oldBootId = "";
+  try {
+    const consoleInfo = await api("/api/console/info");
+    oldBootId = consoleInfo.boot_id || "";
+  } catch (err) { /* 记录不到旧 boot_id 时按恢复响应判断 */ }
+  updateInstallFlow = { oldBootId, sawDown: false };
+  renderUpdateButtons(updateLastPhase || "downloading");
+  stopUpdatePoll();
+  setUpdateMessage("正在开始下载更新…");
+  try {
+    const out = await api("/api/update/install", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version })
+    });
+    setUpdateMessage(out.message || "开始下载更新…");
+    updateLastPhase = "downloading";
+    renderUpdateButtons("downloading");
+    scheduleUpdatePoll(loadUpdateStatus, 1000);
+  } catch (err) {
+    updateInstallFlow = null;
+    updateStatusDown = false;
+    renderUpdateButtons(updateLastPhase || "idle");
+    setUpdateMessage("无法开始更新：" + err.message, true);
+    toast(err.message, true);
+  }
+}
+
 /* ---------------- 交互 ---------------- */
 
 function setView(view) {
@@ -1316,10 +1677,10 @@ document.getElementById("svc-run-now").addEventListener("click", openRunNowModal
 document.getElementById("svc-resume").addEventListener("click", () =>
   serviceAction("/api/service/resume-queue", {}, "队列已恢复"));
 document.getElementById("tunnel-start").addEventListener("click", () =>
-  tunnelAction("/api/tunnel/start", "已请求启动公网隧道"));
+  tunnelAction("/api/tunnel/start", "已请求启动临时隧道（兜底）"));
 document.getElementById("tunnel-stop").addEventListener("click", () => {
-  if (!confirm("停止公网隧道？当前公网地址会立即失效。")) return;
-  tunnelAction("/api/tunnel/stop", "已停止公网隧道");
+  if (!confirm("停止临时隧道？当前临时公网地址会立即失效。")) return;
+  tunnelAction("/api/tunnel/stop", "已请求停止临时隧道");
 });
 document.getElementById("run-now-cancel").addEventListener("click", closeRunNowModal);
 document.getElementById("run-now-modal").addEventListener("click", (event) => {
@@ -1393,6 +1754,24 @@ document.getElementById("prompt-versions").addEventListener("click", (event) => 
   const btn = event.target.closest("[data-restore]");
   if (btn) restorePrompt(btn.dataset.restore);
 });
+document.getElementById("wm-save").addEventListener("click", saveWatermark);
+["wm-text", "wm-size", "wm-color", "wm-font-custom"].forEach((id) => {
+  document.getElementById(id).addEventListener("input", () => { settingsDirty = true; });
+  document.getElementById(id).addEventListener("change", () => { settingsDirty = true; });
+});
+document.getElementById("wm-font").addEventListener("change", (event) => {
+  const custom = document.getElementById("wm-font-custom");
+  const isCustom = event.target.value === "__custom__";
+  custom.hidden = !isCustom;
+  if (isCustom) custom.focus();
+  settingsDirty = true;
+});
+document.getElementById("wm-position").addEventListener("input", (event) => {
+  document.getElementById("wm-position-value").textContent = event.target.value + "%";
+  settingsDirty = true;
+});
+document.getElementById("update-check").addEventListener("click", checkUpdate);
+document.getElementById("update-install").addEventListener("click", installUpdate);
 document.getElementById("env-install").addEventListener("click", runEnvInstall);
 document.getElementById("health-list").addEventListener("click", (event) => {
   const btn = event.target.closest("[data-env-install]");

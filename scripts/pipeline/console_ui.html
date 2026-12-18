@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>商品图工作台</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23a24e2e'/%3E%3Cpath d='M-4 13 L28 -3' stroke='%23f7ece7' stroke-width='4'/%3E%3Cpath d='M-4 25 L28 9' stroke='%23f7ece7' stroke-width='4'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230f766e'/%3E%3Cg fill='none' stroke='%23ffffff' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='5' y='6.5' width='14' height='10' rx='2'/%3E%3Cpath d='m6.8 14.2 3.2-3.2a1.6 1.6 0 0 1 2.3 0l2.6 2.6'/%3E%3Ccircle cx='15.4' cy='9.6' r='1'/%3E%3C/g%3E%3C/svg%3E">
 <script src="https://cdn.tailwindcss.com"></script>
 <link rel="stylesheet" href="/static/console.css">
 </head>
@@ -13,9 +13,19 @@
 
   <header class="topbar">
     <div class="brand">
-      <span class="mark" aria-hidden="true"></span>
-      <b>ANGE</b>
-      <span class="sub">商品图工作台</span>
+      <span class="mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3.2" y="4.8" width="17.6" height="12.4" rx="2.6"></rect>
+          <path d="m4.6 15.2 4.3-4.3a2 2 0 0 1 2.8 0l3.4 3.4"></path>
+          <circle cx="15.8" cy="9.3" r="1.3"></circle>
+          <path d="M8.5 21h7"></path>
+        </svg>
+      </span>
+      <span class="brand-copy">
+        <b>商品图工作台</b>
+        <span class="sub">自动出图 · 审核 · 归档</span>
+      </span>
     </div>
 
     <nav class="tabs" aria-label="视图">
@@ -261,7 +271,7 @@
                     <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"></path><path d="M21 3v6h-6"></path></svg></span>
                     <span class="tile-text"><b>重启</b><small>当前款完成后重启</small></span>
                   </button>
-                  <button class="tile primary" id="svc-run-now">
+                  <button class="tile" id="svc-run-now">
                     <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"></path></svg></span>
                     <span class="tile-text"><b>立即处理</b><small>选单款 / 全部未完成</small></span>
                   </button>
@@ -301,7 +311,7 @@
                     <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"></path><path d="M21 3v6h-6"></path></svg></span>
                     <span class="tile-text"><b>刷新状态</b><small>检查登录与账号</small></span>
                   </button>
-                  <button class="tile primary" data-account="doubao" data-action="login">
+                  <button class="tile" data-account="doubao" data-action="login">
                     <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path><path d="m10 17 5-5-5-5M15 12H3"></path></svg></span>
                     <span class="tile-text"><b>重新登录</b><small>显示扫码二维码</small></span>
                   </button>
@@ -352,7 +362,7 @@
                     <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"></path><path d="M21 3v6h-6"></path></svg></span>
                     <span class="tile-text"><b>刷新状态</b><small>检查登录与账号</small></span>
                   </button>
-                  <button class="tile primary" data-account="lark" data-action="login">
+                  <button class="tile" data-account="lark" data-action="login">
                     <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path><path d="m10 17 5-5-5-5M15 12H3"></path></svg></span>
                     <span class="tile-text"><b>重新登录</b><small>终端输出授权链接</small></span>
                   </button>
@@ -396,7 +406,7 @@
                   </div>
                 </div>
                 <div class="tile-grid">
-                  <button class="tile primary" id="chat-save">
+                  <button class="tile" id="chat-save">
                     <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"></path><path d="M17 21v-8H7v8M7 3v5h8"></path></svg></span>
                     <span class="tile-text"><b>保存群 ID</b><small>执行器运行中会自动重启</small></span>
                   </button>
@@ -420,8 +430,8 @@
                   </svg>
                 </span>
                 <div class="card-title">
-                  <h2>公网隧道</h2>
-                  <p>手机不在同一局域网时用公网地址打开审核页；控制台启动时默认自动开启</p>
+                  <h2>公网访问</h2>
+                  <p>推荐填写固定域名（一次配置长期有效）；临时隧道仅作兜底，地址每次重启都会变化</p>
                 </div>
                 <div class="card-summary" id="sum-tunnel"></div>
                 <span class="pill" id="tunnel-state">读取中…</span>
@@ -430,18 +440,8 @@
               <div class="card-body" id="body-tunnel">
                 <div class="set-row">
                   <div class="row-main">
-                    <b>公网地址</b>
-                    <small id="tunnel-note">隧道启动后自动写入发卡链接</small>
-                  </div>
-                  <div class="row-ctl" style="flex: 1 1 320px">
-                    <a class="input grow" id="tunnel-url" href="#" target="_blank"
-                       rel="noopener" hidden></a>
-                  </div>
-                </div>
-                <div class="set-row">
-                  <div class="row-main">
-                    <b>固定域名</b>
-                    <small>填了就用它做所有分享链接（需自备反向代理或命名隧道）；留空则用上面的临时隧道地址</small>
+                    <b>固定域名（推荐）</b>
+                    <small>自备域名 + 反向代理或命名隧道；填了就用它做所有分享链接，并自动停用临时隧道，重启也不变；留空则退回下面的临时隧道地址</small>
                   </div>
                   <div class="row-ctl">
                     <input class="input" id="public-base-url" style="width: 260px"
@@ -449,14 +449,24 @@
                     <button class="btn btn-ghost btn-mini" id="base-url-save">保存</button>
                   </div>
                 </div>
+                <div class="set-row">
+                  <div class="row-main">
+                    <b>临时隧道（兜底）</b>
+                    <small id="tunnel-note">未配置固定域名时可临时启动；地址会变，失效后需要重新发送审核通知</small>
+                  </div>
+                  <div class="row-ctl" style="flex: 1 1 320px">
+                    <a class="input grow" id="tunnel-url" href="#" target="_blank"
+                       rel="noopener" hidden></a>
+                  </div>
+                </div>
                 <div class="tile-grid">
-                  <button class="tile primary" id="tunnel-start">
+                  <button class="tile" id="tunnel-start">
                     <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 3 14 9-14 9V3Z"></path></svg></span>
-                    <span class="tile-text"><b>启动隧道</b><small>生成公网审核地址</small></span>
+                    <span class="tile-text"><b>启动临时隧道</b><small>兜底生成公网审核地址</small></span>
                   </button>
                   <button class="tile" id="tunnel-stop">
                     <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="6" y="6" width="12" height="12" rx="1"></rect></svg></span>
-                    <span class="tile-text"><b>停止隧道</b><small>地址随即失效</small></span>
+                    <span class="tile-text"><b>停止临时隧道</b><small>地址随即失效</small></span>
                   </button>
                 </div>
                 <pre class="terminal" id="tunnel-output" hidden></pre>
@@ -485,7 +495,7 @@
                 <div class="fix-line">
                   <span class="muted">安装命令</span>
                   <code>python scripts/install_all.py</code>
-                  <button class="tile primary" id="env-install">
+                  <button class="tile" id="env-install">
                     <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"></path><path d="m7 10 5 5 5-5"></path><path d="M5 21h14"></path></svg></span>
                     <span class="tile-text"><b>一键安装</b><small>依赖与外部 CLI</small></span>
                   </button>
@@ -531,13 +541,135 @@
                   <div id="prompt-reason-list"></div>
                 </div>
                 <div class="tile-grid single">
-                  <button class="tile primary" id="prompt-save">
+                  <button class="tile" id="prompt-save">
                     <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"></path><path d="M17 21v-8H7v8M7 3v5h8"></path></svg></span>
                     <span class="tile-text"><b>保存提示词</b><small>自动留档，可回滚</small></span>
                   </button>
                 </div>
                 <div class="version-list" id="prompt-versions"></div>
                 <p class="hint" id="prompt-note"></p>
+              </div>
+            </section>
+
+            <section class="card" id="card-watermark" data-card="watermark" data-tone="watermark" data-open="false">
+              <button class="card-head" type="button" aria-expanded="false" aria-controls="body-watermark">
+                <span class="card-icon" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                       stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M4 7V4h16v3"></path>
+                    <path d="M9 20h6"></path>
+                    <path d="M12 4v16"></path>
+                  </svg>
+                </span>
+                <div class="card-title">
+                  <h2>水印</h2>
+                  <p>仅细节图叠加文字水印；留空不加水印，保存后下一款生效</p>
+                </div>
+                <div class="card-summary" id="sum-watermark"></div>
+                <span class="pill" id="wm-state">读取中…</span>
+                <svg class="card-caret" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+              </button>
+              <div class="card-body" id="body-watermark">
+                <div class="set-row">
+                  <div class="row-main">
+                    <b>水印文案</b>
+                    <small>叠加在细节图上；留空即关闭水印</small>
+                  </div>
+                  <div class="row-ctl">
+                    <input class="input wm-text" id="wm-text" maxlength="60" placeholder="留空则不加水印">
+                  </div>
+                </div>
+                <div class="set-row">
+                  <div class="row-main">
+                    <b>字体</b>
+                    <small>常见系统字体，也可填写本机字体文件名或绝对路径</small>
+                  </div>
+                  <div class="row-ctl">
+                    <select class="input" id="wm-font"></select>
+                    <input class="input wm-font-custom" id="wm-font-custom" hidden
+                           placeholder="msyh.ttc 或 C:\...\font.ttf" title="字体文件名或绝对路径">
+                  </div>
+                </div>
+                <div class="set-row">
+                  <div class="row-main">
+                    <b>字号</b>
+                    <small>文字过宽时会自动缩到画布左右留白内</small>
+                  </div>
+                  <div class="row-ctl">
+                    <input class="input scan" id="wm-size" type="number" min="12" max="300" step="1" value="68">
+                    <span class="inline">像素</span>
+                  </div>
+                </div>
+                <div class="set-row">
+                  <div class="row-main">
+                    <b>颜色</b>
+                    <small>文字填充色</small>
+                  </div>
+                  <div class="row-ctl">
+                    <input class="wm-color" id="wm-color" type="color" value="#ffffff" aria-label="水印颜色">
+                  </div>
+                </div>
+                <div class="set-row">
+                  <div class="row-main">
+                    <b>垂直位置</b>
+                    <small>0% 贴近顶部，100% 贴近底部；默认居中</small>
+                  </div>
+                  <div class="row-ctl">
+                    <input class="wm-range" id="wm-position" type="range" min="0" max="100" step="1" value="50" aria-label="水印垂直位置">
+                    <span class="wm-range-value" id="wm-position-value">50%</span>
+                  </div>
+                </div>
+                <div class="tile-grid single">
+                  <button class="tile" id="wm-save">
+                    <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"></path><path d="M17 21v-8H7v8M7 3v5h8"></path></svg></span>
+                    <span class="tile-text"><b>保存水印</b><small>写回 config.yaml</small></span>
+                  </button>
+                </div>
+                <p class="hint">水印只叠加在细节图上，白底主图不加；修改后若执行器正在运行，会在当前款完成后重启生效。</p>
+              </div>
+            </section>
+
+            <section class="card" id="card-update" data-card="update" data-tone="update" data-open="false">
+              <button class="card-head" type="button" aria-expanded="false" aria-controls="body-update">
+                <span class="card-icon" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                       stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 12a9 9 0 0 1-9 9 9 9 0 0 1-8.6-6.4"></path>
+                    <path d="M3 12a9 9 0 0 1 9-9 9 9 0 0 1 8.6 6.4"></path>
+                    <path d="M21 3v6h-6"></path>
+                    <path d="M3 21v-6h6"></path>
+                  </svg>
+                </span>
+                <div class="card-title">
+                  <h2>版本与更新</h2>
+                  <p>从 GitHub Releases 检查并安装新版本；当前款完成后自动重启</p>
+                </div>
+                <div class="card-summary" id="sum-update"></div>
+                <span class="pill" id="update-state">读取中…</span>
+                <svg class="card-caret" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+              </button>
+              <div class="card-body" id="body-update">
+                <div class="set-row">
+                  <div class="row-main">
+                    <b>当前版本</b>
+                    <small>更新只覆盖程序目录，不修改工作区里的配置、提示词、素材和日志</small>
+                  </div>
+                  <div class="row-ctl">
+                    <span class="update-version" id="update-current">读取中…</span>
+                  </div>
+                </div>
+                <pre class="update-notes" id="update-notes" hidden></pre>
+                <div class="tile-grid">
+                  <button class="tile" id="update-check" type="button">
+                    <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 1-9 9 9 9 0 0 1-8.6-6.4"></path><path d="M3 12a9 9 0 0 1 9-9 9 9 0 0 1 8.6 6.4"></path><path d="M21 3v6h-6"></path><path d="M3 21v-6h6"></path></svg></span>
+                    <span class="tile-text"><b>检查更新</b><small>从 GitHub Releases 获取最新版本</small></span>
+                  </button>
+                  <button class="tile" id="update-install" type="button" disabled>
+                    <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"></path><path d="m7 10 5 5 5-5"></path><path d="M5 21h14"></path></svg></span>
+                    <span class="tile-text"><b id="update-install-label">更新到新版本</b><small>当前款完成后自动重启生效</small></span>
+                  </button>
+                </div>
+                <p class="hint" id="update-message">更新会在当前款处理完成后自动重启；若更新失败会自动回滚。仅在通过启动控制台入口运行时可用。</p>
               </div>
             </section>
 

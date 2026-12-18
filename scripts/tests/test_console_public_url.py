@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 from pipeline import console_launcher
+from pipeline.config import WatermarkConfig
 from pipeline.console_server import ConsoleServer
 
 
@@ -21,6 +22,7 @@ def _server(tmp_path, base: str = ""):
         doubao=SimpleNamespace(cli="doubao.cmd"),
         service=SimpleNamespace(auto_enabled=False,
                                 run_window=[], scan_seconds=5),
+        watermark=WatermarkConfig(),
     )
     server.service = None
     server.config_path = tmp_path / "config.yaml"
@@ -45,12 +47,13 @@ def test_settings_exposes_public_base_url(tmp_path):
 
 
 def test_saving_fixed_domain_becomes_the_shared_link(tmp_path):
-    """填了域名后，所有分享链接都走它，并且仍然带访问口令。"""
+    """填了域名后，所有分享链接都走它，并且仍然带访问口令；临时隧道同时关闭。"""
     server, saved = _server(tmp_path)
 
     out = server.save_public_base("https://images.example.com/")
 
-    assert saved == {"review": {"base_url": "https://images.example.com"}}
+    assert saved == {"review": {"base_url": "https://images.example.com",
+                                "tunnel_enabled": False}}
     assert out["access_url"] == "https://images.example.com/?token=tok-abc"
 
 

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -59,9 +60,47 @@ def rotate_log(path: Path, limit: int = MAX_BYTES) -> None:
         pass
 
 
+def _needs_capture(stream) -> bool:
+    """None 或非真实终端流都要接到统一日志：pythonw 重定向、管道、DEVNULL 都算非终端。"""
+    return not _is_real_console(stream)
+
+
+def _is_real_console(stream) -> bool:
+    """Windows 下 NUL 设备（pythonw/DEVNULL）的 isatty() 也可能返回 True，需用 GetConsoleMode 区分。"""
+    if stream is None:
+        return False
+    isatty = getattr(stream, "isatty", None)
+    if isatty is None:
+        return False
+    try:
+        if not isatty():
+            return False
+    except Exception:
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        mode = ctypes.c_uint()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+    except Exception:
+        # 测试或包装流没有真实句柄，保留其 isatty() 的判断
+        return True
+
+
+def is_interactive() -> bool:
+    """当前进程是否连接着真正的交互式终端；supervisor 托管的后台进程一律视为非交互。"""
+    if os.environ.get("PRODUCT_IMAGE_SUPERVISED") == "1":
+        return False
+    return _is_real_console(sys.stdout) and _is_real_console(sys.stderr)
+
+
 def setup_logging(cfg, *, log_name: str = CONSOLE_LOG, max_bytes: int = MAX_BYTES,
                   backup_count: int = BACKUP_COUNT) -> logging.Logger:
-    """给根 logger 挂上状态目录下的轮转文件；无控制台流时把 stdout/stderr 接进来。"""
+    """给根 logger 挂上状态目录下的轮转文件；非终端流统一交给 logger。"""
     path = state_file(cfg, log_name)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -76,8 +115,8 @@ def setup_logging(cfg, *, log_name: str = CONSOLE_LOG, max_bytes: int = MAX_BYTE
         handler.setFormatter(_RedactingFormatter(_FORMAT))
         root.addHandler(handler)
     logger = logging.getLogger("console")
-    if sys.stdout is None:
+    if _needs_capture(sys.stdout):
         sys.stdout = _LogStream(logger)
-    if sys.stderr is None:
+    if _needs_capture(sys.stderr):
         sys.stderr = _LogStream(logger, logging.WARNING)
     return logger

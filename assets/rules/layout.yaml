@@ -1,12 +1,6 @@
 canvas: [1200, 1200]
 dpi: 72
 
-logo_text: "ANGE SUNNY"
-logo_width: 451
-logo_color: "#FFFFFF"
-logo_y_default: 595
-logo_y_single: 680
-
 backgrounds:
   regular: "#EFEFEF"
   light: "#DCDBD5"

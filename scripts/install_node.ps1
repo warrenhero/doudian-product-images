@@ -4,11 +4,11 @@
 
 .DESCRIPTION
     Downloads the LTS zip from a mainland mirror (npmmirror, fallback nodejs.org),
-    extracts it to %LOCALAPPDATA%\ange_node\node and prepends that folder to the
+    extracts it to %LOCALAPPDATA%\product_image_node\node and prepends that folder to the
     user PATH. Exits 0 when node.exe and npm.cmd are available.
 #>
 param(
-    [string]$Root = (Join-Path $env:LOCALAPPDATA "ange_node"),
+    [string]$Root = (Join-Path $env:LOCALAPPDATA "product_image_node"),
     [string]$FallbackVersion = "v22.11.0"
 )
 

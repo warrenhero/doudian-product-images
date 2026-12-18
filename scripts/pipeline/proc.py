@@ -21,10 +21,18 @@ def no_window(flags: int = 0) -> int:
     return flags
 
 
+def portable_node_dirs(local_appdata: str | os.PathLike | None = None) -> list[Path]:
+    """便携 Node 候选目录：新目录优先，旧目录兜底；目录不存在也按顺序返回。"""
+    base = local_appdata if local_appdata is not None else os.environ.get("LOCALAPPDATA")
+    if not base:
+        return []
+    folder = Path(base)
+    return [folder / "product_image_node" / "node", folder / "ange_node" / "node"]
+
+
 def _extra_cli_dirs() -> list[Path]:
     """npm 全局目录、lark-cli 与便携 Node 安装目录：装完还没刷新 PATH 时也能找到。"""
-    appdata = os.environ.get("LOCALAPPDATA")
-    dirs = [Path(appdata) / "ange_node" / "node"] if appdata else []
+    dirs = portable_node_dirs()
     roaming = os.environ.get("APPDATA")
     if roaming:
         dirs.append(Path(roaming) / "npm")

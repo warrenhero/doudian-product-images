@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 OPEN_COOLDOWN = 600  # 同一会话重复调用时，10 分钟内不重复开浏览器标签
 START_TIMEOUT = 8.0
+EXIT_RESTART = 42    # 控制台请求重启时的约定退出码，由 supervisor 重新拉起
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -180,6 +181,54 @@ def is_up(url: str, timeout: float = 1.0) -> bool:
         return False
 
 
+def local_base() -> str:
+    return f"http://127.0.0.1:{UNIFIED_PORT}"
+
+
+def _api_url(cfg, path: str) -> str:
+    url = local_base() + path
+    if token_required(cfg):
+        token = console_token(cfg)
+        if token:
+            url += "?token=" + urllib.parse.quote(token)
+    return url
+
+
+def api_get(cfg, path: str, timeout: float = 10.0) -> dict:
+    """调用本机控制台 GET 接口，自动带口令。"""
+    with _OPENER.open(_api_url(cfg, path), timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8") or "{}")
+
+
+def api_post(cfg, path: str, body: dict | None = None, timeout: float = 10.0) -> dict:
+    """调用本机控制台 POST 接口，自动带口令。"""
+    data = json.dumps(body if body is not None else {}).encode("utf-8")
+    request = urllib.request.Request(
+        _api_url(cfg, path), data=data,
+        headers={"Content-Type": "application/json"}, method="POST")
+    with _OPENER.open(request, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8") or "{}")
+
+
+def spawn_supervisor(config_path: Path, python: str | None = None) -> bool:
+    """用 pythonw 后台拉起 supervisor（supervisor 再拉起控制台、托盘与隧道）。"""
+    exe = Path(python or sys.executable)
+    pythonw = exe.with_name("pythonw.exe")
+    if pythonw.exists():
+        exe = pythonw
+    command = [str(exe), str(ROOT / "scripts" / "supervisor.py"),
+               "--config", str(config_path)]
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP \
+        if os.name == "nt" else 0
+    try:
+        subprocess.Popen(command, cwd=str(ROOT), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=flags, close_fds=True)
+        return True
+    except OSError:
+        return False
+
+
 def probe_urls(cfg) -> list[str]:
     """探活地址：绑 0.0.0.0/具体网卡时同时探配置地址与本机回环，避免误判。"""
     url = base_url(cfg)
@@ -198,15 +247,7 @@ def ensure(cfg, config_path: Path, python: str | None = None) -> tuple[str, str]
     if any(is_up(url) for url in probe_urls(cfg)):
         return access_url(cfg), "running"
 
-    command = [str(python or sys.executable), str(ROOT / "scripts" / "console.py"),
-               "--config", str(config_path)]
-    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP \
-        if os.name == "nt" else 0
-    try:
-        subprocess.Popen(command, cwd=str(ROOT), stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         creationflags=flags, close_fds=True)
-    except OSError:
+    if not spawn_supervisor(config_path, python):
         return access_url(cfg), "unavailable"
 
     deadline = time.monotonic() + START_TIMEOUT

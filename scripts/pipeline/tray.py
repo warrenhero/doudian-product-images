@@ -1,20 +1,29 @@
-"""右下角托盘图标：忘记控制台链接时，双击图标就能重新打开页面。
+"""右下角托盘图标：独立小进程，退出托盘或重启控制台都不影响服务。
 
-由 `console.py` 在端口绑定成功后拉起（`--no-tray` 可关闭）。图标只做四件事：
-打开控制台、复制带口令的链接、重启控制台、退出托盘（不影响控制台本身）。
-
+由 supervisor / 启动器按需拉起（`scripts/tray_app.py`），通过控制台 HTTP 接口
+操作：打开控制台、复制局域网链接、重启/退出控制台、打开日志目录。
 pystray / Pillow 不可用时静默跳过，控制台照常运行。
 """
 
 from __future__ import annotations
 
+import ctypes
+import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 TITLE = "抖店商品图控制台"
 ROOT = Path(__file__).resolve().parents[2]
+IS_WIN = sys.platform == "win32"
+MUTEX_NAME = "Local\\product_image_console_tray"
+HEALTH_INTERVAL = 5.0
+HEALTH_DOWN_LIMIT = 3  # 连续 15 秒不健康视为控制台已退出，托盘随之退出
+STOP_POLL_INTERVAL = 0.5
+STOP_TIMEOUT = 120.0  # 等当前款处理完的最长时间（秒）
+_mutex_handle = None
 
 
 def _font(size: int):
@@ -103,48 +112,167 @@ def copy_text(text: str) -> bool:
             user32.CloseClipboard()
 
 
-def _spawn_console_script(script: Path, config_path: Path) -> bool:
-    """用 pythonw 后台重启控制台，避免弹黑窗。"""
-    python = Path(sys.executable)
-    pythonw = python.with_name("pythonw.exe")
-    exe = pythonw if pythonw.exists() else python
-    flags = 0
-    if sys.platform == "win32":
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+def is_running() -> bool:
+    """本机是否已有托盘进程在运行（通过命名互斥量探测）。"""
+    if not IS_WIN:
+        return False
     try:
-        subprocess.Popen([str(exe), str(script), "--config", str(config_path)],
-                         cwd=str(ROOT), stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         creationflags=flags, close_fds=True)
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenMutexW.restype = ctypes.c_void_p
+        kernel32.OpenMutexW.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenMutexW(0x00100000, False, MUTEX_NAME)  # SYNCHRONIZE
+        if not handle:
+            return False
+        kernel32.CloseHandle(handle)
+        return True
+    except Exception:
+        return False
+
+
+def acquire_single_instance() -> bool:
+    """托盘进程单实例；已存在时返回 False。"""
+    global _mutex_handle
+    if not IS_WIN:
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.GetLastError.restype = ctypes.c_ulong
+        handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        if not handle:
+            return False
+        if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            return False
+        _mutex_handle = handle
+        return True
+    except Exception:
+        return False
+
+
+def ensure_running(cfg, config_path: Path, python: str | None = None) -> bool:
+    """确保独立托盘进程在运行；已在运行或非 Windows 时返回 False/True 不重复拉起。"""
+    if not IS_WIN:
+        return False
+    if is_running():
+        return True
+    exe = Path(python or sys.executable)
+    pythonw = exe.with_name("pythonw.exe")
+    if pythonw.exists():
+        exe = pythonw
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(
+            [str(exe), str(ROOT / "scripts" / "tray_app.py"), "--config", str(config_path)],
+            cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
         return True
     except OSError:
         return False
 
 
-def start(cfg, config_path: Path) -> bool:
-    """在后台线程显示托盘图标；环境不支持时返回 False，不抛异常。"""
-    if sys.platform != "win32":
-        return False
+def _console_up(cfg) -> bool:
+    from . import console_launcher
+
     try:
-        import pystray
+        return any(console_launcher.is_up(probe)
+                   for probe in console_launcher.probe_urls(cfg))
     except Exception:
         return False
 
+
+def _stop_icon(icon, stop_event: threading.Event) -> None:
+    stop_event.set()
+    try:
+        icon.stop()
+    except Exception:
+        pass
+
+
+def _watch_console(icon, stop_event: threading.Event, cfg, *,
+                   interval: float = HEALTH_INTERVAL,
+                   down_limit: int = HEALTH_DOWN_LIMIT) -> None:
+    """控制台连续多次不可用后结束托盘，避免留下僵尸图标。"""
+    failures = 0
+    while not stop_event.wait(interval):
+        if _console_up(cfg):
+            failures = 0
+            continue
+        failures += 1
+        if failures >= down_limit:
+            _stop_icon(icon, stop_event)
+            return
+
+
+def _stop_tray_when_console_down(icon, stop_event: threading.Event, cfg, *,
+                                 timeout: float = STOP_TIMEOUT,
+                                 interval: float = STOP_POLL_INTERVAL,
+                                 sleep=time.sleep, clock=time.monotonic) -> bool:
+    """用户点了「退出控制台」：控制台一退出就立即结束托盘，不必等健康轮询。"""
+    deadline = clock() + max(0.0, timeout)
+    while not stop_event.is_set():
+        if not _console_up(cfg):
+            _stop_icon(icon, stop_event)
+            return True
+        if clock() >= deadline:
+            return False
+        sleep(interval)
+    return False
+
+
+def _open_console(icon, cfg, config_path: Path, marker: Path,
+                  stopping: threading.Event, notify) -> None:
+    """打开控制台；若控制台当前不在运行则先拉起 supervisor，再打开页面。"""
     from . import console_launcher
 
-    marker = Path(cfg.staging_root) / "console_open.json"
-
-    def current_url() -> str:
-        """托盘打开页面固定用本机地址：公网隧道可能掉线或地址失效。"""
+    if stopping.is_set():
+        notify(icon, "控制台正在退出，请稍后双击「启动控制台.bat」重新启动")
+        return
+    up = _console_up(cfg)
+    if not up:
         try:
-            return console_launcher.local_url(cfg)
+            console_launcher.ensure(cfg, Path(config_path))
         except Exception:
-            return ""
+            pass
+        up = _console_up(cfg)
+    url = console_launcher.local_url(cfg) if up else ""
+    if url and console_launcher.open_page(url, marker, cooldown=0):
+        return
+    if not up:
+        notify(icon, "控制台未运行，请双击「启动控制台.bat」重新启动")
+
+
+def run_app(cfg, config_path: Path) -> int:
+    """托盘主入口：阻塞运行 pystray 图标（由 scripts/tray_app.py 调用）。"""
+    if not IS_WIN:
+        return 0
+    if not acquire_single_instance():
+        return 0
+    try:
+        import pystray
+    except Exception:
+        return 0
+
+    from . import console_launcher
+    from .state_paths import state_root
+
+    marker = Path(cfg.staging_root) / "console_open.json"
+    stop_event = threading.Event()
+    stopping = threading.Event()
+
+    def notify(icon, text: str, title: str = TITLE) -> None:
+        try:
+            icon.notify(text, title)
+        except Exception:
+            pass
 
     def on_open(icon, item):  # noqa: ARG001
-        url = current_url()
-        if url:
-            console_launcher.open_page(url, marker, cooldown=0)
+        threading.Thread(
+            target=_open_console,
+            args=(icon, cfg, config_path, marker, stopping, notify),
+            name="product-image-tray-open", daemon=True).start()
 
     def on_copy(icon, item):  # noqa: ARG001
         # 复制给同一局域网的其他机器用：走局域网地址，不依赖公网隧道
@@ -152,37 +280,71 @@ def start(cfg, config_path: Path) -> bool:
             url = console_launcher.lan_url(cfg)
         except Exception:
             url = ""
-        if not url:
-            return
-        if copy_text(url):
-            try:
-                icon.notify("链接已复制，直接粘到浏览器或微信", TITLE)
-            except Exception:
-                pass
+        if url and copy_text(url):
+            notify(icon, "链接已复制，直接粘到浏览器或微信")
+
+    def _request(icon, route: str, ok_text: str, fail_prefix: str) -> None:
+        try:
+            console_launcher.api_post(cfg, route)
+            notify(icon, ok_text)
+        except Exception as exc:
+            notify(icon, f"{fail_prefix}：{exc}")
 
     def on_restart(icon, item):  # noqa: ARG001
-        _spawn_console_script(ROOT / "scripts" / "restart_console.py", Path(config_path))
+        threading.Thread(
+            target=_request,
+            args=(icon, "/api/console/restart", "已请求重启（当前款完成后生效）", "重启失败"),
+            daemon=True).start()
+
+    def on_logs(icon, item):  # noqa: ARG001
+        try:
+            path = state_root(cfg)
+            path.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        except Exception as exc:
+            notify(icon, f"打开日志目录失败：{exc}")
+
+    def _stop_worker(icon) -> None:
+        try:
+            console_launcher.api_post(cfg, "/api/console/stop")
+        except Exception as exc:
+            notify(icon, f"退出失败：{exc}")
+            return
+        stopping.set()
+        notify(icon, "已请求退出控制台（当前款完成后）")
+        _stop_tray_when_console_down(icon, stop_event, cfg)
+
+    def on_stop(icon, item):  # noqa: ARG001
+        threading.Thread(target=_stop_worker, args=(icon,),
+                         name="product-image-tray-stop", daemon=True).start()
 
     def on_quit(icon, item):  # noqa: ARG001
-        icon.stop()
+        _stop_icon(icon, stop_event)
 
     menu = pystray.Menu(
         pystray.MenuItem("打开控制台", on_open, default=True),
         pystray.MenuItem("复制访问链接", on_copy),
         pystray.MenuItem("重启控制台", on_restart),
+        pystray.MenuItem("打开日志目录", on_logs),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("退出控制台", on_stop),
         pystray.MenuItem("退出托盘（控制台继续运行）", on_quit),
     )
     try:
-        icon = pystray.Icon("ange-console", build_image(), TITLE, menu)
+        icon = pystray.Icon("product-image-console", build_image(), TITLE, menu)
     except Exception:
-        return False
+        return 0
+    threading.Thread(target=_watch_console, args=(icon, stop_event, cfg),
+                     name="product-image-tray-watch", daemon=True).start()
+    try:
+        icon.run()
+    except Exception:
+        pass
+    finally:
+        stop_event.set()
+    return 0
 
-    def _run() -> None:
-        try:
-            icon.run()
-        except Exception:
-            pass
 
-    threading.Thread(target=_run, name="ange-tray", daemon=True).start()
-    return True
+def start(cfg, config_path: Path) -> bool:
+    """兼容旧入口：拉起独立托盘进程。"""
+    return ensure_running(cfg, config_path)

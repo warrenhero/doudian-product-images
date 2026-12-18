@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: python -m pip install -r scripts/requirements.txt pytest
+      - name: Verify tag matches VERSION
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($tag -ne "v$version") {
+            Write-Error "Tag $tag does not match VERSION $version (expected v$version)"
+            exit 1
+          }
+      - name: Run tests
+        working-directory: scripts
+        run: python -m pytest tests -q
+      - name: Build release package
+        run: python scripts/build_release.py --out dist
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${{ github.ref_name }}" dist/doudian-product-images.zip dist/SHA256SUMS.txt --generate-notes --title "${{ github.ref_name }}"

@@ -29,7 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     if not path.exists():
         print(f"配置文件不存在：{path}")
         return 1
-    cfg = resolve_paths(load_config(path), ROOT.parent)
+    cfg = resolve_paths(load_config(path), ROOT)
     url = access_url(cfg)
     if args.open:
         running = any(is_up(probe) for probe in probe_urls(cfg))

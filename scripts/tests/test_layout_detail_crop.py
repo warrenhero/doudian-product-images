@@ -2,13 +2,17 @@ from PIL import Image, ImageDraw
 
 from pipeline import layout
 
+WATERMARK = {
+    "text": "TEST",
+    "font": "arialbd.ttf",
+    "size": 40,
+    "color": "#FFFFFF",
+    "position_y": 0.5,
+}
+
 RULE = {
     "canvas": [400, 400],
     "dpi": 72,
-    "logo_text": "ANGE SUNNY",
-    "logo_width": 120,
-    "logo_color": "#FFFFFF",
-    "logo_y_default": 200,
 }
 
 
@@ -20,7 +24,7 @@ def test_detail_crop_follows_subject_instead_of_image_center(tmp_path):
     src.save(path)
 
     out = layout.render_detail(path, tmp_path / "out.jpg", "#DCDBD5",
-                               RULE["logo_text"], RULE)
+                               WATERMARK, RULE)
 
     with Image.open(out) as img:
         arr = img.convert("RGB")

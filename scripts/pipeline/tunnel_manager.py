@@ -8,11 +8,16 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from .orchestrator import local_now
 from .state_paths import PUBLIC_URL_FILE, TUNNEL_LOG, TUNNEL_PID_FILE, state_root
 from .proc import no_window
+
+
+def local_now() -> float:
+    """本地时钟秒（与 orchestrator.local_now 一致）；保持 supervisor 导入链不加载图像依赖。"""
+    return time.time() - time.timezone
 
 ROOT = Path(__file__).resolve().parents[2]
 

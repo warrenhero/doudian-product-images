@@ -20,6 +20,7 @@ import dataclasses
 import hmac
 import io
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -36,6 +37,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import console_launcher, envcheck, progress as progress_file, state
+from . import app_version, layout, updater
 from .sanitize import redact
 from . import doubao_sessions
 from . import prompts as prompt_store
@@ -47,7 +49,7 @@ from .orchestrator import (Orchestrator, QUEUE_TASK_ID, build_deps, local_now,
 from .review_routes import ReviewRoutesMixin, STATUS_LABELS, _wall_time
 from .review_dashboard import _thumbnail as _review_thumbnail, reason_stats
 from .service_manager import ServiceManager
-from .state_paths import state_root
+from .state_paths import RESUME_FLAG_FILE, state_root
 from .settle import input_root, iter_products, snapshot
 from .store import Store
 from .tunnel_manager import TunnelManager
@@ -64,7 +66,7 @@ STATIC_FILES = {
 # 审核页链接自带一次性 token，不依赖控制台口令；其静态资源免控制台鉴权
 PUBLIC_STATIC = {"review.css", "review.js"}
 HEARTBEAT_FILE = "heartbeat.json"
-COOKIE_NAME = "ange_console"
+COOKIE_NAME = "product_image_console"
 MAX_BODY = 64 * 1024
 FINALS_SUBDIR = "03_成图"
 CATEGORY_ORDER = ("主图", "主图3x4", "白底图", "细节图", "细节图3x4", "模特尺码图",
@@ -73,6 +75,7 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 THUMB_MAX_WIDTH = 640
 THUMB_CACHE_SIZE = 900
 CHAT_ID_PATTERN = re.compile(r"^oc_[A-Za-z0-9]{6,}$")
+WATERMARK_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 HHMM_PATTERN = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 ACCOUNT_ACTIONS = {"status", "login", "logout"}
 
@@ -89,6 +92,11 @@ GROUP_LABELS = [
 ]
 GROUP_OF = {member: key for key, _, members in GROUP_LABELS for member in members}
 RETRYABLE = {state.FAILED, state.MANUAL_REQUIRED, state.HANDED_OFF}
+
+
+def _supervised() -> bool:
+    """控制台是否由 supervisor 托管：托管时隧道生命周期归 supervisor。"""
+    return os.environ.get("PRODUCT_IMAGE_SUPERVISED") == "1"
 
 
 def _flatten_to_rgb(img):
@@ -217,6 +225,14 @@ class ConsoleServer(ReviewRoutesMixin):
                        if self.config_path is not None else None)
         self.jobs = JobManager()
         self.httpd: ThreadingHTTPServer | None = None
+        self.boot_id = f"{os.getpid()}-{time.time_ns()}"
+        self.restart_requested = False
+        self._exit_lock = threading.Lock()
+        self._exit_started = False
+        self._after_service_stop = None
+        self._update_lock = threading.Lock()
+        self._update_state = {"phase": "idle", "version": "", "message": "", "error": ""}
+        self._update_latest: dict | None = None
         self._health_cache: dict | None = None
         self._health_at = 0.0
         self._health_lock = threading.Lock()
@@ -232,7 +248,10 @@ class ConsoleServer(ReviewRoutesMixin):
         self.httpd.daemon_threads = True
         if self.service is not None:
             self.service.start_scheduler()
-        if self.tunnel is not None and self.cfg.review.tunnel_enabled:
+            self._resume_executor_after_restart()
+        if self.tunnel is not None and getattr(self.cfg.review, "tunnel_enabled", False) \
+                and not _supervised():
+            # 独立调试启动控制台时仍可自管隧道；正常由 supervisor 管理，控制台重启隧道不断。
             try:
                 self.tunnel.start()
             except Exception as exc:  # 隧道起不来不应挡住控制台
@@ -280,11 +299,90 @@ class ConsoleServer(ReviewRoutesMixin):
             except Exception:
                 pass
 
+    def _resume_flag_path(self) -> Path:
+        return state_root(self.cfg) / RESUME_FLAG_FILE
+
+    def _resume_executor_after_restart(self) -> None:
+        """上次重启前执行器在跑：新进程启动后按手动运行恢复。"""
+        if self.service is None:
+            return
+        flag = self._resume_flag_path()
+        if not flag.exists():
+            return
+        try:
+            flag.unlink()
+        except OSError:
+            return
+        try:
+            if not self.service.status().get("running"):
+                self.service.start(manual=True)
+        except Exception as exc:
+            sys.stderr.write(f"恢复执行器失败：{type(exc).__name__}: {exc}\n")
+
+    def begin_exit(self, *, restart: bool, after_service_stop=None) -> bool:
+        """请求控制台退出：先让执行器处理完当前款，再关闭 HTTP（幂等）。"""
+        with self._exit_lock:
+            if self._exit_started:
+                return False
+            self._exit_started = True
+            self._after_service_stop = after_service_stop
+            self.restart_requested = bool(restart)
+            service = self.service
+            was_running = bool(service is not None and service.status().get("running"))
+            if service is not None:
+                begin_shutdown = getattr(service, "begin_shutdown", None)
+                if callable(begin_shutdown):
+                    begin_shutdown()
+            flag = self._resume_flag_path()
+            if restart and service is not None and was_running:
+                try:
+                    flag.parent.mkdir(parents=True, exist_ok=True)
+                    flag.write_text("1", encoding="utf-8")
+                except OSError:
+                    pass
+            elif not restart:
+                try:
+                    flag.unlink()
+                except OSError:
+                    pass
+        threading.Thread(target=self._finish_exit, name="console-exit",
+                         daemon=True).start()
+        return True
+
+    def _finish_exit(self) -> None:
+        try:
+            service = self.service
+            if service is not None and service.status().get("running"):
+                service.request_stop()
+                while service.status().get("running"):
+                    time.sleep(0.3)
+            callback = getattr(self, "_after_service_stop", None)
+            self._after_service_stop = None
+            if callback is not None:
+                try:
+                    callback()
+                except Exception as exc:
+                    sys.stderr.write(f"控制台退出回调失败：{type(exc).__name__}: {exc}\n")
+                    try:
+                        logging.getLogger("console").error(
+                            "控制台退出回调失败：%s: %s", type(exc).__name__, exc)
+                    except Exception:
+                        pass
+        except Exception as exc:
+            sys.stderr.write(f"控制台退出流程异常：{type(exc).__name__}: {exc}\n")
+            try:
+                logging.getLogger("console").error(
+                    "控制台退出流程异常：%s: %s", type(exc).__name__, exc)
+            except Exception:
+                pass
+        finally:
+            self.request_shutdown()
+
     def shutdown(self) -> None:
         if self._closed:
             return
         self._closed = True
-        # 只有成功 bind 的本实例才拥有服务/隧道；端口被占时另一个实例在跑。
+        # 只有成功 bind 的本实例才拥有服务；端口被占时另一个实例在跑。
         owned = self.httpd is not None
         if owned:
             try:
@@ -293,7 +391,7 @@ class ConsoleServer(ReviewRoutesMixin):
                 pass
         if owned and self.service is not None:
             self.service.shutdown()
-        if owned and self.tunnel is not None:
+        if owned and self.tunnel is not None and not _supervised():
             try:
                 self.tunnel.stop()
             except Exception:
@@ -600,12 +698,28 @@ class ConsoleServer(ReviewRoutesMixin):
     def tunnel_start(self) -> dict:
         if self.tunnel is None:
             raise ValueError("控制台未绑定配置文件，无法启动隧道")
-        return self._tunnel_payload(self.tunnel.start())
+        return self._set_tunnel_enabled(True)
 
     def tunnel_stop(self) -> dict:
         if self.tunnel is None:
             raise ValueError("控制台未绑定配置文件，无法停止隧道")
-        return self._tunnel_payload(self.tunnel.stop())
+        return self._set_tunnel_enabled(False)
+
+    def _set_tunnel_enabled(self, enabled: bool) -> dict:
+        """隧道开关写入配置作为期望状态；由 supervisor 实际拉起/停止临时隧道。"""
+        if self.config_path is not None:
+            def mutate(data: dict) -> None:
+                data.setdefault("review", {})["tunnel_enabled"] = bool(enabled)
+
+            self._save_config(mutate)
+            if self.tunnel is not None:
+                self.tunnel.cfg = self.cfg
+        if not _supervised():
+            if enabled:
+                self.tunnel.start()
+            else:
+                self.tunnel.stop()
+        return self._tunnel_payload(self.tunnel.status())
 
     def doubao_session_state(self) -> dict:
         """按款汇总豆包 CLI 会话数量，供设置页清理。"""
@@ -696,8 +810,10 @@ class ConsoleServer(ReviewRoutesMixin):
         self.cfg = cfg
         self.deps = deps
         self._health_cache = None
+        if self.tunnel is not None:
+            self.tunnel.cfg = cfg
         if self.service is not None:
-            self.service.set_config(cfg)
+            self.service.set_config(cfg, deps=self.deps)
 
     def _save_config(self, mutate) -> Path:
         backup = patch_config_file(self._require_config(), mutate)
@@ -705,10 +821,15 @@ class ConsoleServer(ReviewRoutesMixin):
         return backup
 
     def settings(self) -> dict:
+        watermark = getattr(self.cfg, "watermark", None)
         return {
             "chat_id": self.cfg.feishu.chat_id,
             "public_base_url": str(self.cfg.review.base_url or ""),
             "config_path": str(self.config_path) if self.config_path else "",
+            "watermark": (dataclasses.asdict(watermark) if watermark is not None
+                          else {"text": "", "font": "msyh.ttc", "size": 68,
+                                "color": "#FFFFFF", "position_y": 0.5}),
+            "watermark_fonts": layout.common_fonts(),
             "service": {
                 "auto_enabled": self.cfg.service.auto_enabled,
                 "run_window": [t.strftime("%H:%M") for t in self.cfg.service.run_window],
@@ -816,6 +937,178 @@ class ConsoleServer(ReviewRoutesMixin):
         message += "；扫描间隔在下次启动执行器时生效"
         return {"ok": True, "backup": str(backup), "message": message}
 
+    def save_watermark(self, body: dict) -> dict:
+        """保存水印设置；校验失败抛 ValueError，执行器运行中则当前款完成后重启生效。"""
+        text = str(body.get("text") or "").strip()
+        if len(text) > 60:
+            raise ValueError("水印文案最多 60 字")
+        font = str(body.get("font") or "").strip()
+        if not font or not layout.font_available(font):
+            raise ValueError(f"字体不可用：{font or '空'}")
+        raw_size = body.get("size", 68)
+        if isinstance(raw_size, bool):
+            raise ValueError("字号必须是整数")
+        if isinstance(raw_size, int):
+            size = raw_size
+        elif isinstance(raw_size, float):
+            if not raw_size.is_integer():
+                raise ValueError("字号必须是整数")
+            size = int(raw_size)
+        elif isinstance(raw_size, str):
+            value = raw_size.strip()
+            if not (value.isascii() and value.isdigit() and len(value) <= 4):
+                raise ValueError("字号必须是整数")
+            size = int(value)
+        else:
+            raise ValueError("字号必须是整数")
+        if not 12 <= size <= 300:
+            raise ValueError("字号应为 12–300")
+        color = str(body.get("color") or "").strip()
+        if not WATERMARK_COLOR_RE.match(color):
+            raise ValueError("颜色格式应为 #RRGGBB")
+        color = color.upper()
+        try:
+            position_y = float(body.get("position_y", 0.5))
+        except (TypeError, ValueError):
+            raise ValueError("垂直位置必须是 0–1 的数字") from None
+        if not 0.0 <= position_y <= 1.0:
+            raise ValueError("垂直位置应在 0–1 之间")
+
+        new = {"text": text, "font": font, "size": size,
+               "color": color, "position_y": position_y}
+        fonts = layout.common_fonts()
+        wm = getattr(self.cfg, "watermark", None)
+        old = dataclasses.asdict(wm) if wm is not None else {
+            "text": "", "font": "msyh.ttc", "size": 68,
+            "color": "#FFFFFF", "position_y": 0.5}
+        if new == old:
+            return {"ok": True, "changed": False, "restarting": False, "backup": "",
+                    "message": "水印设置未变化", "watermark": old,
+                    "watermark_fonts": fonts}
+
+        def mutate(data: dict) -> None:
+            data["watermark"] = dict(new)
+
+        backup = self._save_config(mutate)
+        service_status = self.service.status() if self.service is not None else {}
+        exiting = bool(getattr(self, "_exit_started", False)
+                       or service_status.get("exiting"))
+        running = bool(service_status.get("running")) and not exiting
+        if running:
+            try:
+                self.service.restart()
+            except RuntimeError:
+                if not (getattr(self, "_exit_started", False)
+                        or self.service.status().get("exiting")):
+                    raise
+                running = False
+        if running:
+            message = "已保存；当前款完成后执行器将用新水印重启生效"
+        elif not text:
+            message = "已保存；水印未启用（不加水印），下一款生效"
+        else:
+            message = "已保存，下一款生效"
+        wm = getattr(self.cfg, "watermark", None)
+        current = dataclasses.asdict(wm) if wm is not None else new
+        return {"ok": True, "changed": True, "restarting": running,
+                "backup": str(backup), "message": message,
+                "watermark": current, "watermark_fonts": fonts}
+
+    def _set_update_phase(self, phase: str, *, version: str | None = None,
+                          message: str = "", error: str = "") -> None:
+        with self._update_lock:
+            state = getattr(self, "_update_state", None)
+            if not isinstance(state, dict):
+                state = {"phase": "idle", "version": "", "message": "", "error": ""}
+                self._update_state = state
+            state["phase"] = phase
+            if version is not None:
+                state["version"] = version
+            state["message"] = message
+            state["error"] = error
+
+    def update_status(self) -> dict:
+        with self._update_lock:
+            state = dict(getattr(self, "_update_state", None) or {
+                "phase": "idle", "version": "", "message": "", "error": ""})
+        try:
+            last = updater.last_result(state_root(self.cfg))
+        except Exception:
+            last = None
+        return {
+            "current_version": app_version.current_version(),
+            "state": state,
+            "last_result": last,
+        }
+
+    def check_update(self) -> dict:
+        result = updater.check_update(
+            repo=getattr(self.cfg, "update_repo", "") or None)
+        with self._update_lock:
+            self._update_latest = result
+        return result
+
+    def start_update(self, version: str) -> dict:
+        if not _supervised():
+            raise ValueError("请通过启动控制台入口运行后再更新")
+        wanted = str(version or "")
+        with self._update_lock:
+            current = getattr(self, "_update_state", None)
+            if not isinstance(current, dict):
+                current = {"phase": "idle", "version": "", "message": "", "error": ""}
+            if current.get("phase") in ("downloading", "waiting", "applying", "restarting"):
+                raise ValueError("更新正在进行")
+            latest = getattr(self, "_update_latest", None)
+            if (not isinstance(latest, dict) or not latest.get("available")
+                    or str(latest.get("latest") or "") != wanted):
+                raise ValueError("请先检查更新")
+            current.update({"phase": "downloading", "version": wanted,
+                            "message": "开始下载更新…", "error": ""})
+            self._update_state = current
+            info = dict(latest)
+        threading.Thread(target=self._update_worker, args=(info,),
+                         name="console-update", daemon=True).start()
+        return {"ok": True, "message": "开始下载更新…"}
+
+    def _update_python(self) -> str:
+        # 依赖必须装到正在运行控制台的同一套 Python 环境，而不是猜默认工作区的 venv。
+        return sys.executable
+
+    def _update_worker(self, info: dict | None = None) -> None:
+        latest = info if isinstance(info, dict) else getattr(self, "_update_latest", None)
+        if not isinstance(latest, dict):
+            self._set_update_phase("failed", message="请先检查更新", error="请先检查更新")
+            return
+        version = str(latest.get("latest") or "")
+        try:
+            self._set_update_phase("downloading", version=version, message="正在下载更新…")
+            staged = updater.download_and_stage(latest, state_root(self.cfg))
+            self._set_update_phase("waiting", version=version,
+                                   message="更新包已校验，等待当前款处理完成…")
+            if not self.begin_exit(
+                    restart=True,
+                    after_service_stop=lambda: self._apply_update(staged)):
+                raise RuntimeError("控制台正在退出，无法应用更新")
+        except Exception as exc:
+            self._set_update_phase("failed", version=version,
+                                   message=f"更新失败：{exc}", error=str(exc))
+            sys.stderr.write(f"更新下载或校验失败：{type(exc).__name__}: {exc}\n")
+
+    def _apply_update(self, staged: dict) -> None:
+        version = str(staged.get("version") or "")
+        self._set_update_phase("applying", version=version, message="正在应用更新…")
+        try:
+            updater.apply_staged(
+                staged["stage_dir"], staged["manifest"], ROOT,
+                state_root(self.cfg), self._update_python())
+        except Exception as exc:
+            self._set_update_phase("failed", version=version,
+                                   message=f"更新失败：{exc}", error=str(exc))
+            sys.stderr.write(f"应用更新失败：{type(exc).__name__}: {exc}\n")
+            return
+        self._set_update_phase("restarting", version=version,
+                               message="更新完成，正在重启控制台…")
+
     def save_public_base(self, base: str) -> dict:
         """保存公网固定域名：填了所有分享链接都走它，留空回到隧道/局域网自动地址。"""
         value = str(base or "").strip().rstrip("/")
@@ -831,7 +1124,11 @@ class ConsoleServer(ReviewRoutesMixin):
             raise ValueError("控制台未绑定 config.yaml，无法保存固定域名")
 
         def mutate(data: dict) -> None:
-            data.setdefault("review", {})["base_url"] = value
+            review = data.setdefault("review", {})
+            review["base_url"] = value
+            if value:
+                # 固定域名作为首选方案：配置后停用临时隧道，避免地址变化还要重发链接
+                review["tunnel_enabled"] = False
 
         backup = self._save_config(mutate)
         running = bool(self.service and self.service.status()["running"])
@@ -839,7 +1136,7 @@ class ConsoleServer(ReviewRoutesMixin):
             # 发卡链接由执行器按自己的配置生成，改了域名要让它重载
             self.service.restart()
         link = console_launcher.access_url(self.cfg)
-        message = (f"已保存，分享链接改为 {link}" if value
+        message = (f"已保存固定域名，分享链接改为 {link}（临时隧道已关闭）" if value
                    else f"已清空，分享链接恢复自动地址 {link}")
         if running:
             message += "；执行器将在当前款完成后重启"
@@ -969,7 +1266,7 @@ def _accept_token(server, given: str) -> bool:
 
 def _handler(server: ConsoleServer):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "ange-console/1.0"
+        server_version = "product-image-console/1.0"
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args) -> None:
@@ -1183,8 +1480,19 @@ def _handler(server: ConsoleServer):
                     if service is not None:
                         self._json(200, service.status())
                     return
+                if path == "/api/console/info":
+                    self._json(200, {
+                        "ok": True, "boot_id": server.boot_id, "pid": os.getpid(),
+                        "restarting": bool(server.restart_requested),
+                        "exiting": bool(server._exit_started),
+                        "supervised": _supervised(),
+                    })
+                    return
                 if path == "/api/settings":
                     self._json(200, server.settings())
+                    return
+                if path == "/api/update/status":
+                    self._json(200, server.update_status())
                     return
                 if path == "/api/prompts":
                     self._json(200, server.prompts_state((query.get("category") or [""])[0]))
@@ -1256,11 +1564,13 @@ def _handler(server: ConsoleServer):
                 self._deny()
                 return
             try:
-                if path == "/api/console/shutdown":
-                    # 供重启脚本使用：先应答再异步关闭服务，由 console.py 退出进程。
-                    self._json(200, {"ok": True})
-                    threading.Thread(target=server.request_shutdown,
-                                     name="console-shutdown", daemon=True).start()
+                if path in ("/api/console/restart", "/api/console/stop", "/api/console/shutdown"):
+                    # 供启动器/托盘调用：先让执行器处理完当前款，再关闭服务；
+                    # 重启时 console.py 以约定退出码退出，由 supervisor 重新拉起。
+                    restart = path == "/api/console/restart"
+                    server.begin_exit(restart=restart)
+                    self._json(200, {"ok": True, "restarting": restart,
+                                     "stopping": not restart})
                     return
                 if path == "/api/tasks/run-all":
                     self._json(200, server.run_all_unfinished())
@@ -1350,6 +1660,16 @@ def _handler(server: ConsoleServer):
                 if path == "/api/settings/chat-id":
                     body = self._read_body()
                     self._json(200, server.save_chat_id(str(body.get("chat_id") or "")))
+                    return
+                if path == "/api/settings/watermark":
+                    self._json(200, server.save_watermark(self._read_body()))
+                    return
+                if path == "/api/update/check":
+                    self._json(200, server.check_update())
+                    return
+                if path == "/api/update/install":
+                    body = self._read_body()
+                    self._json(200, server.start_update(str(body.get("version") or "")))
                     return
                 if path == "/api/settings/chat-id/test":
                     body = self._read_body()

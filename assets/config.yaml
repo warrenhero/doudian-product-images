@@ -17,6 +17,13 @@ feishu: {chat_id: "", review_timeout_hours: 12,
 review: {enabled: true, host: "0.0.0.0", port: 8765, base_url: "", token_hours: 72, auto_archive: true}
 console: {enabled: true, host: "0.0.0.0", port: 8765}
 service: {auto_enabled: false, run_window: ["19:00", "08:00"], scan_seconds: 5}
+watermark:
+  text: ""
+  font: "msyh.ttc"
+  size: 68
+  color: "#FFFFFF"
+  position_y: 0.5
+update: {repo: ""}
 verify:
   size_default: [4000, 4000]
   size_tie: [5982, 5982]

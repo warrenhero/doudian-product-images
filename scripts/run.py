@@ -20,12 +20,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = ROOT.parents[1]
+REPO_ROOT = ROOT
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from pipeline import state  # noqa: E402
 from pipeline.config import Config, load_config  # noqa: E402
+from pipeline.exec_lock import ExecutorBusy  # noqa: E402
 from pipeline.executor import Service  # noqa: E402
 from pipeline.orchestrator import build_deps  # noqa: E402
 from pipeline.workspace import default_config_path  # noqa: E402
@@ -102,7 +103,11 @@ def main(argv: list[str] | None = None) -> int:
     deps = None if maintenance else build_deps(cfg)
     svc = Service(cfg, state_file(cfg, DB_FILE), deps,
                   scan_seconds=cfg.service.scan_seconds)
-    return run_cli(argv, svc)
+    try:
+        return run_cli(argv, svc)
+    except ExecutorBusy as exc:
+        print(f"无法执行：{exc}")
+        return 1
 
 
 if __name__ == "__main__":
