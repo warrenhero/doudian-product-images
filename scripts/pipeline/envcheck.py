@@ -139,14 +139,14 @@ def check(cfg, *, now: float | None = None, service_status: dict | None = None) 
         "缺少 " + "、".join(missing) + ("；可用 " + "、".join(present) if present else ""))
     checks.append(_item(
         "python", "运行依赖", not missing, detail, modules=modules,
-        hint="运行 python scripts/install_all.py 安装依赖",
+        hint="点「一键安装」补齐依赖，或让豆包工作自动安装",
         fix="python scripts/install_all.py",
     ))
 
     doubao = _which(("doubao", "doubao.cmd"))
     if not doubao:
         checks.append(_item("doubao", "豆包", False, "未找到 doubao",
-                            hint="安装豆包 CLI 后执行 doubao auth login",
+                            hint="点控制台「一键安装」自动安装豆包 CLI；装好后在系统设置里点「重新登录」",
                             fix="npm install -g @bytedance/doubao-cli"))
     else:
         code, text = _run([doubao, "auth", "status"])
@@ -162,7 +162,7 @@ def check(cfg, *, now: float | None = None, service_status: dict | None = None) 
     lark = _which(("lark-cli", "lark-cli.cmd"))
     if not lark:
         checks.append(_item("feishu", "飞书", False, "未找到 lark-cli",
-                            hint="安装 lark-cli 后执行 lark-cli auth login",
+                            hint="点控制台「一键安装」自动安装 lark-cli；装好后在系统设置里点「重新登录」",
                             fix="npx @larksuite/cli@latest install"))
     else:
         code, text = _run([lark, "auth", "status"])

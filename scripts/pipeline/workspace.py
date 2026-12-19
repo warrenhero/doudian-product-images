@@ -236,7 +236,7 @@ def ensure_dependencies(root: Path, result: BootstrapResult, install: bool) -> N
         return
     result.python = target
     _, why = _deps_probe(target)
-    result.notes.append(f"依赖仍不可用（{why}）：请确认 Python ≥3.10 并能访问 pip 源。")
+    result.notes.append(f"依赖仍不可用（{why}）：请点「一键安装」重试，或让豆包工作修复安装环境。")
 
 
 def check_tools() -> dict[str, str]:

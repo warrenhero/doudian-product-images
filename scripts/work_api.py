@@ -6,7 +6,9 @@
   python scripts/work_api.py settings                     # 查看水印与细节图设置
   python scripts/work_api.py set-detail --background "#EFEFEF" --top 10 --bottom 10
   python scripts/work_api.py set-watermark --text "某某旗舰店" --size 68 --color "#FFFFFF"
-  python scripts/work_api.py api GET /api/summary         # 通用透传（GET/POST）
+  python scripts/work_api.py update-check              # 检查 GitHub 是否有新版本
+  python scripts/work_api.py update                     # 有更新时下载并等待当前款完成后重启
+  python scripts/work_api.py api GET /api/summary       # 通用透传（GET/POST）
 
 所有命令通过 `--config <工作区>/config.yaml` 指定工作区；默认取工作区默认位置。
 `--json` 输出原始 JSON，方便豆包或脚本继续处理。
@@ -222,6 +224,63 @@ def cmd_set_watermark(cfg, args) -> int:
     return 0
 
 
+def cmd_update_check(cfg, args) -> int:
+    status = _call(cfg, "GET", "/api/update/status")
+    out = _call(cfg, "POST", "/api/update/check", {})
+    payload = {
+        **out,
+        "current_version": status.get("current_version") or out.get("current") or "",
+        "repo": status.get("repo") or "",
+        "repo_url": status.get("repo_url") or "",
+    }
+    if args.json:
+        _print_json(payload)
+        return 0
+    print(f"当前版本：v{payload['current_version'] or '未知'}"
+          f"｜GitHub 最新：v{payload['latest'] or '未知'}")
+    if payload.get("available"):
+        meta = []
+        if payload.get("published_at"):
+            meta.append(f"发布于 {str(payload['published_at'])[:10]}")
+        if payload.get("size"):
+            meta.append(f"{int(payload['size']) / 1024 / 1024:.1f} MB")
+        suffix = f"（{'，'.join(meta)}）" if meta else ""
+        print(f"发现新版本 v{payload['latest']}{suffix}")
+        print("可执行：python scripts/work_api.py update")
+    else:
+        print("当前已是最新版本")
+    if payload["repo_url"]:
+        print(f"GitHub 仓库：{payload['repo_url']}")
+    return 0
+
+
+def cmd_update(cfg, args) -> int:
+    out = _call(cfg, "POST", "/api/update/check", {})
+    if not out.get("available"):
+        payload = {"ok": True, "started": False,
+                   "current": out.get("current") or "",
+                   "latest": out.get("latest") or "",
+                   "message": "当前已是最新版本"}
+        if args.json:
+            _print_json(payload)
+        else:
+            print(f"当前已是最新版本 v{payload['latest'] or payload['current'] or ''}")
+        return 0
+    latest = str(out.get("latest") or "")
+    version = getattr(args, "version", None) or latest
+    if str(version) != latest:
+        raise RuntimeError(f"最新版本是 v{latest}，与指定版本 v{version} 不一致；请重新检查更新")
+    result = _call(cfg, "POST", "/api/update/install", {"version": latest})
+    message = result.get("message") or "开始下载更新…"
+    payload = {"ok": True, "started": True, "version": latest, "message": message}
+    if args.json:
+        _print_json(payload)
+        return 0
+    print(f"开始更新到 v{latest}：{message}")
+    print("下载并校验完成后，会等当前款处理完再自动重启控制台。")
+    return 0
+
+
 def cmd_api(cfg, args) -> int:
     body = {}
     if args.body:
@@ -271,6 +330,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--position-y", type=float, help="纵向位置 0–1")
     p.add_argument("--json", action="store_true")
 
+    p = sub.add_parser("update-check", help="检查 GitHub 是否有新版本")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("update", help="下载并安装新版本（等当前款完成后自动重启）")
+    p.add_argument("--version", help="仅当最新版本等于该版本号时才更新")
+    p.add_argument("--json", action="store_true")
+
     p = sub.add_parser("api", help="通用透传：直接调用控制台 API")
     p.add_argument("method", choices=["GET", "POST", "get", "post"])
     p.add_argument("path", help="以 /api/ 开头的路径")
@@ -298,6 +364,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_set_detail(cfg, args)
         if args.command == "set-watermark":
             return cmd_set_watermark(cfg, args)
+        if args.command == "update-check":
+            return cmd_update_check(cfg, args)
+        if args.command == "update":
+            return cmd_update(cfg, args)
         if args.command == "api":
             return cmd_api(cfg, args)
     except (RuntimeError, ValueError) as exc:

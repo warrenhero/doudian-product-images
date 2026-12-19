@@ -1,7 +1,7 @@
 # 抖店商品图自动处理
 
-员工把 ERP 表格和原图平铺放进 `D:/ange_doubao_workspace/商品素材库/<商品编码>/01_原始资料/`，服务自动发现并依次完成：
-表格归类 → 图片缩略图 → 一次视觉调用做分类选图 → 成品图生成（单版本，同款内最多 3 路并发）→ 排版 → 验收 → **自动归档** → 飞书送审；
+员工把商品原图平铺放进 `D:/ange_doubao_workspace/商品素材库/<商品编码>/01_原始资料/`，服务自动发现并依次完成：
+图片缩略图 → 一次视觉调用做分类选图 → 成品图生成（单版本，同款内最多 3 路并发）→ 排版 → 验收 → **自动归档** → 飞书送审；
 验收通过后先按商详命名复制到该款的 `03_成图/`（主图/主图3x4/白底图/规格图/细节图/细节图3x4/模特尺码图/模特尺码图3x4/水洗标），任务显示“已完成·可复核”，人工复核时标为不合格的图会移出成图并局部重做。
 
 `scripts/console.py` 是唯一常驻 Web 入口（固定 8765）：队列、成品总览、逐图审核、执行器与账号设置
@@ -9,16 +9,15 @@
 
 设计文档：`docs/superpowers/specs/2026-12-01-商品图自动处理链路-design.md`
 
-日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.0.md`。
+日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.1.md`。
 
 ## 目录约定（单品）
 
 ```
 <商品编码>/
   00_说明/                    模板自带说明与机器可读规则
-  01_原始资料/                用户唯一要管的目录：ERP 表格 + 全部原图，平铺，只读
+  01_原始资料/                用户唯一要管的目录：全部原图，平铺，只读
   02_图片处理/
-    00_表格/                  intake 复制的表格
     01_识别/                  识别清单_<批次>.json
     02_已分类/<用途>/         main/white_bg/detail/wash_label/model_size/spec/unknown 的中文目录副本
     03_待审核/                预留
@@ -44,7 +43,7 @@
 
 ## 链路
 
-1. `intake`：表格按扩展名复制到 `00_表格/`；图片生成 1280 长边缩略图；psd/pdf 等记入 skipped，原件不动。
+1. `intake`：图片生成 1280 长边缩略图；psd/pdf 等记入 skipped，原件不动。
 2. `classify`：缩略图交给豆包做一次视觉调用，输出每张图的用途、是否有背景、品类、材质、颜色分组；
    同色同构图的重复图在这一步去重，只保留最好的一张，其余记入 `duplicates` 不参与后续处理；
    校验失败带反馈重试 1 次，仍失败直接报错，不猜。
@@ -160,9 +159,9 @@
 ```
 SKILL.md                   技能入口
 README.md                  本文件（技术细节）
-抖店商品图自动处理-使用说明-v1.6.0.md   使用手册
+抖店商品图自动处理-使用说明-v1.6.1.md   使用手册
 交付清单.md                 交给客户/管理员时的打包与装机清单
-VERSION                    当前版本号（1.6.0，发布 tag 为 vX.Y.Z）
+VERSION                    当前版本号（1.6.1，发布 tag 为 vX.Y.Z）
 .github/workflows/release.yml  推送 v*.*.* tag 时自动测试、构建并发布 GitHub Release
 app.bat                   统一命令行入口（转发到 scripts/app.py，按需定位 Python）
 安装.bat                   一键安装（依赖 + 工作区 + 计划任务；转发 app.bat install）
@@ -185,7 +184,7 @@ scripts/                   可执行入口
   console.py               统一常驻控制台（唯一 Web 入口 + 进程内执行器，固定 8765）
   tunnel.py                公网隧道（通常由 supervisor 按配置托管）
   build_release.py         构建发布包 doudian-product-images.zip + SHA256SUMS.txt（带清单）
-  work_api.py              豆包工作侧薄封装：CLI 调用本机控制台 API（status/progress/start/stop/set-detail/set-watermark/api）
+  work_api.py              豆包工作侧薄封装：CLI 调用本机控制台 API（status/progress/start/stop/set-detail/set-watermark/update-check/update/api）
   resend_card.py           刷新卡片链接
   install_tasks.ps1        计划任务（只注册 ProductImageConsole：登录时用 pythonw 启动 supervisor）
   probe_ab.py              A/B 探针
@@ -260,7 +259,7 @@ python scripts/run_once.py --open-console
   - **成品总览**：按款并列浏览 `03_成图/`（缩略图服务端生成，点击看原图）；
   - **逐图审核**：默认列最近 24 小时动过的款，按“待审核 / 已完成·可复核”分组折叠，
     右上角可切到某个历史批次（按日期）；水洗标也可标不合格；自动重跑用尽的款可「继续重跑 / 人工接手」；
-  - **系统设置**：执行器启停/调度、水印（文案/字体/字号/颜色/垂直位置）、版本与更新（检查并安装远程更新）、豆包与飞书登录、飞书审核群 `chat_id`、环境与依赖自检。
+  - **系统设置**：执行器启停/调度、水印（文案/字体/字号/颜色/垂直位置）、版本与更新（显示当前版本与 GitHub 仓库链接，自动检查新版本并提醒，也可手动检查并安装远程更新）、豆包与飞书登录、飞书审核群 `chat_id`、环境与依赖自检。
     每项是一张可折叠卡片：点标题展开/收起，收起时标题行保留关键状态胶囊；
     右上角「全部展开 / 收起」一键切换，状态存在浏览器 `localStorage`（每台机器各自记忆）。
   页面、`/api/*` 与图片都要求访问口令（`?token=` 或首次访问写入的 cookie），
@@ -304,6 +303,34 @@ python scripts/run_once.py --open-console
 - 分类选图、尺码识别、排版、验收、飞书通知仍串行，不并发。
 - `config.yaml` 的相对路径以仓库根解析，任意工作目录执行均可。
 
+## 豆包工作常用指令（小白用户直接说，豆包工作执行）
+
+面向第一次使用的用户，不需要记命令；把下面的说法直接告诉豆包工作，它会按 `SKILL.md`
+的映射在技能根目录执行对应命令并回报结果：
+
+| 用户说法（示例） | 豆包工作执行 |
+|---|---|
+| 帮我安装 / 首次部署 / 装好并启动 | `cmd /c app.bat install`，再 `cmd /c app.bat start --no-open`（自动装 Python 与全部依赖）；失败先 `app.bat doctor --json` 并继续修复 |
+| 打开控制台 / 控制台链接是什么 | `python scripts/app.py open`（没运行先 `start`） |
+| 重启控制台 / 控制台卡住了 | `python scripts/app.py restart`，必要时 `app.py logs --lines 80` |
+| 现在什么状态 / 做到哪了 | `python scripts/app.py status` 或 `python scripts/work_api.py status` |
+| 今天做了几款 / 有没有失败 | `python scripts/work_api.py progress` |
+| 开始 / 停止自动做图 | `python scripts/work_api.py start` / `stop`（`stop --force` 立即停） |
+| 改细节图背景色或上下留白 | `python scripts/work_api.py set-detail --background ... --top ... --bottom ...` |
+| 给细节图加水印 / 去掉水印 | `python scripts/work_api.py set-watermark --text "店铺名"` / `--text ""` |
+| 检查有没有新版本 / 帮我更新 | `python scripts/work_api.py update-check` / `update` |
+| 检查环境 / 缺什么依赖 | `python scripts/app.py doctor --json` |
+| 看日志 / 为什么没出图 | `python scripts/app.py logs --lines 80` |
+
+约束：Python（如缺失）、Python 依赖、Node、豆包 CLI 与 lark-cli 全部由安装程序自动安装，
+不要让小白用户手敲安装命令或手动配置 PATH；任何一步失败由豆包工作按 `SKILL.md` 的
+「安装依赖全自动」继续排查和重试。`work_api.py` 要求控制台已运行，连接失败时先执行
+`cmd /c app.bat start --no-open`。
+`work_api.py update` 只允许 supervisor 托管模式（通过 `app.py start` / `启动控制台.bat` /
+开机自启运行）；直接调试启动 `console.py` 时先 `stop` 再 `start --no-open` 后重试。
+完整自然语言映射见 `SKILL.md`「用户常用口令」，面向最终用户的通俗版本见
+`抖店商品图自动处理-使用说明-v1.6.1.md`。
+
 ## 交付与安装
 
 本程序是独立运行的本机服务，不依赖豆包工作或任何云端技能宿主。发布与首次安装走 GitHub Releases：
@@ -312,8 +339,11 @@ python scripts/run_once.py --open-console
 Releases 下载 zip 解压一次后双击 `安装.bat` 即可，不需要执行命令行；之后直接在控制台「系统设置 → 版本与更新」
 检查并安装新版本，无需管理员每次发压缩包。本地需要出包时也可执行 `python scripts/build_release.py --out dist`。
 
-管理员一侧只需要提前保证一件事：目标机有 **Python ≥3.10**（勾选 Add to PATH）。
-其余组件由 `安装.bat` 里的 `scripts/install_all.py` 自动补齐：
+Windows 目标机不需要预先安装 Python：`安装.bat` / `app.bat` 在找不到 Python 3.10+ 时，
+会先通过 `scripts/install_python.ps1` 从国内镜像静默安装 Python 3.11（失败再用
+`winget install Python.Python.3.11 --scope user`），然后自动补齐其余全部组件；
+用户只需双击一次，不会看到让人手动装 Python 的提示。自动安装失败时交给豆包工作处理
+（`SKILL.md` 的「安装依赖全自动」有重试与兜底命令）。其余组件由安装流程自动补齐：
 
 | 组件 | 安装方式 | 来源 |
 |---|---|---|
@@ -343,12 +373,18 @@ lark-cli 首次使用要先 `lark-cli config init --new`（输出授权链接）
 
 ## 远程更新
 
-- 版本号在根目录 `VERSION`（当前 `1.6.0`）；`scripts/pipeline/updater.py` 的
+- 版本号在根目录 `VERSION`（当前 `1.6.1`）；`scripts/pipeline/updater.py` 的
   `GITHUB_REPO` 已配置为公开仓库 `warrenhero/doudian-product-images`，也可在工作区 `config.yaml`
   的 `update.repo` 填写其他仓库（优先于代码常量）。仓库未配置或仍是占位 `OWNER/REPO` 时控制台检查更新会直接提示「未配置更新仓库」。
-- 控制台「系统设置 → 版本与更新」显示当前版本，可手动「检查更新」并安装新版本；有更新时显示新版本号、发布时间、大小和 Release 说明。只允许在
+- 控制台「系统设置 → 版本与更新」和页面右上角显示 GitHub 仓库链接（`update.repo` 可覆盖），
+  卡片显示当前版本与最近一次检查缓存。控制台页面打开时立即自动检查一次，此后每 5 分钟检查一次
+  （同一浏览器 `localStorage` 节流；自动检查失败保持静默，不打扰正常使用）；发现新版本时页面顶部显示
+  黄色提醒条（含版本号、发布时间、大小、「查看更新说明」「查看并更新」「稍后」），卡片摘要显示
+  「有新版本 vX.Y.Z」，可点击「更新到 vX.Y.Z」安装；也可手动点「检查更新」强制刷新。
+  有更新时显示新版本号、发布时间、大小和 Release 说明。只允许在
   supervisor 托管模式（通过 `启动控制台.bat` / 计划任务正常运行）下触发；直接调试启动
-  `python scripts/console.py` 时会被拒绝，不会在后台静默升级。
+  `python scripts/console.py` 时会被拒绝，不会在后台静默升级。豆包工作侧可用
+  `python scripts/work_api.py update-check` / `update` 走同一套检查与安装接口。
 - 更新流程：点击「更新到 vX.Y.Z」→ 下载 Release 的 `SHA256SUMS.txt` 与 `doudian-product-images.zip`
   到 `<state>/updates/`（默认 `D:\ange_doubao_workspace\.state\updates\`）→ 校验大小、SHA256、
   zip 路径安全与 `.release-manifest.json` 版本/文件哈希/必需文件 → 等执行器处理完当前款并停止后
@@ -469,6 +505,22 @@ python scripts/run_once.py --max-tasks 1
 ```
 
 ## 版本变更记录
+
+### v1.6.1（2026-12-19）
+
+- 控制台更新体验：页面右上角与「版本与更新」卡片显示 GitHub 仓库链接；页面打开时及每 5 分钟自动检查
+  GitHub Release，发现新版本显示顶部提醒条与卡片摘要（可「稍后」关闭该版本提醒，新版本再次提醒）；
+  `update_status` 返回 `repo`/`repo_url`/`latest` 缓存，手动检查仍可强制刷新。
+- 豆包工作侧更新能力：`work_api.py` 新增 `update-check` / `update` 子命令（仅 supervisor 托管模式可安装），
+  `SKILL.md`、README 与使用说明补充面向小白的「豆包工作常用指令」。
+- 使用说明重写为小白易懂版（`抖店商品图自动处理-使用说明-v1.6.1.md`），新增直接对豆包工作说的常用口令。
+- 安装依赖全自动：`app.bat` 在任意命令（`install` / `start` / `restart` 等）找不到 Python 3.10+ 时
+  都会先自动安装 Python（`scripts/install_python.ps1` 国内镜像静默安装，失败再试 winget），
+  目录候选解释器也会校验版本；失败提示改为交给豆包工作继续修复，不再要求用户手动安装 Python /
+  配置 PATH / 找管理员。`SKILL.md`、README 与使用说明同步补充「安装失败由豆包自动排查重试」流程；
+  安装提示文案改为引导点「一键安装」或交给豆包处理。
+- 说明清理：README、SKILL、references、使用说明与工作区模板文档移除 ERP 表格相关说明，仅保留
+  全部原图平铺 + 自动分类归档能力；`references/image-rules.md`、工作区模板说明与 `整理规则.json` 同步。
 
 ### v1.6.0（2026-12-19）
 
@@ -801,7 +853,7 @@ python scripts/run_once.py --max-tasks 1
 
 ### v1.0（2026-12-05）
 
-- 商品图自动处理全链路：表格归类 → 缩略图 → 视觉分类选图 → 熨烫版精修 → 排版 → 验收
+- 商品图自动处理全链路：缩略图 → 视觉分类选图 → 熨烫版精修 → 排版 → 验收
   → 飞书送审 → 归档 `03_成图/`（主图、主图3x4、白底图、规格图、细节图、细节图3x4、水洗标）
 - 首次运行自动建工作区、安装依赖、检查豆包/飞书登录；规则指纹变化会触发老款重跑
 - 逐图审核看板（一次性 token）与公网隧道，支持逐图选版、标不合格只重做该图

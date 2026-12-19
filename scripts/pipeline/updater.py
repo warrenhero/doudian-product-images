@@ -121,6 +121,19 @@ def _resolve_repo(repo: str | None) -> str:
     return value
 
 
+def repo_slug(repo: str | None = None) -> str:
+    """返回有效的 owner/repo；未配置或仍是占位时返回空串。"""
+    try:
+        return _resolve_repo(repo)
+    except RuntimeError:
+        return ""
+
+
+def repo_url(repo: str | None = None) -> str:
+    slug = repo_slug(repo)
+    return f"https://github.com/{slug}" if slug else ""
+
+
 def check_update(repo: str | None = None, timeout: float = 10) -> dict:
     full_repo = _resolve_repo(repo)
     url = f"{API_BASE}/repos/{full_repo}/releases/latest"

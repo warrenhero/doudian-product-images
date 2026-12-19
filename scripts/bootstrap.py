@@ -40,7 +40,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"- {note}")
     if not result.deps_ok:
         return 1
-    print("\n下一步：把 ERP 表格与商品原图平铺放进")
+    print("\n下一步：把商品原图平铺放进")
     print(f"  {result.root / workspace.LIBRARY_DIR / '<商品编码>' / '01_原始资料'}")
     print("然后运行 python scripts/run_once.py 处理。")
     return 0

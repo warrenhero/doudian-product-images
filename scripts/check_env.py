@@ -210,9 +210,9 @@ def inspect(root=None, *, install=True):
         {"name": "python", "kind": "runtime", "required": True, "ok": result.deps_ok,
          "detail": f"{result.python or '未确认'} · "
                    + ("Pillow/numpy/opencv/PyYAML 可用" if result.deps_ok else "依赖不完整"),
-         "hint": "" if result.deps_ok else "运行 python scripts/install_all.py 安装依赖"},
+         "hint": "" if result.deps_ok else "点控制台「一键安装」补齐依赖，或让豆包工作自动安装"},
         _check_cli(("doubao", "doubao.cmd"), "doubao", ("auth", "status"),
-                   "执行 doubao auth login 登录；控制台「一键安装」可自动装豆包 CLI"),
+                   "点控制台「一键安装」可自动装豆包 CLI，装好后执行 doubao auth login 登录"),
         _check_feishu(),
         _check_node(),
     ]

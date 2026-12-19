@@ -37,6 +37,13 @@
 
     <div class="topbar-right">
       <span class="svc"><span class="dot" id="svc-dot"></span><span id="svc-text">检查服务…</span></span>
+      <a class="btn btn-ghost" id="github-link" target="_blank" rel="noopener" hidden title="打开 GitHub 仓库">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"></path>
+        </svg>
+        <span>GitHub</span>
+      </a>
       <button class="btn btn-ghost" id="refresh">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
              stroke-width="2" stroke-linecap="round" aria-hidden="true">
@@ -46,6 +53,18 @@
       </button>
     </div>
   </header>
+
+  <div class="update-banner" id="update-banner" hidden role="status">
+    <div class="update-banner-main">
+      <b id="update-banner-title">发现新版本</b>
+      <span id="update-banner-text"></span>
+    </div>
+    <div class="update-banner-actions">
+      <a class="btn btn-ghost btn-mini" id="update-banner-repo" target="_blank" rel="noopener" hidden>查看更新说明</a>
+      <button class="btn btn-primary btn-mini" id="update-banner-go" type="button">查看并更新</button>
+      <button class="btn btn-ghost btn-mini" id="update-banner-dismiss" type="button">稍后</button>
+    </div>
+  </div>
 
   <div class="layout">
 
@@ -754,6 +773,16 @@
                   </div>
                   <div class="row-ctl">
                     <span class="update-version" id="update-current">读取中…</span>
+                  </div>
+                </div>
+                <div class="set-row">
+                  <div class="row-main">
+                    <b>GitHub 仓库</b>
+                    <small>发布新版本与查看更新说明；Release 发布后控制台页面会自动检查并提醒</small>
+                  </div>
+                  <div class="row-ctl">
+                    <a class="repo-link" id="update-repo" target="_blank" rel="noopener" hidden></a>
+                    <span class="muted" id="update-repo-empty">未配置</span>
                   </div>
                 </div>
                 <pre class="update-notes" id="update-notes" hidden></pre>

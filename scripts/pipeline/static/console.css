@@ -731,6 +731,19 @@
     font-size: 13.5px; font-weight: 600; font-variant-numeric: tabular-nums;
     color: var(--ink); white-space: nowrap;
   }
+  .repo-link {
+    color: var(--brand-dark); font-size: 12.5px; font-weight: 600;
+    text-decoration: none; word-break: break-all;
+  }
+  .repo-link:hover { text-decoration: underline; }
+  .update-banner {
+    flex: none; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 9px 18px; background: var(--warn-bg); border-bottom: 1px solid var(--warn-line);
+    color: #7a3b06; font-size: 13px;
+  }
+  .update-banner-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; flex: 1; min-width: 0; }
+  .update-banner-main b { white-space: nowrap; }
+  .update-banner-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .update-notes {
     margin: 12px 0 0; padding: 11px 13px; max-height: 220px; overflow: auto;
     border: 1px solid var(--line); border-radius: var(--r-md); background: #fff;

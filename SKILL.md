@@ -11,6 +11,38 @@ description: 抖店商品图自动处理链路（薄封装）：首次运行自�
 
 > 下面的命令都在技能根目录（`SKILL.md` 所在目录）执行；不确定时先 `cd` 到该目录。
 
+## 用户常用口令（小白直接说，你负责执行）
+
+用户（尤其是第一次用的运营/客服）不需要记命令，也不应该被要求自己敲命令。只要用户表达出
+下面的意思，就由你在技能根目录直接执行对应动作，用大白话回报结果；不要原样贴大段日志或报错。
+
+| 用户可能会说 | 你执行 | 回报要点 |
+|---|---|---|
+| “帮我安装 / 首次部署 / 把程序装好并启动” | Windows：`cmd /c app.bat install`，成功后 `cmd /c app.bat start --no-open`（Python 已在 PATH 时也可用 `python scripts/app.py ...`）；失败按下文「安装依赖全自动」自行修复后重试 | 工作区位置、控制台链接、需要扫码的登录 |
+| “打开控制台 / 控制台链接是什么” | `python scripts/app.py open`（没运行先 `python scripts/app.py start`） | 控制台地址 |
+| “重启控制台 / 控制台打不开了” | `python scripts/app.py restart`；仍失败看 `python scripts/app.py logs --lines 80` 和 `doctor` | 是否已重启、失败原因 |
+| “停止控制台” | `python scripts/app.py stop` | 等当前款完成后退出 |
+| “现在什么状态 / 有没有在跑 / 做到哪了” | `python scripts/app.py status`；需要队列细节用 `python scripts/work_api.py status` | 执行器状态、当前款、队列概况 |
+| “今天做了几款 / 有没有失败” | `python scripts/work_api.py progress`（提示控制台未启动就先 `python scripts/app.py start --no-open` 再重试） | 今日完成/失败数、失败款和原因 |
+| “开始自动做图 / 打开自动处理” | `python scripts/work_api.py start` | 已请求启动及当前状态 |
+| “暂停 / 停止自动做图” | `python scripts/work_api.py stop`（用户明确要求立刻停才加 `--force`） | 默认当前款完成后停 |
+| “细节图背景色改成 #FFFFFF / 上下留白改成 12 像素” | `python scripts/work_api.py set-detail --background ... --top ... --bottom ...`，只传用户提到的项 | 已保存的值 |
+| “细节图加水印‘店铺名’ / 去掉水印 / 改水印字号颜色” | `python scripts/work_api.py set-watermark --text ... --size ... --color ...`；去掉水印传 `--text ""` | 已保存的值 |
+| “看看有没有新版本 / 检查更新” | `python scripts/work_api.py update-check` | 当前/最新版本、是否有更新、GitHub 仓库地址 |
+| “帮我更新程序 / 升级到最新版” | `python scripts/work_api.py update`；若提示“请通过启动控制台入口运行后再更新”，先 `python scripts/app.py stop` 再 `python scripts/app.py start --no-open`，然后重试 | 已开始下载；当前款完成后自动重启控制台 |
+| “环境有没有问题 / 缺什么依赖” | `python scripts/app.py doctor --json` | 把 `required=true` 且 `ok=false` 的项和 `hint` 翻译成大白话 |
+| “看看日志 / 为什么没出图” | `python scripts/app.py logs --lines 80` | 提炼原因和下一步，不贴整段日志 |
+| “豆包 / 飞书登录过期了、账号不对” | `doubao auth logout` + `doubao auth login` / `lark-cli auth logout` + `lark-cli auth login`，让用户扫码；或引导到控制台「系统设置」点重新登录 | 登录结果与当前账号 |
+| “帮我看表格 / 跑一轮表格模式” | `python scripts/tick.py` | 本轮处理款数、状态 |
+
+安装与依赖原则：
+
+- 安装 Python、Python 依赖、Node、豆包 CLI、lark-cli 全部由你自动完成。**不要对用户说“请先安装 Python 并勾选 Add to PATH”“找管理员装一下”“手动装 Node”之类的话**，也不要把安装命令丢给用户自己执行；只有需要本人扫码登录时才请用户操作。
+- Windows 上如果 `python` 命令不存在或版本低于 3.10，直接执行 `cmd /c app.bat install`：`app.bat` 会自动从国内镜像静默安装 Python 3.11（失败再试 winget），然后继续装齐所有依赖。镜像安装脚本也可单独执行：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install_python.ps1`。
+- 刚自动装完 Python 的当前终端可能还没刷新 PATH：不要要求用户重开窗口或改 PATH，继续用 `cmd /c app.bat <命令>` 执行启动/重启/自检（`app.bat` 会自己找到用户目录里的 Python）；`work_api.py` 则用 `%LOCALAPPDATA%\Programs\Python\Python3*\python.exe` 中版本 ≥3.10 的绝对路径执行。
+- 任何一步失败先看 `cmd /c app.bat doctor --json` 或 `scripts/install_all.py` 的输出定位缺项，然后重跑安装（幂等，会只补缺）：缺 Python 依赖时检查 pip 源/网络后重试；缺 Node 时重跑安装脚本；豆包 CLI 或 lark-cli 失败时检查 C 盘空间（豆包 CLI 解压需约 2 GB）、网络并重试；把真实原因用大白话告诉用户“我正在处理”，不要贴整段日志。只有系统权限/策略导致确实无法继续时，才把具体卡点和已尝试的方法简短告诉用户。
+- 涉及修改工作区、更新程序、停止执行器时，先按上表执行并检查返回结果，再告诉用户“已完成 / 正在等当前款结束”。
+
 ## 表模式（推荐：一个技能 + 一张表）
 
 审核与队列都在飞书多维表格里，不再依赖控制台/托盘/浏览器。整张表只有一张
@@ -119,15 +151,22 @@ description: 抖店商品图自动处理链路（薄封装）：首次运行自�
 
 本程序是独立运行的本机服务，不需要宿主环境；账号由本机 CLI 自己维护，以 `check_env.py`
 的检查结果为准。工具缺失（`doubao` / `lark-cli` / `npx`）会在 `checks` 里列出；
-控制台「环境与依赖」的「一键安装」可补齐 Python 依赖、Node、豆包 CLI 与 lark-cli。
+### 安装依赖全自动
 
-需要手动安装时，在 **cmd** 窗口执行（PowerShell 会因执行策略拦截 `npm.ps1`），
-包名**不要加引号**——加引号会被 npm 当成 GitHub 仓库简写去调 git：
+程序目标是**一键装齐所有依赖**，不需要用户预先装 Python 或配置 PATH：
 
-```bat
-npm install -g @bytedance/doubao-cli --registry=https://registry.npmmirror.com
-npx --yes @larksuite/cli@latest install
-```
+- 首次安装（`安装.bat` / `cmd /c app.bat install`）在没有 Python 3.10+ 时，
+  按顺序尝试：`scripts/install_python.ps1`（从华为云 / npmmirror / python.org 镜像下载，静默安装到当前用户）
+  → `winget install Python.Python.3.11 --scope user`；随后自动装 Python 依赖（`.venv` + 镜像）、
+  Node（便携版或 winget）、豆包 CLI、lark-cli，并注册登录自启。
+- 启动/重启等其它 `app.bat` 命令在找不到 Python 时也会先自动安装，不会直接报错让用户处理。
+- 控制台「环境与依赖」的「一键安装」可补齐 Python 依赖、Node、豆包 CLI 与 lark-cli。
+- 自动安装失败时由豆包工作继续排查：先 `doctor --json` 定位，再重跑 `install_all.py`；
+  这样仍解决不了时才需要看具体网络/磁盘/系统权限原因。
+- 需要手工兜底时（仅由豆包工作执行，不要让用户手敲）：在 **cmd** 里运行
+  `npm install -g @bytedance/doubao-cli --registry=https://registry.npmmirror.com`
+  与 `npx --yes @larksuite/cli@latest install`；PowerShell 执行策略会拦截 `npm.ps1`，
+  包名**不要加引号**（加引号会被 npm 当成 GitHub 仓库简写去调 git）。
 
 豆包 CLI 首次安装会从豆包 CDN 下载约 214 MB、解压约 2 GB，C 盘空间不足会失败；
 装完用 `doubao --version` 验证。`lark-cli` 首次使用需要 `lark-cli config init --new`
@@ -168,7 +207,7 @@ npx --yes @larksuite/cli@latest install
 - **成品总览**：按款并列浏览 `03_成图/` 的成品；
 - **逐图审核**：默认列最近 24 小时动过的款，按“待审核 / 已完成·可复核”分组折叠，
   右上角可切历史批次（按日期）；水洗标也可标不合格，自动重跑用尽的款可「继续重跑 / 人工接手」；
-- **系统设置**：执行器启停/调度、豆包与飞书登录、飞书审核群 `chat_id`、公网访问（优先填固定域名 `review.base_url`，保存后所有分享链接长期有效并自动停用临时隧道；临时隧道仅作兜底，地址会变，掉线自动重连后需重发审核通知）、细节图（背景色默认 `#EFEFEF`、上下留白默认各 10px）、水印（文案/字体/字号/颜色/垂直位置；留空不加水印，只作用于细节图）、提示词（五段品类表单 + 官方模板文件对比/合并/恢复 + 豆包修改建议）、豆包会话记录（按款汇总，可单款或批量清理已结束款）；「立即处理」可选单款或全部未完成。
+- **系统设置**：执行器启停/调度、豆包与飞书登录、飞书审核群 `chat_id`、公网访问（优先填固定域名 `review.base_url`，保存后所有分享链接长期有效并自动停用临时隧道；临时隧道仅作兜底，地址会变，掉线自动重连后需重发审核通知）、细节图（背景色默认 `#EFEFEF`、上下留白默认各 10px）、水印（文案/字体/字号/颜色/垂直位置；留空不加水印，只作用于细节图）、提示词（五段品类表单 + 官方模板文件对比/合并/恢复 + 豆包修改建议）、版本与更新（显示当前版本和 GitHub 仓库链接，页面打开时自动检查 GitHub Release，发现新版本在顶部弹出提醒条，也可手动检查并一键更新重启）、豆包会话记录（按款汇总，可单款或批量清理已结束款）；「立即处理」可选单款或全部未完成。
 
 默认自动处理关闭，控制台常驻但不会自己开跑；点「启动执行器」手动常驻，
 点「停止」会在当前款完成后退出。访问口令首次启动时生成，并固定写回 `config.yaml` 的
@@ -231,6 +270,8 @@ python scripts/work_api.py start|stop|restart
 python scripts/work_api.py settings        # 查看水印与细节图
 python scripts/work_api.py set-detail --background "#EFEFEF" --top 10 --bottom 10
 python scripts/work_api.py set-watermark --text "店铺名" --size 68 --color "#FFFFFF"
+python scripts/work_api.py update-check   # 检查 GitHub 仓库是否有新版本
+python scripts/work_api.py update         # 下载并应用新版本（等当前款完成后自动重启）
 python scripts/work_api.py api GET /api/summary   # 任意 /api/ 路径透传
 ```
 
@@ -293,4 +334,4 @@ python scripts/work_api.py api GET /api/summary   # 任意 /api/ 路径透传
 - 不改 `01_原始资料/`，不删除、不移动用户文件。
 - 分类选图、尺码识别、排版、验收、飞书通知不并发。
 - 详细生图规格与验收口径：`references/image-rules.md`。
-- 操作手册：`抖店商品图自动处理-使用说明-v1.6.0.md`；代码结构：`README.md`（均在技能根目录）。
+- 操作手册：`抖店商品图自动处理-使用说明-v1.6.1.md`；代码结构：`README.md`（均在技能根目录）。

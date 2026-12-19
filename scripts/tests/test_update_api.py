@@ -7,6 +7,7 @@ import json
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -359,3 +360,38 @@ def test_update_routes_roundtrip_and_supervised_rejection(tmp_path, monkeypatch)
         assert code == 400 and "启动控制台入口" in data["error"]
     finally:
         server.request_shutdown()
+
+
+def test_update_status_exposes_repo_and_cached_latest(tmp_path):
+    server = _server(tmp_path)
+    data = server.update_status()
+    assert data["repo"] == updater.GITHUB_REPO
+    assert data["repo_url"] == f"https://github.com/{updater.GITHUB_REPO}"
+    assert data["latest"] is None
+
+    server._update_latest = {"latest": "1.6.1", "available": True, "tag": "v1.6.1"}
+    assert server.update_status()["latest"]["latest"] == "1.6.1"
+
+    custom = _server(tmp_path, update_repo="me/app")
+    assert custom.update_status()["repo"] == "me/app"
+    assert custom.update_status()["repo_url"] == "https://github.com/me/app"
+
+
+def test_updater_repo_helpers():
+    assert updater.repo_slug("me/app") == "me/app"
+    assert updater.repo_url("me/app") == "https://github.com/me/app"
+    assert updater.repo_slug(None) == updater.GITHUB_REPO
+    assert updater.repo_url("OWNER/REPO") == ""
+    assert updater.repo_url("invalid") == ""
+
+
+def test_console_ui_shows_repo_and_auto_update_reminder():
+    base = Path(__file__).resolve().parents[1] / "pipeline"
+    html = (base / "console_ui.html").read_text(encoding="utf-8")
+    js = (base / "static" / "console.js").read_text(encoding="utf-8")
+    for element_id in ("github-link", "update-repo", "update-banner",
+                       "update-banner-go", "update-banner-dismiss"):
+        assert f'id="{element_id}"' in html
+    assert "autoCheckUpdate" in js
+    assert "UPDATE_AUTO_INTERVAL" in js
+    assert '"/api/update/check"' in js

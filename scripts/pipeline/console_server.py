@@ -1159,23 +1159,31 @@ class ConsoleServer(ReviewRoutesMixin):
             state["message"] = message
             state["error"] = error
 
+    def _update_repo(self) -> str:
+        return getattr(self.cfg, "update_repo", "") or None
+
     def update_status(self) -> dict:
         with self._update_lock:
             state = dict(getattr(self, "_update_state", None) or {
                 "phase": "idle", "version": "", "message": "", "error": ""})
+            latest = getattr(self, "_update_latest", None)
+            latest = dict(latest) if isinstance(latest, dict) else None
         try:
             last = updater.last_result(state_root(self.cfg))
         except Exception:
             last = None
+        slug = updater.repo_slug(self._update_repo())
         return {
             "current_version": app_version.current_version(),
             "state": state,
             "last_result": last,
+            "latest": latest,
+            "repo": slug,
+            "repo_url": f"https://github.com/{slug}" if slug else "",
         }
 
     def check_update(self) -> dict:
-        result = updater.check_update(
-            repo=getattr(self.cfg, "update_repo", "") or None)
+        result = updater.check_update(repo=self._update_repo())
         with self._update_lock:
             self._update_latest = result
         return result

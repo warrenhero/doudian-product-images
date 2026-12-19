@@ -99,7 +99,7 @@ def ensure_node(report: CliReport, run: RunFn = _run) -> None:
             return
     if not has("winget"):
         report.failed.append("Node")
-        report.notes.append("Node 自动安装未成功；请手动安装 Node.js LTS 后点「重新检测」。"
+        report.notes.append("Node 自动安装未成功；请点「一键安装」重试，或让豆包工作修复安装环境。"
                             + (f"（{last}）" if last else ""))
         return
     code, output = run([
@@ -153,7 +153,7 @@ def ensure_doubao(report: CliReport, run: RunFn = _run) -> None:
     npm = _cli("npm", "npm.cmd")
     if npm is None:
         report.failed.append("豆包 CLI")
-        report.notes.append("没有 npm，无法自动安装豆包 CLI；先装 Node.js。")
+        report.notes.append("Node.js / npm 尚未就绪，无法自动安装豆包 CLI；请点「一键安装」重试，或让豆包工作修复安装环境。")
         return
     if doubao:
         run([npm, "uninstall", "-g", DOUBAO_PACKAGE], 600)
@@ -193,7 +193,7 @@ def ensure_lark(report: CliReport, run: RunFn = _run) -> None:
     npx = _cli("npx", "npx.cmd")
     if npx is None:
         report.failed.append("lark-cli")
-        report.notes.append("没有 npx，无法自动安装 lark-cli；先装 Node.js。")
+        report.notes.append("Node.js / npx 尚未就绪，无法自动安装 lark-cli；请点「一键安装」重试，或让豆包工作修复安装环境。")
         return
     code, output = run([npx, "--yes", LARK_PACKAGE, "install"], 1800)
     binary = _lark_binary()

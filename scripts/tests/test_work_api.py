@@ -142,3 +142,52 @@ def test_connection_error_is_explained(fake_api, capsys):
 
     assert code == 1
     assert "请先启动控制台" in capsys.readouterr().err
+
+
+def test_update_check_reports_repo_and_new_version(fake_api, capsys):
+    fake_api.responses[("GET", "/api/update/status")] = {
+        "current_version": "1.6.0",
+        "repo": "warrenhero/doudian-product-images",
+        "repo_url": "https://github.com/warrenhero/doudian-product-images",
+    }
+    fake_api.responses[("POST", "/api/update/check")] = {
+        "current": "1.6.0", "latest": "1.6.1", "available": True,
+        "published_at": "2026-12-20T08:00:00Z", "size": 2 * 1024 * 1024,
+    }
+
+    assert work_api.main(["update-check"]) == 0
+    out = capsys.readouterr().out
+    assert "发现新版本 v1.6.1" in out
+    assert "https://github.com/warrenhero/doudian-product-images" in out
+
+    assert work_api.main(["update-check", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["latest"] == "1.6.1"
+    assert payload["repo_url"] == "https://github.com/warrenhero/doudian-product-images"
+
+
+def test_update_installs_latest_or_reports_up_to_date(fake_api, capsys):
+    fake_api.responses[("POST", "/api/update/check")] = {
+        "current": "1.6.0", "latest": "1.6.1", "available": True}
+    fake_api.responses[("POST", "/api/update/install")] = {
+        "ok": True, "message": "开始下载更新…"}
+
+    assert work_api.main(["update"]) == 0
+    assert "开始更新到 v1.6.1" in capsys.readouterr().out
+    assert fake_api.calls["post"][1] == (
+        "/api/update/install", {"version": "1.6.1"}, 30.0)
+
+    fake_api.calls["post"].clear()
+    fake_api.responses[("POST", "/api/update/check")] = {
+        "current": "1.6.1", "latest": "1.6.1", "available": False}
+    assert work_api.main(["update"]) == 0
+    assert "已是最新版本" in capsys.readouterr().out
+    assert all(call[0] != "/api/update/install" for call in fake_api.calls["post"])
+
+
+def test_update_rejects_mismatched_version(fake_api, capsys):
+    fake_api.responses[("POST", "/api/update/check")] = {
+        "current": "1.6.0", "latest": "1.6.1", "available": True}
+
+    assert work_api.main(["update", "--version", "1.6.2"]) == 1
+    assert "最新版本是 v1.6.1" in capsys.readouterr().err

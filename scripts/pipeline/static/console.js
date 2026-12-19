@@ -1464,12 +1464,26 @@ const UPDATE_PHASE_LABELS = {
 };
 const UPDATE_IDLE_MESSAGE =
   "更新会在当前款处理完成后自动重启；若更新失败会自动回滚。仅在通过启动控制台入口运行时可用。";
+const UPDATE_AUTO_INTERVAL = 5 * 60 * 1000;
+const UPDATE_AUTO_STAMP_KEY = "console.update.autoCheckAt";
+const UPDATE_NOTIFIED_KEY = "console.update.notified";
+const UPDATE_DISMISS_KEY = "console.update.dismissed";
 let updatePollTimer = null;
 let updateLatestInfo = null;
 let updateInstallFlow = null;
 let updateLastPhase = "";
 let updateStatusDown = false;
 let updateCurrentVersion = "";
+let updateRepoUrl = "";
+let updateAutoChecking = false;
+
+function readStored(key) {
+  try { return localStorage.getItem(key) || ""; } catch (err) { return ""; }
+}
+
+function writeStored(key, value) {
+  try { localStorage.setItem(key, value); } catch (err) { /* 隐私模式忽略 */ }
+}
 
 function stopUpdatePoll() {
   if (updatePollTimer) {
@@ -1528,6 +1542,107 @@ function summaryUpdate(current) {
   }
 }
 
+function renderUpdateRepo(repo, url) {
+  updateRepoUrl = url || "";
+  const link = document.getElementById("update-repo");
+  const empty = document.getElementById("update-repo-empty");
+  const top = document.getElementById("github-link");
+  if (link) {
+    link.hidden = !updateRepoUrl;
+    if (updateRepoUrl) {
+      link.href = updateRepoUrl;
+      link.textContent = repo || updateRepoUrl;
+    } else {
+      link.removeAttribute("href");
+    }
+  }
+  if (empty) empty.hidden = !!updateRepoUrl;
+  if (top) {
+    top.hidden = !updateRepoUrl;
+    if (updateRepoUrl) {
+      top.href = updateRepoUrl;
+      top.title = repo ? `GitHub 仓库：${repo}` : "打开 GitHub 仓库";
+    } else {
+      top.removeAttribute("href");
+    }
+  }
+}
+
+function updateReleaseUrl(info) {
+  if (!updateRepoUrl) return "";
+  if (info && info.tag) {
+    return `${updateRepoUrl}/releases/tag/${encodeURIComponent(info.tag)}`;
+  }
+  return `${updateRepoUrl}/releases`;
+}
+
+function renderUpdateBanner(info) {
+  const banner = document.getElementById("update-banner");
+  if (!banner) return;
+  if (!(info && info.available && info.latest)) {
+    banner.hidden = true;
+    return;
+  }
+  const version = info.latest;
+  if (readStored(UPDATE_DISMISS_KEY) === version) {
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  const title = document.getElementById("update-banner-title");
+  if (title) title.textContent = `发现新版本 v${version}`;
+  const meta = [];
+  const published = fmtUpdateDate(info.published_at);
+  if (published) meta.push(`发布于 ${published}`);
+  const size = fmtUpdateSize(info.size);
+  if (size) meta.push(size);
+  const text = document.getElementById("update-banner-text");
+  if (text) {
+    const current = updateCurrentVersion ? `当前 v${updateCurrentVersion}` : "";
+    const detail = [current, ...meta].filter(Boolean).join("，");
+    text.textContent = (detail ? `${detail}；` : "") + "可前往「系统设置 → 版本与更新」更新。";
+  }
+  const repoBtn = document.getElementById("update-banner-repo");
+  if (repoBtn) {
+    const url = updateReleaseUrl(info);
+    repoBtn.hidden = !url;
+    if (url) repoBtn.href = url;
+  }
+}
+
+function updateAvailableMessage(info) {
+  const metaParts = [];
+  const published = fmtUpdateDate(info.published_at);
+  if (published) metaParts.push(`发布于 ${published}`);
+  const size = fmtUpdateSize(info.size);
+  if (size) metaParts.push(size);
+  const meta = metaParts.length ? `（${metaParts.join("，")}）` : "";
+  return `发现新版本 v${info.latest}${meta}，点击「更新到 v${info.latest}」开始下载。`;
+}
+
+function applyUpdateLatest(info) {
+  updateLatestInfo = info || null;
+  const notes = document.getElementById("update-notes");
+  if (notes) {
+    const text = (info && info.notes) || "";
+    notes.textContent = text;
+    notes.hidden = !text;
+  }
+  if (info && info.current) updateCurrentVersion = info.current;
+  const currentEl = document.getElementById("update-current");
+  if (currentEl && updateCurrentVersion) currentEl.textContent = `当前 v${updateCurrentVersion}`;
+  summaryUpdate(updateCurrentVersion);
+  renderUpdateButtons(updateLastPhase || "idle");
+  renderUpdateBanner(info);
+}
+
+function maybeNotifyUpdate(info) {
+  if (!(info && info.available && info.latest)) return;
+  if (readStored(UPDATE_NOTIFIED_KEY) === info.latest) return;
+  writeStored(UPDATE_NOTIFIED_KEY, info.latest);
+  toast(`发现新版本 v${info.latest}，可在「系统设置 → 版本与更新」更新`);
+}
+
 function renderUpdateLastResult(last) {
   if (!last || typeof last !== "object") {
     setUpdateMessage(UPDATE_IDLE_MESSAGE);
@@ -1575,7 +1690,15 @@ async function loadUpdateStatus() {
   updateCurrentVersion = current;
   const currentEl = document.getElementById("update-current");
   if (currentEl) currentEl.textContent = current ? `当前 v${current}` : "未知";
-  summaryUpdate(current);
+  renderUpdateRepo(data.repo || "", data.repo_url || "");
+  if (data.latest) {
+    applyUpdateLatest(data.latest);
+  } else {
+    updateLatestInfo = null;
+    const notes = document.getElementById("update-notes");
+    if (notes) notes.hidden = true;
+    summaryUpdate(current);
+  }
 
   const pill = document.getElementById("update-state");
   if (pill) {
@@ -1625,7 +1748,11 @@ async function loadUpdateStatus() {
     setUpdateMessage(st.message || `更新失败：${st.error || "未知错误"}`, true);
     return;
   }
-  renderUpdateLastResult(data.last_result);
+  if (updateLatestInfo && updateLatestInfo.available && updateLatestInfo.latest) {
+    setUpdateMessage(updateAvailableMessage(updateLatestInfo));
+  } else {
+    renderUpdateLastResult(data.last_result);
+  }
 }
 
 async function watchUpdateRestart(flow) {
@@ -1667,41 +1794,45 @@ async function checkUpdate() {
       headers: { "Content-Type": "application/json" },
       body: "{}"
     });
-    updateLatestInfo = out;
-    if (out.current) updateCurrentVersion = out.current;
-    const notes = document.getElementById("update-notes");
-    if (notes) {
-      notes.textContent = out.notes || "";
-      notes.hidden = !out.notes;
-    }
-    const currentEl = document.getElementById("update-current");
-    if (currentEl && out.current) currentEl.textContent = `当前 v${out.current}`;
-    summaryUpdate(updateCurrentVersion);
-    renderUpdateButtons(updateLastPhase || "idle");
+    applyUpdateLatest(out);
     if (out.available) {
-      const metaParts = [];
-      const published = fmtUpdateDate(out.published_at);
-      if (published) metaParts.push(`发布于 ${published}`);
-      const size = fmtUpdateSize(out.size);
-      if (size) metaParts.push(size);
-      const meta = metaParts.length ? `（${metaParts.join("，")}）` : "";
-      setUpdateMessage(`发现新版本 v${out.latest}${meta}，点击「更新到 v${out.latest}」开始下载。`);
+      writeStored(UPDATE_NOTIFIED_KEY, out.latest || "");
+      setUpdateMessage(updateAvailableMessage(out));
       toast(`发现新版本 v${out.latest}`);
     } else {
       setUpdateMessage(`已是最新版本 v${out.latest || out.current || ""}`);
       toast("当前已是最新版本");
     }
   } catch (err) {
-    updateLatestInfo = null;
-    const notes = document.getElementById("update-notes");
-    if (notes) {
-      notes.textContent = "";
-      notes.hidden = true;
-    }
-    summaryUpdate(updateCurrentVersion);
-    renderUpdateButtons(updateLastPhase || "idle");
+    applyUpdateLatest(null);
     setUpdateMessage("检查更新失败：" + err.message, true);
     toast(err.message, true);
+  }
+}
+
+async function autoCheckUpdate() {
+  if (updateAutoChecking || updateInstallFlow || UPDATE_WORKING_PHASES.has(updateLastPhase)) return;
+  if (document.hidden) return;
+  const now = Date.now();
+  const last = Number(readStored(UPDATE_AUTO_STAMP_KEY) || 0);
+  if (Number.isFinite(last) && now - last < UPDATE_AUTO_INTERVAL) return;
+  updateAutoChecking = true;
+  writeStored(UPDATE_AUTO_STAMP_KEY, String(now));
+  try {
+    const out = await api("/api/update/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    applyUpdateLatest(out);
+    if (out.available && out.latest) {
+      maybeNotifyUpdate(out);
+      setUpdateMessage(updateAvailableMessage(out));
+    }
+  } catch (err) {
+    // 自动检查失败保持静默，避免网络不佳时反复打扰；手动点「检查更新」会显示错误。
+  } finally {
+    updateAutoChecking = false;
   }
 }
 
@@ -1719,6 +1850,8 @@ async function installUpdate() {
     oldBootId = consoleInfo.boot_id || "";
   } catch (err) { /* 记录不到旧 boot_id 时按恢复响应判断 */ }
   updateInstallFlow = { oldBootId, sawDown: false };
+  const banner = document.getElementById("update-banner");
+  if (banner) banner.hidden = true;
   renderUpdateButtons(updateLastPhase || "downloading");
   stopUpdatePoll();
   setUpdateMessage("正在开始下载更新…");
@@ -1736,6 +1869,7 @@ async function installUpdate() {
     updateInstallFlow = null;
     updateStatusDown = false;
     renderUpdateButtons(updateLastPhase || "idle");
+    renderUpdateBanner(updateLatestInfo);
     setUpdateMessage("无法开始更新：" + err.message, true);
     toast(err.message, true);
   }
@@ -1949,6 +2083,20 @@ document.getElementById("wm-position").addEventListener("input", (event) => {
 });
 document.getElementById("update-check").addEventListener("click", checkUpdate);
 document.getElementById("update-install").addEventListener("click", installUpdate);
+document.getElementById("update-banner-go").addEventListener("click", () => {
+  setView("settings");
+  const card = document.getElementById("card-update");
+  if (card) {
+    setCardOpen(card, true, true);
+    card.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+});
+document.getElementById("update-banner-dismiss").addEventListener("click", () => {
+  if (updateLatestInfo && updateLatestInfo.latest) {
+    writeStored(UPDATE_DISMISS_KEY, updateLatestInfo.latest);
+  }
+  renderUpdateBanner(updateLatestInfo);
+});
 document.getElementById("env-install").addEventListener("click", runEnvInstall);
 document.getElementById("health-list").addEventListener("click", (event) => {
   const btn = event.target.closest("[data-env-install]");
@@ -1963,6 +2111,12 @@ setupCards();
 refresh().catch(() => {});
 loadHealth();
 loadService();
+loadUpdateStatus().catch(() => {});
+autoCheckUpdate();
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) autoCheckUpdate();
+});
 setInterval(() => { if (state.view === "queue") refresh().catch(() => {}); }, 3000);
 setInterval(loadHealth, 30000);
 setInterval(() => { loadService().catch(() => {}); }, 5000);
+setInterval(autoCheckUpdate, 60 * 1000);

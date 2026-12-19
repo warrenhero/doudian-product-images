@@ -55,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     if result.deps_ok:
         print("安装完成。若刚装了 CLI，请关闭并重新打开控制台，再点「重新检测」。")
         return 0
-    print("Python 依赖仍不可用，请确认 Python ≥3.10 且能访问 pip 源。")
+    print("安装未完全成功：请把上面的结果发给豆包工作，让豆包继续修复安装环境。")
     return 1
 
 
