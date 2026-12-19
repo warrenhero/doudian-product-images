@@ -609,7 +609,7 @@ class ConsoleServer(ReviewRoutesMixin):
         rows.sort(key=lambda item: (-item["updated_at"], item["product"]))
         return rows
 
-    def retry(self, task_id: str) -> None:
+    def retry(self, task_id: str) -> dict:
         store = self._store()
         try:
             task = store.get_task(task_id)
@@ -623,8 +623,11 @@ class ConsoleServer(ReviewRoutesMixin):
                 orch.requeue(task_id, now)
             else:
                 orch.reopen(task_id, now)
+            # 控制台点「重试」期待立刻处理：补一条立即处理标记并确保执行器在跑
+            orch.start_task(task_id, now)
         finally:
             store.close()
+        return {"ok": True, **self._ensure_service()}
 
     def run_task_now(self, task_id: str, mode: str = "resume") -> dict:
         """对指定款放行一次越窗处理；resume 复用已有成品，fresh 清空重做。执行器没在跑时顺带启动。"""
@@ -1412,6 +1415,12 @@ def _handler(server: ConsoleServer):
         def log_message(self, fmt: str, *args) -> None:
             sys.stderr.write(f"[console] {redact(fmt % args)}\n")
 
+        def handle_one_request(self) -> None:
+            # 同一个 handler 实例会在 HTTP/1.1 长连接上复用；请求体缓存只在单次请求内有效，
+            # 每次读新请求前必须清空，否则下一次 POST 会复用旧 body、新 body 残留在 socket 里。
+            self._body = None
+            super().handle_one_request()
+
         def _send(self, code: int, body: bytes, content_type: str,
                   cache: str = "no-store", extra: dict | None = None) -> None:
             self.send_response(code)
@@ -1728,8 +1737,7 @@ def _handler(server: ConsoleServer):
                     return
                 if path.startswith("/api/tasks/") and path.endswith("/retry"):
                     task_id = unquote(path[len("/api/tasks/"):-len("/retry")])
-                    server.retry(task_id)
-                    self._json(200, {"ok": True})
+                    self._json(200, server.retry(task_id))
                     return
                 if path.startswith("/api/tasks/") and path.endswith("/review-decision"):
                     task_id = unquote(path[len("/api/tasks/"):-len("/review-decision")])

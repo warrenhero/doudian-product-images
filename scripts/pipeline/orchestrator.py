@@ -40,6 +40,16 @@ IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
 RETRY_LIMIT = 2
 APPROVED_RETRY_SECONDS = 300
 FAIL_PAUSE = 3
+FAIL_PAUSE_COOLDOWN = 30 * 60     # 自动模式熔断后冷却多久自动恢复
+FAIL_PAUSE_AUTO_RESUMES = 2       # 同一本地自然日最多自动恢复次数
+AUTO_RETRY_LIMIT = 2              # 单款单版本临时异常最多自动重试次数
+AUTO_RETRY_DELAYS = (120, 600)    # 第 1/2 次自动重试前的退避秒数
+# 代码/配置级缺陷重试也不会恢复，直接失败等人工修
+NON_RETRYABLE_ERRORS = frozenset({
+    "NameError", "UnboundLocalError", "SyntaxError", "IndentationError", "TabError",
+    "ImportError", "ModuleNotFoundError", "AttributeError", "TypeError", "KeyError",
+    "IndexError", "AssertionError", "ZeroDivisionError",
+})
 # enqueue 对这些状态不改动：运行中、归档中/待归档重试、人工接手中
 ENQUEUE_REFUSED = state.RUNNING | {state.APPROVED, state.ARCHIVING,
                                    state.MANUAL_REQUIRED, state.HANDED_OFF}
@@ -56,6 +66,11 @@ _HASH_CHUNK = 1 << 20
 def batch_of(version: int) -> str:
     """批次号：<YYYYMMDD>-<两位版本号>。"""
     return f"{datetime.now():%Y%m%d}-{version:02d}"
+
+
+def _error_type_of(reason: str) -> str:
+    """从失败原因文本提取异常类型：`NameError: ...` -> `NameError`。"""
+    return reason.split(":", 1)[0].strip()
 
 
 def local_now() -> float:
@@ -411,9 +426,11 @@ class Orchestrator:
         返回 task_id，无事可做为 ""。
         """
         self._retry_approved(now)
+        self._maybe_auto_resume(now)
         self._pause_if_needed(now)
         if self._is_paused():
             return ""
+        self._recover_failed_for_auto(now)
 
         run_now = self._run_now_requested()
         pending = self.store.list_tasks(state.QUEUED) + self.store.list_tasks(state.RETRYING)
@@ -423,7 +440,7 @@ class Orchestrator:
         immediate = next((t for t in pending if self._immediate_requested(t)), None)
         if immediate is not None:
             tid = immediate.task_id
-        elif run_now or in_window(now, self.cfg.run_window):
+        elif run_now or in_window(now, self._run_window()):
             tid = pending[0].task_id
         else:
             return ""  # 窗口外只放行用户明确要求立即处理的款
@@ -436,10 +453,11 @@ class Orchestrator:
             self._defer_for_limit(tid, now)
             progress_file.clear_progress(state_root(self.cfg))
             return tid
-        except DoubaoOccupied:
-            self._fail(tid, now, "doubao_occupied")
+        except DoubaoOccupied as exc:
+            self._fail(tid, now, "doubao_occupied", error_type=type(exc).__name__)
         except Exception as exc:  # 单款异常只让该款 failed，不中断监听循环
-            self._fail(tid, now, f"{type(exc).__name__}: {exc}")
+            self._fail(tid, now, f"{type(exc).__name__}: {exc}",
+                       error_type=type(exc).__name__)
         finally:
             task = self.store.get_task(tid)
             doubao_sessions.record(state_root(self.cfg), tid,
@@ -517,6 +535,12 @@ class Orchestrator:
 
     def _run_now_requested(self) -> bool:
         return self.run_now_flag is not None and self.run_now_flag.exists()
+
+    def _run_window(self) -> tuple[TimeOfDay, TimeOfDay]:
+        """执行窗口以 service.run_window 为准（与控制台调度一致）；测试/旧配置回退 cfg.run_window。"""
+        service = getattr(self.cfg, "service", None)
+        window = getattr(service, "run_window", None)
+        return window if window else self.cfg.run_window
 
     def _consume_run_now(self) -> None:
         try:
@@ -940,10 +964,12 @@ class Orchestrator:
                                               "staging_only", now))
         self._move(task.task_id, state.ARCHIVED, now)
 
-    def _fail(self, tid: str, now: float, reason: str) -> None:
+    def _fail(self, tid: str, now: float, reason: str, *, error_type: str = "") -> None:
+        version = 0
         try:
             task = self.store.get_task(tid)
             product = task.product if task is not None else tid
+            version = task.version if task is not None else 0
         except sqlite3.Error as exc:
             product = tid
             reason = f"{reason}（读取任务失败：{exc!r}）"
@@ -953,12 +979,93 @@ class Orchestrator:
             reason = f"{reason}（状态机拒绝置为 failed：{exc}）"
         except sqlite3.Error as exc:
             reason = f"{reason}（写入失败状态失败：{exc!r}）"
+        payload = {"reason": reason, "version": version,
+                   "error_type": error_type or _error_type_of(reason)}
         try:
-            self._event(tid, "failed", now, {"reason": reason})
+            self._event(tid, "failed", now, payload)
             self._pause_if_needed(now)
         except sqlite3.Error as exc:
             self._log(f"记录失败事件失败 {tid}: {exc!r}")
-        self._text_safe(f"款 {product} 处理失败：{reason}")
+        try:
+            count = self._auto_retry_count(tid, version)
+        except sqlite3.Error:
+            count = AUTO_RETRY_LIMIT
+        if self._auto_retry_applicable(payload, count):
+            # 后续会自动重试：只有首次失败提示一次，最终用尽再发最终失败通知
+            if count == 0:
+                self._text_safe(f"款 {product} 处理失败，将自动重试（最多 {AUTO_RETRY_LIMIT} 次）：{reason}")
+        else:
+            self._text_safe(f"款 {product} 处理失败：{reason}")
+
+    def _auto_enabled(self) -> bool:
+        service = getattr(self.cfg, "service", None)
+        return bool(getattr(service, "auto_enabled", False))
+
+    def _auto_retry_applicable(self, payload: dict, count: int) -> bool:
+        """当前失败是否属于可自动重试的临时异常，且还有重试额度。"""
+        if not self._auto_enabled() or count >= AUTO_RETRY_LIMIT:
+            return False
+        error_type = str(payload.get("error_type") or "") or _error_type_of(
+            str(payload.get("reason") or ""))
+        return error_type not in NON_RETRYABLE_ERRORS
+
+    def _auto_retry_count(self, tid: str, version: int) -> int:
+        """本版本自上次人工重排/重试以来的自动重试次数。"""
+        count = 0
+        for event in self.store.list_events(tid):
+            if event.kind in ("requeued", "reopened", "retry_reset"):
+                count = 0
+            elif event.kind == "auto_retry":
+                try:
+                    payload = json.loads(event.payload or "{}")
+                except ValueError:
+                    payload = {}
+                if payload.get("version") == version:
+                    count += 1
+        return count
+
+    def _latest_failed(self, tid: str, version: int):
+        """本版本最近一次 failed 事件与 payload；旧事件没有 version 时按当前版本处理。"""
+        for event in reversed(self.store.list_events(tid)):
+            if event.kind != "failed":
+                continue
+            try:
+                payload = json.loads(event.payload or "{}")
+            except ValueError:
+                payload = {}
+            event_version = payload.get("version")
+            if event_version is not None and event_version != version:
+                continue
+            return event, payload
+        return None, {}
+
+    def _recover_failed_for_auto(self, now: float) -> list[str]:
+        """自动处理开启时：把到点的可恢复失败款重新入队，并续跑已完成的图。"""
+        if not self._auto_enabled():
+            return []
+        recovered: list[str] = []
+        for task in self.store.list_tasks(state.FAILED):
+            tid, version = task.task_id, task.version
+            count = self._auto_retry_count(tid, version)
+            event, payload = self._latest_failed(tid, version)
+            if event is None or not self._auto_retry_applicable(payload, count):
+                continue
+            delay = AUTO_RETRY_DELAYS[min(count, len(AUTO_RETRY_DELAYS) - 1)]
+            if now < event.at + delay:
+                continue
+            try:
+                self._move(tid, state.QUEUED, now)
+            except (state.IllegalTransition, sqlite3.Error) as exc:
+                self._log(f"自动重排失败 {tid}: {exc!r}")
+                continue
+            self._event(tid, "auto_retry", now, {
+                "version": version, "attempt": count + 1,
+                "reason": payload.get("reason", ""),
+            })
+            # 续跑：已生成的图保留，只补缺失/失败的图
+            self._event(tid, "resume_request", now, {"version": version})
+            recovered.append(tid)
+        return recovered
 
     # ------------------------------------------------------------------ 决策回调
 
@@ -1145,6 +1252,8 @@ class Orchestrator:
             self._move(action.task_id, state.QUEUED, now)
             self._event(action.task_id, "retry_reset", now,
                         {"version": action.version, "operator": action.operator})
+            # 窗口外点击也要立即重跑：与失败任务重试一致，带立即处理标记
+            self._event(action.task_id, "run_now", now, {"version": action.version})
         except Exception as exc:
             self._handler_failed(action, exc)
             return
@@ -1427,8 +1536,12 @@ class Orchestrator:
 
     def _queue_state(self) -> str:
         """队列当前状态：paused / resumed / ""（从未暂停过）。"""
-        events = [e for e in self.store.list_events(QUEUE_TASK_ID) if e.kind in ("paused", "resumed")]
+        events = self._queue_events()
         return events[-1].kind if events else ""
+
+    def _queue_events(self):
+        return [e for e in self.store.list_events(QUEUE_TASK_ID)
+                if e.kind in ("paused", "resumed")]
 
     def _is_paused(self) -> bool:
         return self._queue_state() == "paused"
@@ -1436,6 +1549,42 @@ class Orchestrator:
     def _last_resume_at(self) -> float:
         resumes = [e.at for e in self.store.list_events(QUEUE_TASK_ID) if e.kind == "resumed"]
         return resumes[-1] if resumes else float("-inf")
+
+    def _maybe_auto_resume(self, now: float) -> bool:
+        """自动模式：熔断暂停冷却到期后自动恢复；同一自然日自动恢复次数有上限。"""
+        if not self._auto_enabled():
+            return False
+        events = self._queue_events()
+        if not events or events[-1].kind != "paused":
+            return False
+        try:
+            payload = json.loads(events[-1].payload or "{}")
+        except ValueError:
+            payload = {}
+        resume_at = payload.get("resume_at")
+        try:
+            resume_at = (float(resume_at) if resume_at is not None
+                         else events[-1].at + FAIL_PAUSE_COOLDOWN)
+        except (TypeError, ValueError):
+            resume_at = events[-1].at + FAIL_PAUSE_COOLDOWN
+        if now < resume_at:
+            return False
+        day = int(now // 86400)
+        resumes_today = 0
+        for event in events:
+            if event.kind != "resumed":
+                continue
+            try:
+                data = json.loads(event.payload or "{}")
+            except ValueError:
+                data = {}
+            if data.get("auto") and int(event.at // 86400) == day:
+                resumes_today += 1
+        if resumes_today >= FAIL_PAUSE_AUTO_RESUMES:
+            return False
+        self._queue_event("resumed", now, {"auto": True})
+        self._text_safe("队列已自动恢复，继续处理待办款")
+        return True
 
     def _failure_streak(self) -> int:
         """从最近更新的任务往回数连续 failed 的款，只统计上次 resume 之后更新的。"""
@@ -1448,14 +1597,26 @@ class Orchestrator:
         return streak
 
     def _pause_if_needed(self, now: float) -> None:
-        """连续失败达到阈值即写入暂停标记（粘性：仅 resume_queue 清除）。"""
+        """连续失败达到阈值即写入暂停标记。
+
+        自动模式下是带冷却的熔断，到期自动恢复；手动模式仍保持粘性，仅 resume_queue 清除。
+        """
         if self._is_paused() or self._failure_streak() < FAIL_PAUSE:
             return
-        self._queue_event("paused", now)
-        self._text_safe("队列已暂停：连续 3 款处理失败，请负责人检查后调用恢复")
+        if self._auto_enabled():
+            self._queue_event("paused", now, {
+                "auto": True, "resume_at": now + FAIL_PAUSE_COOLDOWN,
+            })
+            self._text_safe(
+                f"队列已暂停：连续 {FAIL_PAUSE} 款处理失败，"
+                f"{FAIL_PAUSE_COOLDOWN // 60} 分钟后自动恢复；如持续失败请检查豆包登录和配置")
+        else:
+            self._queue_event("paused", now)
+            self._text_safe("队列已暂停：连续 3 款处理失败，请负责人检查后调用恢复")
 
-    def _queue_event(self, kind: str, now: float) -> None:
-        self.store.append_event(QUEUE_TASK_ID, kind, "{}", now)
+    def _queue_event(self, kind: str, now: float, payload: dict | None = None) -> None:
+        self.store.append_event(QUEUE_TASK_ID, kind,
+                                json.dumps(payload or {}, ensure_ascii=False), now)
 
     def _product_name(self, tid: str) -> str:
         task = self.store.get_task(tid)

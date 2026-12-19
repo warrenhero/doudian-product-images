@@ -9,7 +9,7 @@
 
 设计文档：`docs/superpowers/specs/2026-12-01-商品图自动处理链路-design.md`
 
-日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.1.md`。
+日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.2.md`。
 
 ## 目录约定（单品）
 
@@ -159,9 +159,9 @@
 ```
 SKILL.md                   技能入口
 README.md                  本文件（技术细节）
-抖店商品图自动处理-使用说明-v1.6.1.md   使用手册
+抖店商品图自动处理-使用说明-v1.6.2.md   使用手册
 交付清单.md                 交给客户/管理员时的打包与装机清单
-VERSION                    当前版本号（1.6.1，发布 tag 为 vX.Y.Z）
+VERSION                    当前版本号（1.6.2，发布 tag 为 vX.Y.Z）
 .github/workflows/release.yml  推送 v*.*.* tag 时自动测试、构建并发布 GitHub Release
 app.bat                   统一命令行入口（转发到 scripts/app.py，按需定位 Python）
 安装.bat                   一键安装（依赖 + 工作区 + 计划任务；转发 app.bat install）
@@ -329,7 +329,7 @@ python scripts/run_once.py --open-console
 `work_api.py update` 只允许 supervisor 托管模式（通过 `app.py start` / `启动控制台.bat` /
 开机自启运行）；直接调试启动 `console.py` 时先 `stop` 再 `start --no-open` 后重试。
 完整自然语言映射见 `SKILL.md`「用户常用口令」，面向最终用户的通俗版本见
-`抖店商品图自动处理-使用说明-v1.6.1.md`。
+`抖店商品图自动处理-使用说明-v1.6.2.md`。
 
 ## 交付与安装
 
@@ -373,7 +373,7 @@ lark-cli 首次使用要先 `lark-cli config init --new`（输出授权链接）
 
 ## 远程更新
 
-- 版本号在根目录 `VERSION`（当前 `1.6.1`）；`scripts/pipeline/updater.py` 的
+- 版本号在根目录 `VERSION`（当前 `1.6.2`）；`scripts/pipeline/updater.py` 的
   `GITHUB_REPO` 已配置为公开仓库 `warrenhero/doudian-product-images`，也可在工作区 `config.yaml`
   的 `update.repo` 填写其他仓库（优先于代码常量）。仓库未配置或仍是占位 `OWNER/REPO` 时控制台检查更新会直接提示「未配置更新仓库」。
 - 控制台「系统设置 → 版本与更新」和页面右上角显示 GitHub 仓库链接（`update.repo` 可覆盖），
@@ -505,6 +505,20 @@ python scripts/run_once.py --max-tasks 1
 ```
 
 ## 版本变更记录
+
+### v1.6.2（2026-12-19）
+
+- 失败自动重试：开启自动定时处理后，临时运行异常（豆包占用、超时、网络等）的失败款按 2 分钟 / 10 分钟
+  退避自动重新入队，单款单版本最多重试 2 次；续跑保留已生成成品，只补缺失或失败的图。开启自动处理前
+  遗留的失败款也会自动纳入；`NameError`、`ImportError` 等代码级错误不自动重试。首次失败提示一次
+  「将自动重试」，重试额度用尽后发送最终失败通知。
+- 失败图片支持局部重跑：验收未通过仍只重跑未通过图片；待处理款「继续重跑」补上立即执行标记，
+  窗口外也能马上执行。
+- 队列熔断不再永久卡死：自动模式下连续 3 款失败暂停后冷却 30 分钟自动恢复（同一自然日最多自动恢复
+  2 次，次日重新允许恢复）；自动关闭时仍保持人工恢复。
+- 修复：控制台「重试」立即执行并启动执行器；HTTP/1.1 长连接复用请求体缓存导致的 501/参数串台；
+  `deps.select_fn` 缺少 `parse_selection` 导入导致的选图阶段 `NameError`；控制台运行窗口与执行器
+  判断窗口不一致（统一以 `service.run_window` 为准）。
 
 ### v1.6.1（2026-12-19）
 

@@ -280,7 +280,7 @@ function renderTasks(items) {
       btn.disabled = true;
       try {
         await api(`/api/tasks/${encodeURIComponent(btn.dataset.id)}/retry`, { method: "POST" });
-        toast("已重新排队");
+        toast("已重新排队并开始处理");
         await refresh();
       } catch (err) {
         toast(err.message, true);

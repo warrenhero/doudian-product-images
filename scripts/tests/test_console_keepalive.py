@@ -7,7 +7,7 @@ import time
 from types import SimpleNamespace
 
 from pipeline.console_server import ConsoleServer
-from pipeline.store import Store
+from pipeline.store import Store, Task
 
 
 def _serve(tmp_path) -> ConsoleServer:
@@ -54,3 +54,44 @@ def test_post_body_does_not_break_next_request_on_same_connection(tmp_path):
     finally:
         server.httpd.shutdown()
         server.httpd.server_close()
+
+
+def test_each_post_on_same_connection_reads_its_own_body(tmp_path):
+    """同一长连接连续两次 POST 时，第二次必须读取自己的请求体，不能复用上次缓存。"""
+    server = _serve(tmp_path)
+    db = tmp_path / "db.sqlite"
+    store = Store(db)
+    try:
+        store.upsert_task(Task("t1", "A2311", "dir", "queued", 1, "fp", 0.0))
+    finally:
+        store.close()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.httpd.server_port, timeout=10)
+        conn.request("POST", "/api/tasks/t1/run-now", body=json.dumps({"mode": "fresh"}),
+                     headers={"Content-Type": "application/json"})
+        first = conn.getresponse()
+        first.read()
+        assert first.status == 200
+
+        conn.request("POST", "/api/tasks/t1/run-now", body=json.dumps({"mode": "resume"}),
+                     headers={"Content-Type": "application/json"})
+        second = conn.getresponse()
+        second.read()
+        assert second.status == 200
+
+        conn.request("GET", "/api/tasks?group=all")
+        third = conn.getresponse()
+        body = third.read()
+        assert third.status == 200, body
+        conn.close()
+    finally:
+        server.httpd.shutdown()
+        server.httpd.server_close()
+
+    store = Store(db)
+    try:
+        kinds = [e.kind for e in store.list_events("t1")]
+    finally:
+        store.close()
+    assert kinds.count("fresh_request") == 1
+    assert kinds.count("resume_request") == 1

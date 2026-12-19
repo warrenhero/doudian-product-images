@@ -55,6 +55,26 @@ def test_queued_task_processed_inside_window(tmp_path):
     assert picked == ["a_first"]
 
 
+def test_service_run_window_overrides_legacy_window(tmp_path):
+    """控制台保存的是 service.run_window，编排器必须按它判断执行窗口。"""
+    store = Store(tmp_path / "db.sqlite")
+    store.init()
+    cfg = SimpleNamespace(
+        run_window=(TimeOfDay(9, 0), TimeOfDay(17, 0)),
+        service=SimpleNamespace(auto_enabled=True,
+                                run_window=(TimeOfDay(19, 0), TimeOfDay(8, 0))),
+        staging_root=tmp_path / "staging",
+    )
+    orch = Orchestrator(cfg, store, deps=None, rules_fp="x")
+    now = 21 * 3600  # 只在 service.run_window 内
+    store.upsert_task(Task("a_first", "p1", "d1", "queued", 1, "fp", now))
+    picked = []
+    orch._process = lambda tid, ts: picked.append(tid)
+
+    assert orch.run_cycle(now) == "a_first"
+    assert picked == ["a_first"]
+
+
 def test_resume_request_is_consumed_once(tmp_path):
     orch, store = _orch(tmp_path)
     store.upsert_task(Task("t1", "p", "dir", "queued", 1, "fp", 0.0))

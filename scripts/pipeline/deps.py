@@ -23,7 +23,7 @@ from pipeline.doubao import (DailyLimit, DailyLimitReached, _default_exec, comma
                              is_occupied, is_quota_exhausted, run_task)
 from pipeline.refine import RefineResult
 from pipeline.rules import load_rule
-from pipeline.select import Selection, render_prompt
+from pipeline.select import Selection, parse_selection, render_prompt
 from pipeline.settle import input_root
 from pipeline.state_paths import DAILY_LIMIT_FILE as _STATE_DAILY_LIMIT_FILE, state_file
 from pipeline.verify import Verdict

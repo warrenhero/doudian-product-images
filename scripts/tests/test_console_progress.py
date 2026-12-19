@@ -102,6 +102,22 @@ def test_run_now_rejects_running_task(tmp_path):
         raise AssertionError("应当拒绝运行中的任务")
 
 
+def test_retry_requeues_and_marks_immediate_execution(tmp_path):
+    """控制台点重试应重新排队并立即触发执行，而不是只排队等自动窗口。"""
+    server, staging, db = _make(tmp_path)
+    _set_status(db, "failed")
+    res = server.retry("t1")
+    assert res["ok"] is True
+    store = Store(db)
+    try:
+        kinds = [e.kind for e in store.list_events("t1")]
+    finally:
+        store.close()
+    assert "requeued" in kinds
+    assert "run_now" in kinds
+    assert "resume_request" in kinds
+
+
 def test_run_now_route_decodes_chinese_task_id(tmp_path):
     """款名带中文时前端会做 URL 编码，接口必须解码后再查任务。"""
     server, staging, db = _make(tmp_path)
