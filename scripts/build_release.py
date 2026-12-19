@@ -108,6 +108,9 @@ def build_release(root: Path, out_dir: Path, version: str | None = None) -> dict
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="构建 GitHub Release 发布包")
     parser.add_argument("--out", default="dist", help="输出目录（默认 dist）")
     parser.add_argument("--version", help="发布版本号（默认读取根目录 VERSION）")
