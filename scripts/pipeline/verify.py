@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 
 from pipeline import metrics, segment
-from pipeline.refine import _balance_background, _corner_target, _tone_rule, apply_tone
+from pipeline.refine import _reliable_mask
 
 # 纹理比较的统一长边、拉普拉斯方差下限与主体边缘排除宽度（像素，统一边长下）
 _TEXTURE_EDGE = 2000
@@ -41,6 +41,11 @@ _EXPOSURE_BRIGHT_SOURCE = 90.0
 _EXPOSURE_DARK_RATIO = 0.4
 _EXPOSURE_SOURCE_DARK_RATIO = 0.2
 
+# 高光溢出：成品大面积近白、而原图本身并非高亮时判失败（遮挡 Seedream 发灰过曝）
+_HIGHLIGHT_PIXEL = 250
+_HIGHLIGHT_MIN_RATIO = 0.35
+_HIGHLIGHT_EXCESS = 0.25
+
 # 对真机标准不可用的指标：仍记录数值，但不参与整体通过判定。
 # 依据 spec §5.6 校准口径：20261201 七款美工成品通过率仅 13–34%（细节图会重新裁切，
 # 像素对齐类口径不成立），继续卡关会把人工标准本身判为不合格。
@@ -58,6 +63,7 @@ _CN_NAMES = {
     "ab": "中性色偏",
     "delta_e": "色差",
     "exposure": "整体亮度",
+    "highlight": "高光溢出",
     "visual": "视觉自检",
 }
 
@@ -417,6 +423,33 @@ def _luma_stats(img: Image.Image) -> tuple[float, float]:
     return float(gray.mean()), float((gray < _DARK_PIXEL).mean())
 
 
+def _highlight_result(
+    product_img: Image.Image, original_img: Image.Image
+) -> MetricResult:
+    """高光溢出：成品近白像素占比明显高于原图且占比过高时判失败。
+
+    白底图/浅色底原图本身高光占比高时差值很小，不误伤；只有原图不是大面积
+    高亮、成品却被洗白时才触发。
+    """
+    product = np.asarray(
+        _thumb(product_img, _EXPOSURE_EDGE).convert("L"), dtype=np.float32
+    )
+    original = np.asarray(
+        _thumb(original_img, _EXPOSURE_EDGE).convert("L"), dtype=np.float32
+    )
+    product_ratio = float((product >= _HIGHLIGHT_PIXEL).mean())
+    original_ratio = float((original >= _HIGHLIGHT_PIXEL).mean())
+    over = (
+        product_ratio > _HIGHLIGHT_MIN_RATIO
+        and product_ratio - original_ratio > _HIGHLIGHT_EXCESS
+    )
+    detail = (
+        f"高光(≥{_HIGHLIGHT_PIXEL}) 占比 {product_ratio:.0%}"
+        f"（原图 {original_ratio:.0%}，超限差值 {_HIGHLIGHT_EXCESS:.0%}）"
+    )
+    return MetricResult("highlight", product_ratio, not over, detail)
+
+
 def _ab_result(product_img: Image.Image, rules: dict) -> MetricResult:
     """成品中性区 a*/b* 绝对值不超过 ab_max；无中性区 skipped；NaN 判失败。"""
     ab_max = rules.get("ab_max")
@@ -469,45 +502,38 @@ def _delta_e_result(
     product_img: Image.Image,
     original_img: Image.Image,
     rules: dict,
-    tone: dict,
+    tone: dict | None = None,
 ) -> MetricResult:
-    """主体主色 ΔE（spec §5.6）：成品主体中位色 vs 原图主体中位色经精修口径的预测色。
+    """主体主色 ΔE：直接比较成品主体中位色与原图主体中位色。
 
-    预测色与 refine._refine_detail 同口径：apply_tone（主体掩膜为空时整图调色）后
-    经 _balance_background 把背景归一到 corner_target，再取主体（掩膜为空时整图）
-    中位色。成品侧掩膜以原图（缩略图）掩膜是否为空为准：原图无主体时两侧都取整图
-    中位色，不看成品自己 segment 出的噪点掩膜。ΔE 不做中性区门控。
+    tone 参数仅保留旧调用签名兼容，不再参与颜色预测；原图无主体时两侧都按整图
+    取中位色，成品掩膜为空时也回退整图。
     """
     delta_max = rules.get("delta_e_max")
     if delta_max is None:
         return MetricResult("delta_e", None, None, "规则缺 delta_e_max")
 
     product_rgb = np.asarray(product_img.convert("RGB"))
+    product_thumb = _thumb(product_img, _NEUTRAL_EDGE)
     thumb = _thumb(original_img, _NEUTRAL_EDGE)
+    original_rgb = np.asarray(thumb)
     original_mask = segment.segment_subject(thumb)
-    if original_mask.any():
-        product_mask = segment.segment_subject(product_img)
-    else:
+    product_mask = segment.segment_subject(product_img)
+    if not _reliable_mask(thumb, original_mask):
+        original_mask = np.ones(original_rgb.shape[:2], dtype=bool)
+    if not _reliable_mask(product_thumb, product_mask):
         product_mask = np.ones(product_rgb.shape[:2], dtype=bool)
     product_color = _subject_color(product_rgb, product_mask)
+    original_color = _subject_color(original_rgb, original_mask)
 
-    toned, _white_point = apply_tone(
-        thumb,
-        tone,
-        mask=original_mask if original_mask.any() else None,
-        sample_mask=~original_mask if original_mask.any() else None,  # 白点取自背景
-    )
-    toned = _balance_background(toned, original_mask, _corner_target(rules))
-    predicted = _subject_color(np.asarray(toned), original_mask)
-
-    value = float(metrics.delta_e(product_color, predicted))
+    value = float(metrics.delta_e(product_color, original_color))
     if not np.isfinite(value):
         return MetricResult("delta_e", None, False, "ΔE 为 NaN")
     delta_max = float(delta_max)
     ok = bool(value <= delta_max)
     detail = (
         f"ΔE {value:.2f}（上限 {delta_max:.1f}）；"
-        f"成品主体 {product_color} vs 预测 {predicted}"
+        f"成品主体 {product_color} vs 原图主体 {original_color}"
     )
     return MetricResult("delta_e", value, ok, detail)
 
@@ -560,7 +586,6 @@ def verify_detail(product: Path, original: Path, rules: dict) -> Verdict:
 
     original_mask = segment.segment_subject(original_img)
     product_mask = segment.segment_subject(product_img)
-    tone = _tone_rule(rules)
     texture_product_mask, texture_original_mask = _detail_texture_masks(
         product_img, product_mask, original_img, original_mask
     )
@@ -568,9 +593,10 @@ def verify_detail(product: Path, original: Path, rules: dict) -> Verdict:
     results = [
         _size_detail(product, product_img, rules),
         _exposure_result(product_img, original_img),
+        _highlight_result(product_img, original_img),
         _corner_result(product_img, rules),
         _ab_result(product_img, rules),
-        _delta_e_result(product_img, original_img, rules, tone),
+        _delta_e_result(product_img, original_img, rules),
         _texture_result(
             product_img,
             texture_product_mask,

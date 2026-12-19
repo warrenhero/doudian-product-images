@@ -139,6 +139,16 @@ class Store:
         sql += " ORDER BY task_id"
         return [_task(r) for r in self._conn.execute(sql, params).fetchall()]
 
+    def update_status_if(self, task_id: str, expected: str, status: str,
+                         now: float) -> bool:
+        """仅当任务仍是 expected 状态时更新状态与 updated_at；并发下避免覆盖已流转的任务。"""
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE tasks SET status=?, updated_at=? WHERE task_id=? AND status=?",
+                (status, now, task_id, expected),
+            )
+            return cur.rowcount > 0
+
     def new_version(self, task_id: str, fingerprint: str, staging_dir: str,
                     batch: str = "") -> int:
         """版本号自增并写回新 fingerprint，同时插入 versions 行，返回新版本号。"""

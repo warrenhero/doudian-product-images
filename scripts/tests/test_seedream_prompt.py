@@ -116,7 +116,8 @@ def test_detail_prompt_enforces_material_and_part_fidelity():
         prompt = _build("detail", "细节图", iron=iron)
         for text in ("材质保真", "不得把一种织纹改成另一种",
                      "不得重绘、替换或强化面料纹理", "部件与构图保真",
-                     "不得复制、镜像、拼接或新增部件", "袖子"):
+                     "不得复制、镜像、拼接或新增部件", "袖子",
+                     "取景保真", "完整保留参考图的取景范围"):
             assert text in prompt, (iron, text)
 
 

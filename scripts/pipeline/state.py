@@ -53,7 +53,8 @@ ALLOWED: dict[str, set[str]] = {
     # 已提醒过：员工仍可直接通过/驳回/人工接手，或超时过期
     REMINDED: {APPROVED, REJECTED, EXPIRED, MANUAL_REQUIRED},
     MANUAL_REQUIRED: set(),
-    ARCHIVED: set(),
+    # 归档后成品目录被手动删除等异常：对账时转为失败，等待人工重试或重新运行
+    ARCHIVED: {FAILED},
     EXPIRED: set(),
     HANDED_OFF: set(),
     HISTORY: set(),

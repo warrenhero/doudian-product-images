@@ -14,7 +14,7 @@ from typing import Callable
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageColor, ImageOps
 
 from pipeline import imaging, metrics, seedream, segment, softkey
 from pipeline import prompts as prompt_store
@@ -49,6 +49,16 @@ _BACKGROUND_MAX = 235.0
 
 # 细节图四角均值默认目标
 CORNER_TARGET = 212.0
+
+# Seedream 成品颜色锚定：在缩略图上取主体稳健分位数，单通道最大偏移防止过调
+_ANCHOR_EDGE = 800
+_ANCHOR_MAX_SHIFT = 64.0
+_ANCHOR_QUANTILES = (5, 50, 95)
+# 细节图送入 Seedream 前的方形参考图长边上限（与模型 1–2K 输出匹配，控制内存）
+_DETAIL_REF_EDGE = 2000
+# 细节图取景校验：成品中目标背景色像素占比下限（相对参考图补边留白比例）
+_BACKGROUND_TOLERANCE = 32.0
+_BACKGROUND_MIN_RATIO = 0.35
 
 RunFn = Callable[..., RunResult]
 
@@ -155,6 +165,265 @@ def _corner_target(rules: dict) -> float:
     """细节图四角均值目标，规则未给时用常量 212。"""
     value = rules.get("corner_target")
     return float(value) if value is not None else CORNER_TARGET
+
+
+def _anchor_config(tone: dict | None) -> tuple[bool, float]:
+    """颜色锚定开关与强度（0–1）；缺省开启、强度 1.0。"""
+    tone = tone or {}
+    enabled = bool(tone.get("anchor", True))
+    try:
+        strength = float(tone.get("anchor_strength", 1.0))
+    except (TypeError, ValueError):
+        strength = 1.0
+    return enabled, min(max(strength, 0.0), 1.0)
+
+
+def _uniform_corners(img: Image.Image, tolerance: float = 28.0) -> bool:
+    """四角 8% 方块逐通道中位色是否足够一致：背景色估计法成立的前提。"""
+    arr = np.asarray(img.convert("RGB"), dtype=np.float32)
+    height, width = arr.shape[:2]
+    bh = max(1, int(height * 0.08))
+    bw = max(1, int(width * 0.08))
+    corners = [
+        arr[:bh, :bw], arr[:bh, -bw:], arr[-bh:, :bw], arr[-bh:, -bw:]
+    ]
+    medians = np.array([
+        np.median(part.reshape(-1, 3), axis=0) for part in corners
+    ], dtype=np.float32)
+    return float(np.ptp(medians, axis=0).max()) <= tolerance
+
+
+def _reliable_mask(img: Image.Image, mask: np.ndarray) -> bool:
+    """主体掩膜可信度：四角背景均匀、面积合理且不贴三边以上。"""
+    return _uniform_corners(img) and _reliable_subject_mask(mask)
+
+
+def _detail_bg_rgb(detail_bg: str) -> tuple[int, int, int]:
+    """解析细节图背景色；非法值回落 #EFEFEF。"""
+    try:
+        rgb = ImageColor.getrgb(str(detail_bg or "").strip())
+        if len(rgb) == 3:
+            return int(rgb[0]), int(rgb[1]), int(rgb[2])
+    except (ValueError, AttributeError):
+        pass
+    return 239, 239, 239
+
+
+def _reliable_subject_mask(mask: np.ndarray) -> bool:
+    """主体掩膜是否可信：面积 2%–85%，且不贴三边以上（满幅/分割失败保守回退整图）。"""
+    area = float(mask.mean())
+    if not 0.02 <= area <= 0.85:
+        return False
+    rows = np.flatnonzero(mask.any(axis=1))
+    cols = np.flatnonzero(mask.any(axis=0))
+    if rows.size == 0 or cols.size == 0:
+        return False
+    touches = (
+        int(rows[0] == 0)
+        + int(rows[-1] == mask.shape[0] - 1)
+        + int(cols[0] == 0)
+        + int(cols[-1] == mask.shape[1] - 1)
+    )
+    return touches <= 2
+
+
+def _anchor_stats(
+    small: Image.Image, mask: np.ndarray | None
+) -> np.ndarray | None:
+    """缩略图上取主体 RGB 的 p5/p50/p95（3×3：分位行 × RGB 列）。"""
+    arr = np.asarray(small.convert("RGB"), dtype=np.float32)
+    if mask is not None:
+        pixels = arr[np.asarray(mask, dtype=bool)]
+        if pixels.shape[0] < 64:
+            return None
+    else:
+        pixels = arr.reshape(-1, 3)
+    if pixels.shape[0] < 64:
+        return None
+    return np.percentile(pixels, list(_ANCHOR_QUANTILES), axis=0)
+
+
+def _load_small_reference(reference) -> Image.Image | None:
+    """读取参考图并缩到分析边长；路径不存在或不可读返回 None。"""
+    if isinstance(reference, Image.Image):
+        small = reference.convert("RGB")
+        small.thumbnail((_ANCHOR_EDGE, _ANCHOR_EDGE), Image.Resampling.LANCZOS)
+        return small
+    path = Path(reference)
+    if not path.is_file():
+        return None
+    try:
+        with Image.open(path) as raw:
+            # JPEG draft 先按 1/2、1/4… 解码，避免为 800px 统计把 6000×4000 整图读进内存
+            raw.draft("RGB", (_ANCHOR_EDGE, _ANCHOR_EDGE))
+            img = ImageOps.exif_transpose(raw)
+            img.thumbnail((_ANCHOR_EDGE, _ANCHOR_EDGE), Image.Resampling.LANCZOS)
+            return img.convert("RGB").copy()
+    except (OSError, ValueError):
+        return None
+
+
+def _resize_mask(mask: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """最近邻把掩膜缩放到目标 (width, height)。"""
+    return np.asarray(
+        Image.fromarray(mask.astype(np.uint8) * 255).resize(
+            size, Image.Resampling.NEAREST
+        )
+    ) > 0
+
+
+def _map_channel(
+    values: np.ndarray, src_q: np.ndarray, dst_q: np.ndarray,
+    strength: float,
+) -> np.ndarray:
+    """按稳健分位数做分段线性映射；无明显对比度时退化为中位平移。"""
+    if float(src_q[2] - src_q[0]) < 2.0:
+        mapped = values + float(dst_q[1] - src_q[1])
+    else:
+        xp = np.array([0.0, src_q[0], src_q[1], src_q[2], 255.0], dtype=np.float64)
+        fp = np.array([0.0, dst_q[0], dst_q[1], dst_q[2], 255.0], dtype=np.float64)
+        xp, index = np.unique(xp, return_index=True)
+        mapped = np.interp(values, xp, fp[index]).astype(np.float32)
+    delta = np.clip(mapped - values, -_ANCHOR_MAX_SHIFT, _ANCHOR_MAX_SHIFT)
+    return values + delta * strength
+
+
+def _anchor_color(
+    product_img: Image.Image,
+    reference,
+    *,
+    subject_only: bool = True,
+    tone: dict | None = None,
+) -> Image.Image:
+    """把 Seedream 成品颜色锚定到参考原图：保持背景，校正主体偏色与明暗。
+
+    参考图可以是路径或图像；与成品同口径取主体掩膜（掩膜不可信时回退整图）。
+    两侧掩膜都可信时只改成品主体像素，否则整图校正。关闭或参考图不可读时原样返回。
+    """
+    enabled, strength = _anchor_config(tone)
+    if not enabled or strength <= 0:
+        return product_img
+    if product_img.width < 8 or product_img.height < 8:
+        return product_img
+    ref_small = _load_small_reference(reference)
+    if ref_small is None:
+        return product_img
+
+    rgb_img = product_img.convert("RGB")
+    prod_small = rgb_img.copy()
+    prod_small.thumbnail((_ANCHOR_EDGE, _ANCHOR_EDGE), Image.Resampling.LANCZOS)
+
+    ref_mask = None
+    prod_mask_full = None
+    if subject_only:
+        ref_mask_try = segment.segment_subject(ref_small)
+        prod_mask_try = segment.segment_subject(rgb_img)
+        ref_ok = _reliable_mask(ref_small, ref_mask_try)
+        prod_ok = _reliable_mask(prod_small, prod_mask_try)
+        ref_mask = ref_mask_try if ref_ok else None
+        if prod_ok:
+            prod_mask_full = prod_mask_try
+    if subject_only and prod_mask_full is not None and ref_mask is not None:
+        prod_mask_small = _resize_mask(prod_mask_full, prod_small.size)
+        ref_stats = _anchor_stats(ref_small, ref_mask)
+        prod_stats = _anchor_stats(prod_small, prod_mask_small)
+        target_mask = prod_mask_full
+    else:
+        ref_stats = _anchor_stats(ref_small, ref_mask if subject_only else None)
+        prod_stats = _anchor_stats(prod_small, None)
+        target_mask = None
+    if ref_stats is None or prod_stats is None:
+        return product_img
+
+    rgb = np.asarray(rgb_img, dtype=np.float32)
+    out = rgb.copy()
+    if target_mask is not None:
+        region = out[target_mask]
+        for channel in range(3):
+            region[:, channel] = _map_channel(
+                region[:, channel], prod_stats[:, channel],
+                ref_stats[:, channel], strength,
+            )
+        out[target_mask] = region
+    else:
+        for channel in range(3):
+            out[:, :, channel] = _map_channel(
+                out[:, :, channel], prod_stats[:, channel],
+                ref_stats[:, channel], strength,
+            )
+    out = np.clip(np.round(out), 0, 255).astype(np.uint8)
+    if product_img.mode == "RGBA":
+        alpha = np.asarray(product_img)[:, :, 3]
+        return Image.fromarray(np.dstack([out, alpha]))
+    return Image.fromarray(out)
+
+
+def _square_crop_box(img: Image.Image) -> tuple[int, int, int, int]:
+    """按主体 bbox 水平中心取 1:1 裁切窗口；无主体时居中。"""
+    side = min(img.size)
+    left = (img.width - side) // 2
+    top = (img.height - side) // 2
+    mask = segment.segment_subject(img)
+    if mask.any():
+        cols = np.flatnonzero(mask.any(axis=0))
+        center_x = (int(cols[0]) + int(cols[-1])) // 2
+        left = min(max(center_x - side // 2, 0), img.width - side)
+    return left, top, left + side, top + side
+
+
+def _prepare_detail_reference(
+    original: Path,
+    work_dir: Path,
+    tag: str,
+    *,
+    has_background: bool,
+    detail_bg: str,
+) -> tuple[Path, float]:
+    """生成与 1:1 成品同取景的参考图，返回（路径, 补边面积占比）。
+
+    带背景的非方形图：放大到同一正方形画布、四周补目标背景色，保留完整构图；
+    无背景材质图：按主体位置裁 1:1。原图已是方形或缺失时原样返回。
+    """
+    original = Path(original)
+    if not original.is_file():
+        return original, 0.0
+    try:
+        with Image.open(original) as raw:
+            raw.draft("RGB", (_DETAIL_REF_EDGE, _DETAIL_REF_EDGE))
+            img = ImageOps.exif_transpose(raw)
+            rgb = img.convert("RGB")
+    except (OSError, ValueError):
+        return original, 0.0
+    if rgb.width == rgb.height:
+        rgb.close()
+        return original, 0.0
+    rgb.thumbnail((_DETAIL_REF_EDGE, _DETAIL_REF_EDGE), Image.Resampling.LANCZOS)
+    padding_ratio = 0.0
+    if has_background:
+        width, height = rgb.size
+        side = max(width, height)
+        canvas = Image.new("RGB", (side, side), _detail_bg_rgb(detail_bg))
+        canvas.paste(rgb, ((side - width) // 2, (side - height) // 2))
+        rgb.close()
+        rgb = canvas
+        padding_ratio = 1.0 - (width * height) / float(side * side)
+    else:
+        rgb = rgb.crop(_square_crop_box(rgb))
+    target = Path(work_dir) / "refs" / f"{tag}-ref.jpg"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rgb.save(target, "JPEG", quality=95)
+    rgb.close()
+    return target, padding_ratio
+
+
+def _background_ratio(img: Image.Image, color: tuple[int, int, int]) -> float:
+    """成品中接近目标背景色的像素占比（缩略图统计）。"""
+    small = img.convert("RGB")
+    small.thumbnail((_ANCHOR_EDGE, _ANCHOR_EDGE), Image.Resampling.LANCZOS)
+    arr = np.asarray(small, dtype=np.float32)
+    target = np.array(color, dtype=np.float32)
+    dist = np.sqrt(((arr - target) ** 2).sum(axis=2))
+    return float((dist <= _BACKGROUND_TOLERANCE).mean())
 
 
 def _mask_bbox(mask: np.ndarray) -> tuple[int, int, int, int] | None:
@@ -820,8 +1089,9 @@ class _Job:
 
 def _job_main(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
               rules: dict, run_fn: RunFn, template: str, feedback: str,
-              variant: str, color: str, target: Path, is_tie: bool = False) -> RefinedAsset:
-    """主图作业：Seedream 生图 + 居中裁切到 1200 + 构图归一 + 软键，落盘 PNG。"""
+              variant: str, color: str, target: Path, is_tie: bool = False,
+              tone: dict | None = None) -> RefinedAsset:
+    """主图作业：Seedream 生图 + 居中裁切到 1200 + 颜色锚定 + 构图归一 + 软键，落盘 PNG。"""
     prompt = seedream.build_prompt(
         template, part="主图", kind="main", has_background=True,
         iron=variant == "iron", color=color)
@@ -836,6 +1106,7 @@ def _job_main(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
         if rules.get("rotate"):
             img = img.rotate(-float(rules["rotate"]), expand=True)
         img = ImageOps.fit(img, canvas, Image.Resampling.LANCZOS)
+    img = _anchor_color(img, original / name, subject_only=True, tone=tone)
     # 与旧链路一致：按主体 bbox 归一构图到目标占高并居中，再铺白底做 soft key
     normalized = normalize_composition(img, canvas, COMPOSE_HEIGHT)
     white = Image.new("RGB", canvas, (255, 255, 255))
@@ -848,8 +1119,9 @@ def _job_main(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
 def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
                 run_fn: RunFn, template: str, feedback: str, variant: str,
                 has_background: bool, index: int, target: Path,
-                detail_bg: str = "#EFEFEF") -> RefinedAsset:
-    """细节图作业：Seedream 生图 + 裁 1:1 1200×1200，落盘 JPEG。"""
+                detail_bg: str = "#EFEFEF",
+                tone: dict | None = None) -> RefinedAsset:
+    """细节图作业：方形预取景参考图 → Seedream → 裁 1:1 → 颜色锚定与取景校验。"""
     prompt = seedream.build_prompt(
         template, part="细节图", kind="detail",
         has_background=has_background, iron=variant == "iron",
@@ -858,11 +1130,26 @@ def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
         prompt += f"\n\n## 上次未通过的原因（请针对性修正）\n{feedback}\n"
     # 无背景材质特写：先逆时针旋转 45°，让水平折痕变成从左下到右上，再交模型补全细节
     rotate = 45.0 if variant == "iron" and not has_background else 0.0
+    tag = f"detail-{index}-{variant}"
+    if rotate:
+        reference, padding_ratio = original / name, 0.0
+    else:
+        reference, padding_ratio = _prepare_detail_reference(
+            original / name, work_dir, tag,
+            has_background=has_background, detail_bg=detail_bg)
     product = seedream.generate(
-        original / name, work_dir, prompt, cfg, run_fn,
-        f"detail-{index}-{variant}", rotate=rotate)
+        reference, work_dir, prompt, cfg, run_fn, tag, rotate=rotate)
     with Image.open(product) as img:
         detail = _fit_detail(img.convert("RGB"))
+    detail = _anchor_color(detail, reference, subject_only=has_background, tone=tone)
+    if has_background and padding_ratio > 0:
+        bg_ratio = _background_ratio(detail, _detail_bg_rgb(detail_bg))
+        min_ratio = max(0.03, padding_ratio * _BACKGROUND_MIN_RATIO)
+        if bg_ratio < min_ratio:
+            raise RuntimeError(
+                f"画面取景被过度放大或裁切（背景占比 {bg_ratio:.0%}，"
+                f"参考留白 {padding_ratio:.0%}）"
+            )
     detail.save(target, "JPEG", quality=95, dpi=(300, 300))
     return RefinedAsset("detail", variant, target, name, "", index,
                         has_background=has_background)
@@ -912,6 +1199,7 @@ def _refine_variants(
     # 基础模板 + 品类补丁：品类只覆盖自己声明的段落，其余沿用基础版
     template = prompt_store.seedream_template(
         Path(prompts_root or prompt_store.DEFAULT_ROOT), selection.category)
+    tone = _tone_rule(rules)
     selected = None if only is None else {Path(n).name for n in only}
 
     def wanted(name: str) -> bool:
@@ -983,7 +1271,7 @@ def _refine_variants(
             target = refined / f"{stem}.png"
             run = partial(_job_main, original, name, work_dir, cfg, rules, run_fn,
                           template, feedback, variant, group.name, target,
-                          is_tie=is_tie)
+                          is_tie=is_tie, tone=tone)
             main_jobs.append(_Job("main", "主图", variant, name, stem, target, run,
                                   color=group.name))
 
@@ -1000,7 +1288,7 @@ def _refine_variants(
             target = refined / f"{stem}.jpg"
             run = partial(_job_detail, original, name, work_dir, cfg, run_fn,
                           template, feedback, variant, has_background, index, target,
-                          detail_bg=detail_bg)
+                          detail_bg=detail_bg, tone=tone)
             detail_jobs.append(_Job("detail", "细节图", variant, name, stem, target,
                                     run, index=index, has_background=has_background))
 

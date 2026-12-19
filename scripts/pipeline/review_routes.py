@@ -49,6 +49,7 @@ class ReviewRoutesMixin:
     def review_manifest(self, token: str) -> tuple[dict | None, str]:
         store = self._store()
         try:
+            self._reconcile_archived(store)
             task, payload, error = resolve_token(store, token)
             if task is None:
                 return None, error
@@ -70,6 +71,7 @@ class ReviewRoutesMixin:
     def review_submit(self, token: str, body: dict) -> tuple[int, dict]:
         store = self._store()
         try:
+            self._reconcile_archived(store)
             task, payload, error = resolve_token(store, token)
             if task is None:
                 return (410 if error == "expired" else 404,
@@ -122,6 +124,7 @@ class ReviewRoutesMixin:
         start, end = _review_window(now, day)
         store = self._store()
         try:
+            self._reconcile_archived(store)
             items: list[dict] = []
             days: dict[str, int] = {}
             for task in store.list_tasks():

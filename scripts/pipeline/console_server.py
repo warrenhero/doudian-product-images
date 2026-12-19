@@ -189,6 +189,7 @@ def _row(store: Store, task) -> dict:
         "dir": task.dir,
         "reason": _failed_reason(store, task.task_id) if task.status == state.FAILED else "",
         "retryable": task.status in RETRYABLE,
+        "rerunnable": task.status == state.ARCHIVED and not task.staging_only,
     }
 
 
@@ -419,6 +420,10 @@ class ConsoleServer(ReviewRoutesMixin):
         return Orchestrator(self.cfg, store, self.deps, rules_fp=self.rules_fp,
                             clock=self.clock)
 
+    def _reconcile_archived(self, store: Store) -> None:
+        """读取列表/刷新前对账：已完成但 03_成图 已被删除的款转为失败。"""
+        self._orchestrator(store).reconcile_missing_finals(self.clock())
+
     def _thumb(self, path: Path, width: int) -> tuple[bytes, str] | None:
         """按宽度生成 JPEG 缩略图；内存 LRU 缓存，避免页面直接拉原图。"""
         try:
@@ -511,6 +516,7 @@ class ConsoleServer(ReviewRoutesMixin):
     def summary(self) -> dict:
         store = self._store()
         try:
+            self._reconcile_archived(store)
             tasks = store.list_tasks()
             queue_events = [e for e in store.list_events(QUEUE_TASK_ID)
                             if e.kind in ("paused", "resumed")]
@@ -573,6 +579,7 @@ class ConsoleServer(ReviewRoutesMixin):
         store = self._store()
         try:
             orch = self._orchestrator(store)
+            orch.reconcile_missing_finals(now)
             for product in products:
                 if store.get_task(task_id_of(product)) is not None:
                     skipped += 1
@@ -597,6 +604,7 @@ class ConsoleServer(ReviewRoutesMixin):
     def tasks(self, group: str = "", query: str = "") -> list[dict]:
         store = self._store()
         try:
+            self._reconcile_archived(store)
             rows = []
             for task in store.list_tasks():
                 if group and group != "all" and GROUP_OF.get(task.status) != group:
@@ -638,7 +646,9 @@ class ConsoleServer(ReviewRoutesMixin):
             task = store.get_task(task_id)
             if task is None:
                 raise KeyError("任务不存在")
-            if not _open_task(task):
+            rerun = (task.status == state.ARCHIVED and mode == "fresh"
+                     and not task.staging_only)
+            if not rerun and not _open_task(task):
                 raise ValueError(
                     f"当前状态不能立即处理：{STATUS_LABELS.get(task.status, task.status)}")
             orch = self._orchestrator(store)

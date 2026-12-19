@@ -2,3 +2,6 @@
 brightness_gain: 0.0
 contrast_gain: 0.0
 gray_world: true
+# Seedream 成品颜色锚定：按原图主体稳健分位数（p5/p50/p95）校正色偏、发灰与明暗偏移
+anchor: true
+anchor_strength: 1.0

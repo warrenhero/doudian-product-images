@@ -260,6 +260,9 @@ function renderTasks(items) {
       ? `<button class="btn btn-primary btn-mini run-now" data-id="${esc(t.task_id)}" data-mode="resume" title="保留已生成的图，只补没做完的部分">继续处理</button>
          <button class="btn btn-ghost btn-mini run-now" data-id="${esc(t.task_id)}" data-mode="fresh" title="清空本款中间产物，全部重新生成">重新处理</button>`
       : "";
+    const rerun = t.rerunnable
+      ? `<button class="btn btn-primary btn-mini run-now" data-id="${esc(t.task_id)}" data-mode="fresh" data-rerun="1" title="整款从头重新生成">重新运行</button>`
+      : "";
     return `<tr>
       <td class="product">${esc(t.product)}</td>
       <td><span class="tag ${tagClass}">${esc(t.status_label)}</span></td>
@@ -267,6 +270,7 @@ function renderTasks(items) {
       <td>${reason}</td>
       <td><div class="row-actions">
         ${runNow}
+        ${rerun}
         ${retry}
         <button class="btn btn-ghost btn-mini open" data-dir="${esc(t.dir)}">目录</button>
       </div></td>
@@ -290,8 +294,14 @@ function renderTasks(items) {
   });
   body.querySelectorAll(".run-now").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      const rerun = btn.dataset.rerun === "1";
       const mode = btn.dataset.mode === "fresh" ? "fresh" : "resume";
-      if (mode === "fresh" && !confirm("重新处理会清空本款的全部中间产物与已生成的图，从头生成。确定继续？")) return;
+      if (mode === "fresh") {
+        const prompt = rerun
+          ? "重新运行会清空本款已有的成品与中间产物并从头生成（旧成品移入 04_存档/重新运行）。确定继续？"
+          : "重新处理会清空本款的全部中间产物与已生成的图，从头生成。确定继续？";
+        if (!confirm(prompt)) return;
+      }
       btn.disabled = true;
       try {
         await api(`/api/tasks/${encodeURIComponent(btn.dataset.id)}/run-now`, {
@@ -299,7 +309,8 @@ function renderTasks(items) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ mode })
         });
-        toast(mode === "fresh" ? "已请求重新处理" : "已请求继续处理");
+        toast(rerun ? "已请求重新运行"
+                    : (mode === "fresh" ? "已请求重新处理" : "已请求继续处理"));
         await refresh();
       } catch (err) {
         toast(err.message, true);

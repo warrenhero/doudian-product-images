@@ -46,6 +46,7 @@ AUTO_RETRY_LIMIT = 2              # 单款单版本临时异常最多自动重�
 AUTO_RETRY_DELAYS = (120, 600)    # 第 1/2 次自动重试前的退避秒数
 # 代码/配置级缺陷重试也不会恢复，直接失败等人工修
 NON_RETRYABLE_ERRORS = frozenset({
+    "FinalsMissing",  # 成品目录被手动删除，不是临时异常
     "NameError", "UnboundLocalError", "SyntaxError", "IndentationError", "TabError",
     "ImportError", "ModuleNotFoundError", "AttributeError", "TypeError", "KeyError",
     "IndexError", "AssertionError", "ZeroDivisionError",
@@ -322,7 +323,8 @@ class Orchestrator:
 
         支持 queued/retrying（只加标记）、failed（requeue）、manual/handed_off（reopen）、
         expired（直接回队列）、history 无成品（强制入队）、archived 无成品（重新排队）。
-        已完成且有成品的款不允许重跑，避免覆盖已验收成品。
+        已完成且有成品时仅允许 fresh=True 的「重新运行」：升新版本、旧成品移入
+        04_存档/重新运行、整款从头生成；resume 仍拒绝，避免静默覆盖已验收成品。
 
         所有事件标记先于 queued 状态写入：执行器一轮询到 queued 就能读到续跑/立即处理
         标记，不会出现「已排队但无标记」被当成整款重跑的窗口。
@@ -332,6 +334,7 @@ class Orchestrator:
         if task is None:
             raise KeyError("任务不存在")
         pre_event: tuple[str, dict] | None = None
+        has_finals = False
         if task.status in (state.QUEUED, state.RETRYING):
             pass
         elif task.status == state.FAILED:
@@ -344,17 +347,31 @@ class Orchestrator:
             pre_event = ("force_enqueued",
                          {"version": task.version, "reason": "history"})
         elif task.status == state.ARCHIVED:
-            if task.staging_only or self._has_finals(task):
+            if task.staging_only:
+                raise ValueError("该款不能重新处理")
+            has_finals = self._has_finals(task)
+            if has_finals and not fresh:
                 raise ValueError("该款已有成品，不能重新处理")
             pre_event = ("force_enqueued",
-                         {"version": task.version, "reason": "archived_without_finals"})
+                         {"version": task.version,
+                          "reason": "rerun" if fresh else "archived_without_finals"})
         else:
             raise ValueError(f"当前状态不能立即处理：{task.status}")
 
+        version = task.version
         if pre_event is not None:
             state.transition(task.status, state.QUEUED)  # 先校验，非法流转不留标记
+            if task.status == state.ARCHIVED and fresh:
+                if has_finals:
+                    self._park_finals_for_rerun(task)
+                else:
+                    try:
+                        (Path(task.dir) / ".status").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                version = self.store.new_version(task_id, task.fingerprint, "")
             self._event(task_id, pre_event[0], now, pre_event[1])
-        payload = json.dumps({"version": task.version}, ensure_ascii=False)
+        payload = json.dumps({"version": version}, ensure_ascii=False)
         self.store.append_event(task_id, "run_now", payload, now)
         self.store.append_event(task_id, "fresh_request" if fresh else "resume_request",
                                 payload, now)
@@ -364,6 +381,50 @@ class Orchestrator:
             else:
                 self._move(task_id, state.QUEUED, now)
         return True
+
+    def _park_finals_for_rerun(self, task: Task) -> None:
+        """重新运行前把旧 03_成图 整体移入 04_存档/重新运行/<批次>，并清掉归档标记。"""
+        product_dir = Path(task.dir)
+        finals = product_dir / staging.FINALS_SUBDIR
+        if finals.is_dir():
+            dest_root = product_dir / "04_存档" / "重新运行"
+            dest = dest_root / batch_of(task.version)
+            if dest.exists():
+                dest = dest_root / f"{batch_of(task.version)}-{int(time.time())}"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(finals), str(dest))
+        try:
+            (product_dir / ".status").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def reconcile_missing_finals(self, now: float | None = None) -> list[str]:
+        """对账：已完成款（非试跑）的 03_成图 已被删除或清空时转为 failed。
+
+        成品被手动删除不是临时处理异常，不自动重试；等用户重试或重新运行。
+        """
+        now = self._now() if now is None else now
+        changed: list[str] = []
+        for task in self.store.list_tasks(state.ARCHIVED):
+            if task.staging_only or self._has_finals(task):
+                continue
+            if state.FAILED not in state.ALLOWED.get(task.status, set()):
+                continue
+            if not self.store.update_status_if(task.task_id, state.ARCHIVED,
+                                               state.FAILED, now):
+                continue
+            try:
+                (Path(task.dir) / ".status").unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._event(task.task_id, "failed", now, {
+                "reason": "成品目录 03_成图 不存在或没有图片（可能已被手动删除）",
+                "version": task.version,
+                "error_type": "FinalsMissing",
+                "reconciled": True,
+            })
+            changed.append(task.task_id)
+        return changed
 
     def _has_finals(self, task: Task) -> bool:
         """款目录的 03_成图 下是否已有任意成品文件。"""

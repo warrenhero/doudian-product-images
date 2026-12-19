@@ -9,7 +9,7 @@
 
 设计文档：`docs/superpowers/specs/2026-12-01-商品图自动处理链路-design.md`
 
-日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.4.md`。
+日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.5.md`。
 
 ## 目录约定（单品）
 
@@ -159,9 +159,9 @@
 ```
 SKILL.md                   技能入口
 README.md                  本文件（技术细节）
-抖店商品图自动处理-使用说明-v1.6.4.md   使用手册
+抖店商品图自动处理-使用说明-v1.6.5.md   使用手册
 交付清单.md                 交给客户/管理员时的打包与装机清单
-VERSION                    当前版本号（1.6.4，发布 tag 为 vX.Y.Z）
+VERSION                    当前版本号（1.6.5，发布 tag 为 vX.Y.Z）
 .github/workflows/release.yml  推送 v*.*.* tag 时自动测试、构建并发布 GitHub Release
 app.bat                   统一命令行入口（转发到 scripts/app.py，按需定位 Python）
 安装.bat                   一键安装（依赖 + 工作区 + 计划任务；转发 app.bat install）
@@ -329,7 +329,7 @@ python scripts/run_once.py --open-console
 `work_api.py update` 只允许 supervisor 托管模式（通过 `app.py start` / `启动控制台.bat` /
 开机自启运行）；直接调试启动 `console.py` 时先 `stop` 再 `start --no-open` 后重试。
 完整自然语言映射见 `SKILL.md`「用户常用口令」，面向最终用户的通俗版本见
-`抖店商品图自动处理-使用说明-v1.6.4.md`。
+`抖店商品图自动处理-使用说明-v1.6.5.md`。
 
 ## 交付与安装
 
@@ -373,7 +373,7 @@ lark-cli 首次使用要先 `lark-cli config init --new`（输出授权链接）
 
 ## 远程更新
 
-- 版本号在根目录 `VERSION`（当前 `1.6.4`）；`scripts/pipeline/updater.py` 的
+- 版本号在根目录 `VERSION`（当前 `1.6.5`）；`scripts/pipeline/updater.py` 的
   `GITHUB_REPO` 已配置为公开仓库 `warrenhero/doudian-product-images`，也可在工作区 `config.yaml`
   的 `update.repo` 填写其他仓库（优先于代码常量）。仓库未配置或仍是占位 `OWNER/REPO` 时控制台检查更新会直接提示「未配置更新仓库」。
 - 控制台「系统设置 → 版本与更新」和页面右上角显示 GitHub 仓库链接（`update.repo` 可覆盖），
@@ -505,6 +505,21 @@ python scripts/run_once.py --max-tasks 1
 ```
 
 ## 版本变更记录
+
+### v1.6.5（2026-12-20）
+
+- 已完成列表新增「重新运行」：每款已完成商品可直接整款从头重做，旧成品先移入 `04_存档/重新运行/<批次>/`，
+  无需到审批面板逐张填写原因；读取队列、刷新素材和审核接口前自动对账，已完成但 `03_成图` 被手动删除或
+  清空的款会转为失败并可重试/重新运行（`FinalsMissing` 不自动重试）。
+- Seedream 成品颜色锚定：主图与细节图生成后按原图主体稳健分位数（p5/p50/p95）映射校正色偏、发灰与
+  明暗偏移，主体掩膜可信时只改主体保留背景；`assets/rules/tone.yaml` 新增 `anchor` / `anchor_strength`
+  配置并接入当前 Seedream 链路。
+- 细节图预取景与构图保护：带背景的非方形细节图先等比放入方形画布、四周补目标背景色再送 Seedream，
+  无背景材质特写先按主体位置裁好方形参考图；提示词增加取景保真约束；成品背景占比过低时判为过度放大或
+  裁切并触发重试。
+- 验收口径修正：细节图色差改为直接比较成品主体与原图主体，主体掩膜增加四角均匀性/边界可信度判断；
+  新增高光溢出指标拦截成品大面积近白。
+- 新增颜色锚定、细节图预取景/裁切保护、色差与高光验收、已完成款对账/重新运行等回归测试。
 
 ### v1.6.4（2026-12-19）
 
