@@ -19,7 +19,7 @@ from typing import Callable, NoReturn
 
 from pipeline import app_version
 
-GITHUB_REPO = "OWNER/REPO"
+GITHUB_REPO = "warrenhero/doudian-product-images"
 API_BASE = "https://api.github.com"
 ASSET_ZIP = "doudian-product-images.zip"
 ASSET_SUMS = "SHA256SUMS.txt"

@@ -343,9 +343,9 @@ lark-cli 首次使用要先 `lark-cli config init --new`（输出授权链接）
 
 ## 远程更新
 
-- 版本号在根目录 `VERSION`（当前 `1.6.0`）；发布前管理员需把 `scripts/pipeline/updater.py` 的
-  `GITHUB_REPO` 从占位 `OWNER/REPO` 改为真实公开仓库 `owner/repo`，或在工作区 `config.yaml`
-  的 `update.repo` 填写（优先于代码常量）。未配置时控制台检查更新会直接提示「未配置更新仓库」。
+- 版本号在根目录 `VERSION`（当前 `1.6.0`）；`scripts/pipeline/updater.py` 的
+  `GITHUB_REPO` 已配置为公开仓库 `warrenhero/doudian-product-images`，也可在工作区 `config.yaml`
+  的 `update.repo` 填写其他仓库（优先于代码常量）。仓库未配置或仍是占位 `OWNER/REPO` 时控制台检查更新会直接提示「未配置更新仓库」。
 - 控制台「系统设置 → 版本与更新」显示当前版本，可手动「检查更新」并安装新版本；有更新时显示新版本号、发布时间、大小和 Release 说明。只允许在
   supervisor 托管模式（通过 `启动控制台.bat` / 计划任务正常运行）下触发；直接调试启动
   `python scripts/console.py` 时会被拒绝，不会在后台静默升级。
@@ -439,8 +439,8 @@ Cloudflare 免费临时隧道近期常返回 429；localhost.run 带宽极低，
   细节图上，白底主图不加字；控制台「系统设置 → 水印」保存会写回工作区 `config.yaml` 并留备份，
   执行器运行中会在当前款完成后重启生效。旧工作区升级后默认无水印，需要时在控制台首次设置。
 - `update` 段可选 `repo`（默认空串，如 `"owner/repo"`）：覆盖 `scripts/pipeline/updater.py` 内的
-  `GITHUB_REPO`，用于把客户机指向实际的公开 GitHub 仓库；留空时使用代码常量，常量仍是占位
-  `OWNER/REPO` 时检查更新会提示未配置。工作区配置里的修改优先，不需要改程序文件即可切换仓库。
+  `GITHUB_REPO`（当前为 `warrenhero/doudian-product-images`），用于把客户机指向其他公开 GitHub 仓库；
+  留空时使用代码常量，常量仍是占位 `OWNER/REPO` 时检查更新会提示未配置。工作区配置里的修改优先，不需要改程序文件即可切换仓库。
 - `feishu` 段：`identity` 默认 `bot`（机器人身份发消息）；写 `user` 用用户身份，
   旧版 lark-cli 不支持 `--as` 时显式留空；`callbacks` 默认 `true`，执行器启动时自动探测
   `card.action.trigger` 订阅：探测成功卡片带按钮，飞书应用没订阅时自动降级为纯通知、
@@ -510,7 +510,7 @@ python scripts/run_once.py --max-tasks 1
   `scripts/build_release.py`、`.github/workflows/release.yml` 与控制台「系统设置 → 版本与更新」卡片；
   支持 GitHub Releases 检查、下载校验（SHA256 / 清单 / zip 路径安全）、等待当前款完成后平滑重启安装、
   requirements 变化在重启后新进程启动阶段自动 pip、失败回滚与 `last_result.json`（含回滚结果与备份路径）记录；暂存/备份统一在
-  `<state>/updates/`，成功应用后清理暂存并按策略保留最近 1 份备份；`update.repo` 可覆盖仓库地址（发布前需将 `updater.GITHUB_REPO` 从占位改为真实仓库）。
+  `<state>/updates/`，成功应用后清理暂存并按策略保留最近 1 份备份；`update.repo` 可覆盖仓库地址（`updater.GITHUB_REPO` 默认指向公开仓库 `warrenhero/doudian-product-images`）。
   控制台首次从旧版本升级到 1.6.0 仍建议重新运行一次 `安装.bat` 以迁移计划任务名。
 - 修复 `app.bat` 使用 LF 换行且包含 UTF-8 中文内容导致 Windows 下批处理入口无响应：
   `app.bat` 改为 CRLF + 纯 ASCII，新增 `.gitattributes` 固定 `*.bat`/`*.cmd` 为 CRLF，
