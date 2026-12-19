@@ -102,7 +102,7 @@ def test_pull_writes_changed_enabled_rows_and_skips_unchanged_or_disabled(tmp_pa
     cfg = _cfg(tmp_path)
     board = FakePromptBoard([
         _row("top", texture="新版针织线圈", shape="肩线平直"),
-        _row("pants", texture=prompts.fields_of(tmp_path / "prompts", "pants")["texture"]),
+        _row("pants", **prompts.fields_of(tmp_path / "prompts", "pants")),
         _row("dress", enabled="否", texture="停用的裙子提示词"),
     ])
 
