@@ -69,7 +69,7 @@ def test_parallel_limit_caps_running_jobs(tmp_path, monkeypatch):
     lock = threading.Lock()
     arrived = threading.Event()
 
-    def fake(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000):
+    def fake(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000, rotate=0.0):
         with lock:
             state["active"] += 1
             state["peak"] = max(state["peak"], state["active"])
@@ -104,7 +104,7 @@ def test_results_keep_declaration_order_when_completion_shuffles(tmp_path, monke
     completion = []
     lock = threading.Lock()
 
-    def fake(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000):
+    def fake(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000, rotate=0.0):
         time.sleep(delays[tag])
         with lock:
             completion.append(tag)
@@ -128,7 +128,7 @@ def test_results_keep_declaration_order_when_completion_shuffles(tmp_path, monke
 def test_one_job_failure_does_not_affect_others(tmp_path, monkeypatch):
     """单作业异常只记该图失败，其余图照常产出。"""
 
-    def fake(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000):
+    def fake(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000, rotate=0.0):
         if tag == "detail-1-iron":
             raise RuntimeError("boom")
         return _product(work_dir, tag)
@@ -153,7 +153,7 @@ def test_occupied_failures_are_retried_serially(tmp_path, monkeypatch):
     retry_state = {"active": 0, "peak": 0}
     progress_calls = []
 
-    def fake(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000):
+    def fake(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000, rotate=0.0):
         with lock:
             attempts[tag] = attempts.get(tag, 0) + 1
             attempt = attempts[tag]
@@ -195,7 +195,7 @@ def test_daily_limit_stops_the_whole_product(tmp_path, monkeypatch):
     started = []
     lock = threading.Lock()
 
-    def fake(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000):
+    def fake(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000, rotate=0.0):
         with lock:
             started.append(tag)
         raise refine.DailyLimitReached("上限")

@@ -17,7 +17,7 @@ from urllib.parse import quote, unquote
 
 from PIL import Image
 
-from pipeline import state
+from pipeline import size_chart, state
 from pipeline import staging as staging_mod
 from pipeline.config import Config, UNIFIED_PORT
 from pipeline.proc import no_window
@@ -58,6 +58,11 @@ def reason_stats(store: Store, category: str = "", *, events: int = REASON_EVENT
     return [{"reason": reason, "count": count} for reason, count in counts.most_common(top)]
 
 SELECTION_EVENT = "review_selection"
+# 尺码图两种画幅：暂存文件名与看板标签
+SIZE_PREVIEWS = (
+    ("尺码图_方图.jpg", "尺码图 1:1"),
+    ("尺码图.jpg", "尺码图 3:4"),
+)
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
 THUMB_WIDTH = 600
 VIEW_WIDTH = 1600
@@ -312,6 +317,28 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
             "selectable": False,
         })
 
+    # 尺码图：手写尺码表原图 + 本地渲染的 1:1 / 3:4 成品，不参与版本选择
+    size_names = sorted(Path(n).name for n in size_chart.size_sources(selection))
+    if size_names:
+        originals = [_image(token, "original", source / name) for name in size_names]
+        originals = [ref for ref in originals if ref]
+        size_items = [{
+            "variant": "size",
+            "label": label,
+            "refined": _image(token, "size", vdir / "size" / filename),
+            "layout": None,
+        } for filename, label in SIZE_PREVIEWS]
+        cards.append({
+            "key": "size",
+            "kind": "size",
+            "title": "尺码图",
+            "subtitle": "、".join(size_names),
+            "original": originals[0] if originals else None,
+            "originals": originals,
+            "items": size_items,
+            "selectable": False,
+        })
+
     derived: list[dict] = []
     for variant in cfg.variants:
         label = variant_label(variant)
@@ -370,6 +397,8 @@ def media_path(cfg: Config, task: Task, kind: str, name: str) -> Path | None:
         base = version_dir(cfg, task) / "refined" / "main3x4"
     elif kind == "layout":
         base = version_dir(cfg, task) / "layout"
+    elif kind == "size":
+        base = version_dir(cfg, task) / "size"
     else:
         return None
     return base / base_name

@@ -2,10 +2,13 @@ import json
 import threading
 import time
 import urllib.request
+from dataclasses import replace
 from types import SimpleNamespace
 from urllib.parse import quote
 
+from pipeline import state
 from pipeline.console_server import ConsoleServer
+from pipeline.orchestrator import Orchestrator
 from pipeline.progress import write_progress
 from pipeline.store import Store, Task
 
@@ -116,6 +119,60 @@ def test_retry_requeues_and_marks_immediate_execution(tmp_path):
     assert "requeued" in kinds
     assert "run_now" in kinds
     assert "resume_request" in kinds
+
+
+def test_retry_marks_resume_before_worker_can_pick_task(tmp_path, monkeypatch):
+    """重试的续跑标记必须在状态变 queued 前写好，避免执行器抢先取走导致全量重跑。"""
+    server, staging, db = _make(tmp_path)
+    server.deps = SimpleNamespace(send_text_fn=lambda text: "ok")
+    _set_status(db, "failed")
+    seen = {}
+    original_move = Orchestrator._move
+
+    def racing_move(self, tid, nxt, now, **kwargs):
+        if nxt == state.QUEUED:
+            seen["kinds"] = [e.kind for e in self.store.list_events(tid)]
+        original_move(self, tid, nxt, now, **kwargs)
+        if nxt == state.QUEUED and not seen.get("picked"):
+            seen["picked"] = True
+            # 模拟后台执行器：状态一变成 queued 就立即取走开始处理
+            other = Store(db)
+            try:
+                task = other.get_task(tid)
+                other.upsert_task(replace(task, status=state.REFINING))
+            finally:
+                other.close()
+
+    monkeypatch.setattr(Orchestrator, "_move", racing_move)
+    res = server.retry("t1")
+    assert res["ok"] is True
+    assert {"requeued", "run_now", "resume_request"} <= set(seen["kinds"])
+
+
+def test_start_task_marks_resume_before_queued(tmp_path, monkeypatch):
+    """立即处理 failed 款时同样先写标记再切状态，不给执行器留下无标记的排队窗口。"""
+    from pipeline.orchestrator import Orchestrator as Orch
+
+    server, staging, db = _make(tmp_path)
+    _set_status(db, "failed")
+    store = Store(db)
+    try:
+        cfg = SimpleNamespace(staging_root=staging)
+        orch = Orch(cfg, store, None, rules_fp="x", clock=lambda: 10.0)
+        seen = {}
+        original_move = Orch._move
+
+        def spy_move(self, tid, nxt, now, **kwargs):
+            if nxt == state.QUEUED:
+                seen["kinds"] = [e.kind for e in self.store.list_events(tid)]
+            return original_move(self, tid, nxt, now, **kwargs)
+
+        monkeypatch.setattr(Orch, "_move", spy_move)
+        orch.start_task("t1", 10.0)
+        assert "run_now" in seen["kinds"]
+        assert "resume_request" in seen["kinds"]
+    finally:
+        store.close()
 
 
 def test_run_now_route_decodes_chinese_task_id(tmp_path):

@@ -51,6 +51,9 @@ _DETAIL_PADDING_MAX = 300
 _DETAIL_PADDING_COLOR = "#FFFFFF"
 # 与 segment/_background_color 一致的四角取色比例
 _CORNER_RATIO = 0.08
+# 统一背景前的均匀性判定：四角中位色与边缘环偏差超过该值视为满幅/紧裁面料，不改色
+_BACKGROUND_UNIFORM_TOLERANCE = 16.0
+_BORDER_RATIO = 0.02
 
 
 def pick_background(dominant: tuple[int, int, int], category: str, rule: dict) -> str:
@@ -254,16 +257,49 @@ def _corner_color(rgb: np.ndarray) -> np.ndarray:
     return np.median(corners, axis=0).astype(np.float32)
 
 
+def _uniform_background_color(rgb: np.ndarray) -> np.ndarray | None:
+    """四角与边缘环颜色足够均匀时返回背景中位色；否则返回 None。
+
+    精修细节图常是紧裁图或满幅面料，四角/边缘就是衣服本身；此时不能把
+    「主体外」误当纯色背景整体平移，否则会把整件衣服漂白或做出斑块。
+    """
+    height, width = rgb.shape[:2]
+    bh = max(1, int(height * _CORNER_RATIO))
+    bw = max(1, int(width * _CORNER_RATIO))
+    corners = [rgb[:bh, :bw], rgb[:bh, -bw:], rgb[-bh:, :bw], rgb[-bh:, -bw:]]
+    medians = np.array([
+        np.median(part.reshape(-1, 3), axis=0) for part in corners
+    ], dtype=np.float32)
+    if float(np.ptp(medians, axis=0).max()) > _BACKGROUND_UNIFORM_TOLERANCE:
+        return None
+    reference = np.median(np.concatenate(
+        [part.reshape(-1, 3) for part in corners], axis=0), axis=0
+    ).astype(np.float32)
+    ring = max(1, int(min(height, width) * _BORDER_RATIO))
+    border = np.concatenate([
+        rgb[:ring, :].reshape(-1, 3), rgb[-ring:, :].reshape(-1, 3),
+        rgb[:, :ring].reshape(-1, 3), rgb[:, -ring:].reshape(-1, 3),
+    ], axis=0).astype(np.float32)
+    deviation = np.abs(border - reference).max(axis=1)
+    if float(np.percentile(deviation, 90)) > _BACKGROUND_UNIFORM_TOLERANCE:
+        return None
+    return reference
+
+
 def _unify_background(img: Image.Image, target: tuple[int, int, int]) -> Image.Image:
     """把主体外的背景按当前底色整体平移到目标色，保留主体与阴影层次。
 
-    无主体（满幅面料特写）时原样返回，不误改面料像素。
+    无主体（满幅面料特写）或边缘颜色不均匀（紧裁衣身/面料）时原样返回，
+    不误改面料像素。
     """
     rgb = np.asarray(img.convert("RGB"))
+    current = _uniform_background_color(rgb)
+    if current is None:
+        return img.convert("RGB")
     mask = segment.segment_subject(img)
     if not mask.any():
         return img.convert("RGB")
-    delta = np.array(target, dtype=np.float32) - _corner_color(rgb)
+    delta = np.array(target, dtype=np.float32) - current
     arr = rgb.astype(np.float32)
     background = ~mask
     arr[background] = np.clip(arr[background] + delta, 0.0, 255.0)
@@ -271,11 +307,13 @@ def _unify_background(img: Image.Image, target: tuple[int, int, int]) -> Image.I
 
 
 def render_detail(src: Path, out: Path, bg: str, watermark: dict, rule: dict,
-                  padding: tuple[int, int] = (0, 0)) -> Path:
+                  padding: tuple[int, int] = (0, 0),
+                  unify_background: bool = True) -> Path:
     """源图按主体居中裁 1:1 → 统一背景色 → 上下留纯白边 → 叠水印。
 
     细节图精修产物已是 1200×1200 时不做裁切，只统一背景并叠水印；
     源图不是方形时按主体 bbox 中心取窗口，保证本张要展示的部位不被居中裁掉。
+    unify_background 为假（无背景材质特写）时不改动原图颜色。
     """
     w, h = rule["canvas"]
     pad_top = max(0, int(padding[0]))
@@ -293,8 +331,9 @@ def render_detail(src: Path, out: Path, bg: str, watermark: dict, rule: dict,
     top = (rgb.height - side) // 2
     square = rgb.crop((left, top, left + side, top + side))
     content = ImageOps.fit(square, (w, content_h), Image.Resampling.LANCZOS)
-    bg_rgb = ImageColor.getrgb(bg)
-    content = _unify_background(content, bg_rgb)
+    if unify_background:
+        bg_rgb = ImageColor.getrgb(bg)
+        content = _unify_background(content, bg_rgb)
     # 留白边固定纯白，不随细节图背景色变化
     base = Image.new("RGB", (w, h), ImageColor.getrgb(_DETAIL_PADDING_COLOR))
     base.paste(content, (0, pad_top))
@@ -375,8 +414,10 @@ def render_all(refined: RefineResult, out_dir: Path, category: str, material: st
         for asset in refined.assets:
             if asset.kind != "detail":
                 continue
-            outputs.append(render_detail(asset.path, out_dir / f"{asset.path.stem}.jpg",
-                                         bg, watermark, rule, padding=padding))
+            outputs.append(render_detail(
+                asset.path, out_dir / f"{asset.path.stem}.jpg", bg, watermark, rule,
+                padding=padding,
+                unify_background=bool(getattr(asset, "has_background", True))))
         return outputs
     for index, src in enumerate(refined.detail_jpgs, start=1):
         outputs.append(render_detail(src, out_dir / f"细节图-{index}.jpg", bg,

@@ -134,3 +134,44 @@ def test_render_all_uses_detail_settings_for_all_details(tmp_path):
         assert _close(rgb.getpixel((200, 399)), (255, 255, 255))
         assert _close(rgb.getpixel((40, 200)), (200, 216, 232))
         assert rgb.getpixel((200, 200))[0] > 150 and rgb.getpixel((200, 200))[1] < 120
+
+
+def test_render_detail_keeps_non_uniform_fabric_colors(tmp_path):
+    """紧裁衣身/面料细节图边缘颜色不均匀：不能把主体外误当纯色背景漂白。"""
+    src = Image.new("RGB", (1200, 1200), (150, 176, 216))
+    draw = ImageDraw.Draw(src)
+    # 模拟真实紧裁商品图：四角是衣身/阴影的不同颜色，中间有一条深色折痕
+    draw.rectangle((0, 0, 280, 280), fill=(156, 183, 222))
+    draw.rectangle((920, 0, 1200, 280), fill=(229, 229, 228))
+    draw.rectangle((0, 920, 280, 1200), fill=(146, 172, 212))
+    draw.rectangle((920, 920, 1200, 1200), fill=(143, 169, 208))
+    draw.line((0, 820, 1200, 300), fill=(70, 90, 135), width=90)
+    path = tmp_path / "fabric.jpg"
+    src.save(path, "JPEG", quality=95)
+    before = Image.open(path).convert("RGB").getpixel((200, 620))
+
+    out = layout.render_detail(path, tmp_path / "out.png", "#EFEFEF",
+                               WATERMARK, RULE, padding=(0, 0))
+
+    with Image.open(out) as img:
+        after = img.convert("RGB").getpixel((200, 620))
+    assert _close(after, before, tol=6), (before, after)
+    assert not _close(after, (239, 239, 239), tol=20)
+
+
+def test_render_all_skips_background_unify_for_material_detail(tmp_path):
+    """无背景材质特写（has_background=False）即使四角均匀也不做背景改色。"""
+    from pipeline.refine import RefinedAsset
+
+    src = _detail_source(tmp_path)  # 均匀 #DCDBD5 底 + 红矩形，若统一会被改成 #EFEFEF
+    refined = SimpleNamespace(assets=[
+        RefinedAsset("detail", "iron", src, "mat.jpg", "", 1, has_background=False)])
+    rule = {"canvas": [1200, 1200], "dpi": 72}
+
+    outs = layout.render_all(refined, tmp_path / "out", "top", "", rule,
+                             WATERMARK, detail={"background": "#EFEFEF",
+                                                "padding_top": 0, "padding_bottom": 0})
+
+    with Image.open(outs[0]) as img:
+        rgb = img.convert("RGB")
+        assert _close(rgb.getpixel((40, 600)), (220, 219, 213), tol=6)

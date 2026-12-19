@@ -126,6 +126,7 @@ class RefinedAsset:
     original: str = ""
     color: str = ""
     index: int = 0
+    has_background: bool = True
 
 
 @dataclass
@@ -812,6 +813,7 @@ class _Job:
     run: Callable[[], RefinedAsset]
     color: str = ""
     index: int = 0
+    has_background: bool = True
     asset: RefinedAsset | None = None
     failure: dict | None = None
 
@@ -854,13 +856,16 @@ def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
         detail_bg=detail_bg)
     if feedback:
         prompt += f"\n\n## 上次未通过的原因（请针对性修正）\n{feedback}\n"
+    # 无背景材质特写：先逆时针旋转 45°，让水平折痕变成从左下到右上，再交模型补全细节
+    rotate = 45.0 if variant == "iron" and not has_background else 0.0
     product = seedream.generate(
         original / name, work_dir, prompt, cfg, run_fn,
-        f"detail-{index}-{variant}")
+        f"detail-{index}-{variant}", rotate=rotate)
     with Image.open(product) as img:
         detail = _fit_detail(img.convert("RGB"))
     detail.save(target, "JPEG", quality=95, dpi=(300, 300))
-    return RefinedAsset("detail", variant, target, name, "", index)
+    return RefinedAsset("detail", variant, target, name, "", index,
+                        has_background=has_background)
 
 
 def _job_wash(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
@@ -941,7 +946,8 @@ def _refine_variants(
         """执行单个作业：可复用直接登记成品；异常只记该图失败。"""
         if reuse and job.target.exists() and _usable_image(job.target):
             job.asset = RefinedAsset(job.kind, job.variant, job.target,
-                                     job.name, job.color, job.index)
+                                     job.name, job.color, job.index,
+                                     has_background=job.has_background)
             if count:
                 finish()
             return
@@ -996,7 +1002,7 @@ def _refine_variants(
                           template, feedback, variant, has_background, index, target,
                           detail_bg=detail_bg)
             detail_jobs.append(_Job("detail", "细节图", variant, name, stem, target,
-                                    run, index=index))
+                                    run, index=index, has_background=has_background))
 
     # 水洗标作业：每张原图调用 Seedream 美化，再等比 contain 到白底
     wash_jobs: list[_Job] = []
@@ -1115,7 +1121,8 @@ def _refine_variants(
                 with imaging.open_upright(original / name) as img:
                     detail = _fit_detail(img.convert("RGB"))
                 detail.save(target, "JPEG", quality=95, dpi=(300, 300))
-                assets.append(RefinedAsset("detail", variant, target, name, "", index))
+                assets.append(RefinedAsset("detail", variant, target, name, "", index,
+                                           has_background=has_background))
             except Exception as exc:
                 failures.append({"file": name, "variant": variant,
                                  "reason": f"细节图生成失败：{exc}"})
@@ -1129,11 +1136,13 @@ def _refine_variants(
     have = {(a.kind, a.variant, a.color, a.index) for a in assets}
 
     def add_existing(kind: str, variant: str, path: Path | None, original: str = "",
-                     color: str = "", index: int = 0) -> None:
+                     color: str = "", index: int = 0,
+                     has_background: bool = True) -> None:
         key = (kind, variant, color, index)
         if path is None or key in have or not Path(path).exists():
             return
-        assets.append(RefinedAsset(kind, variant, Path(path), original, color, index))
+        assets.append(RefinedAsset(kind, variant, Path(path), original, color, index,
+                                   has_background=has_background))
         have.add(key)
 
     for group in groups:
@@ -1150,10 +1159,11 @@ def _refine_variants(
         add_existing("white", variant, refined / f"白底图-{variant_label(variant)}.jpg",
                      "", primary)
     for index, name in enumerate(selection.details, start=1):
+        has_background = bool(selection.has_background.get(Path(name).name, True))
         for variant in variants:
             add_existing("detail", variant,
                          refined / f"细节图-{index}-{variant_label(variant)}.jpg",
-                         name, "", index)
+                         name, "", index, has_background=has_background)
     for index, name in enumerate(wash_names, start=1):
         for variant in variants:
             add_existing("wash", variant,

@@ -284,24 +284,36 @@ class Orchestrator:
             count += 1
         return count
 
-    def requeue(self, task_id: str, now: float | None = None) -> None:
-        """人工入口：failed 的款重新排队（同版本，已选图则复用选图结果）。非 failed 时 IllegalTransition。"""
+    def requeue(self, task_id: str, now: float | None = None, *,
+                immediate: bool = False, fresh: bool = False) -> None:
+        """人工入口：failed 的款重新排队（同版本，已选图则复用选图结果）。非 failed 时 IllegalTransition。
+
+        immediate=True 时原子地带上「立即处理」与「继续处理」标记（控制台重试用）：
+        标记先于 queued 状态写入，避免执行器抢先取走导致全量重跑。
+        """
         now = self._now() if now is None else now
         task = self.store.get_task(task_id)
         if task is None or task.status != state.FAILED:
             raise state.IllegalTransition(f"requeue 仅适用于 failed，当前：{task and task.status}")
-        self._move(task_id, state.QUEUED, now)
-        self._event(task_id, "requeued", now, {})
+        if immediate:
+            self.start_task(task_id, now, fresh=fresh)
+        else:
+            self._move(task_id, state.QUEUED, now)
+            self._event(task_id, "requeued", now, {})
         self._text_safe(f"已重新排队：{self._product_name(task_id)}")
 
-    def reopen(self, task_id: str, now: float | None = None) -> None:
+    def reopen(self, task_id: str, now: float | None = None, *,
+               immediate: bool = False, fresh: bool = False) -> None:
         """人工入口：manual_required 或 handed_off 的款重新排队。这是 enqueue 之外回到 queued 的唯一途径。"""
         now = self._now() if now is None else now
         task = self.store.get_task(task_id)
         if task is None or task.status not in (state.MANUAL_REQUIRED, state.HANDED_OFF):
             raise state.IllegalTransition(f"reopen 仅适用于 manual_required/handed_off，当前：{task and task.status}")
-        self._move(task_id, state.QUEUED, now)
-        self._event(task_id, "reopened", now, {})
+        if immediate:
+            self.start_task(task_id, now, fresh=fresh)
+        else:
+            self._move(task_id, state.QUEUED, now)
+            self._event(task_id, "reopened", now, {})
         self._text_safe(f"已重新排队：{self._product_name(task_id)}")
 
     def start_task(self, task_id: str, now: float | None = None,
@@ -311,39 +323,46 @@ class Orchestrator:
         支持 queued/retrying（只加标记）、failed（requeue）、manual/handed_off（reopen）、
         expired（直接回队列）、history 无成品（强制入队）、archived 无成品（重新排队）。
         已完成且有成品的款不允许重跑，避免覆盖已验收成品。
+
+        所有事件标记先于 queued 状态写入：执行器一轮询到 queued 就能读到续跑/立即处理
+        标记，不会出现「已排队但无标记」被当成整款重跑的窗口。
         """
         now = self._now() if now is None else now
         task = self.store.get_task(task_id)
         if task is None:
             raise KeyError("任务不存在")
+        pre_event: tuple[str, dict] | None = None
         if task.status in (state.QUEUED, state.RETRYING):
             pass
         elif task.status == state.FAILED:
-            self._move(task_id, state.QUEUED, now)
-            self._event(task_id, "requeued", now, {})
+            pre_event = ("requeued", {})
         elif task.status in (state.MANUAL_REQUIRED, state.HANDED_OFF):
-            self._move(task_id, state.QUEUED, now)
-            self._event(task_id, "reopened", now, {})
+            pre_event = ("reopened", {})
         elif task.status == state.EXPIRED:
-            self._move(task_id, state.QUEUED, now)
-            self._event(task_id, "reopened", now, {"from": state.EXPIRED})
+            pre_event = ("reopened", {"from": state.EXPIRED})
         elif task.status == state.HISTORY:
-            self._move(task_id, state.QUEUED, now, staging_only=False)
-            self._event(task_id, "force_enqueued", now,
-                        {"version": task.version, "reason": "history"})
+            pre_event = ("force_enqueued",
+                         {"version": task.version, "reason": "history"})
         elif task.status == state.ARCHIVED:
             if task.staging_only or self._has_finals(task):
                 raise ValueError("该款已有成品，不能重新处理")
-            self._move(task_id, state.QUEUED, now)
-            self._event(task_id, "force_enqueued", now,
-                        {"version": task.version, "reason": "archived_without_finals"})
+            pre_event = ("force_enqueued",
+                         {"version": task.version, "reason": "archived_without_finals"})
         else:
             raise ValueError(f"当前状态不能立即处理：{task.status}")
 
+        if pre_event is not None:
+            state.transition(task.status, state.QUEUED)  # 先校验，非法流转不留标记
+            self._event(task_id, pre_event[0], now, pre_event[1])
         payload = json.dumps({"version": task.version}, ensure_ascii=False)
         self.store.append_event(task_id, "run_now", payload, now)
         self.store.append_event(task_id, "fresh_request" if fresh else "resume_request",
                                 payload, now)
+        if task.status not in (state.QUEUED, state.RETRYING):
+            if task.status == state.HISTORY:
+                self._move(task_id, state.QUEUED, now, staging_only=False)
+            else:
+                self._move(task_id, state.QUEUED, now)
         return True
 
     def _has_finals(self, task: Task) -> bool:
@@ -711,16 +730,23 @@ class Orchestrator:
 
     def _rerun_scope(self, tid: str, version: int,
                      selection: Selection) -> tuple[list[str] | None, str | None]:
-        """返回 (只重跑的原图名，反馈文本)；None 表示整款重跑。"""
+        """返回 (只重跑的原图名，反馈文本)；None 表示整款重跑。
+
+        只有尺码图被标为不合格时返回空列表：不重做任何商品图，只重新生成尺码图。
+        """
         valid = {Path(selection.main).name, *(Path(d).name for d in selection.details),
                  *(Path(c.main).name for c in selection.colors),
                  *_purpose_names(selection, "wash_label")}
         pending = self._pending_issues(tid, version)
-        issues = [i for i in pending if i["file"] in valid]
-        if not issues:
+        product_issues = [i for i in pending if i["file"] in valid]
+        size_issues = [i for i in pending if i["file"] == "size"
+                       and "size" not in valid
+                       and bool(size_chart.size_sources(selection))]
+        if not product_issues and not size_issues:
             return None, None
-        names = [i["file"] for i in issues]
-        feedback = "；".join(f"{i['file']}：{i['reason']}" for i in issues)
+        names = [i["file"] for i in product_issues]
+        feedback = ("；".join(f"{i['file']}：{i['reason']}" for i in product_issues)
+                    if product_issues else None)
         return names, feedback
 
     def _delete_refined_products(self, vdir: Path, selection: Selection,
@@ -1150,8 +1176,16 @@ class Orchestrator:
         try:
             selection = self._load_selection(action.task_id, action.version)
             by_key = review_keys(selection)
+            has_size = bool(size_chart.size_sources(selection))
+            size_rejected = False
             issues: list[dict] = []
             for key, reason in rejections.items():
+                if key == "size":
+                    if not has_size:
+                        continue
+                    size_rejected = True
+                    issues.append({"file": "size", "reason": str(reason or "审核不合格")})
+                    continue
                 name = by_key.get(key)
                 if name is None:
                     continue
@@ -1179,6 +1213,9 @@ class Orchestrator:
                     "files": moved,
                 })
             self._preserve_rejected(task, vdir, f"manual-r{action.review_round}")
+            if size_rejected:
+                # 删掉复用标记，下一轮 _run_size 会忽略缓存重新识别并渲染尺码图
+                (vdir / "size" / ".reuse.json").unlink(missing_ok=True)
             self._event(action.task_id, "reject_items", now, {
                 "version": action.version,
                 "round": action.review_round,

@@ -72,6 +72,23 @@ function washSection(list) {
     </section>`).join('');
 }
 
+function sizeSection(list) {
+  if (!list.length) return '';
+  return `<div class="section-title"><h2>尺码图</h2><span>原图 / 尺码图（1:1 与 3:4）；数字或版式不合适可标为不合格重做</span></div>` +
+    list.map(g => {
+      const originals = (g.originals && g.originals.length ? g.originals : [g.original])
+        .map((ref, i) => shot(ref, i ? `原图 ${i + 1}` : '原图')).join('');
+      return `<section class="card" data-key="${esc(g.key)}">
+        <div class="card-head"><h3>${esc(g.title)}</h3><span class="sub">${esc(g.subtitle || '')}</span></div>
+        <div class="grid">${originals}${g.items.map(it => shot(it.refined, it.label)).join('')}</div>
+        <div class="choose">
+          <label class="reject-toggle"><input type="checkbox" class="reject-box"> 本图不合格</label>
+        </div>
+        <div class="reason"><textarea placeholder="写清问题，例如：尺码数字识别错误 / 文字排版重叠 / 尺码表缺列"></textarea></div>
+      </section>`;
+    }).join('');
+}
+
 function render() {
   $('#title').textContent = `${data.product} · ${data.version_label || ('0.' + data.version + '.0')}`;
   $('#meta').textContent = [data.category, data.material,
@@ -92,12 +109,14 @@ function render() {
   const mainGroups = data.groups.filter(g => g.kind === 'main');
   const details = data.groups.filter(g => g.kind === 'detail');
   const washes = data.groups.filter(g => g.kind === 'wash');
+  const sizes = data.groups.filter(g => g.kind === 'size');
   $('#content').innerHTML =
     `<div class="section-title"><h2>主图</h2><span>原图 / 成品图</span></div>` +
     mainGroups.map(groupCard).join('') +
     `<div class="section-title"><h2>细节图</h2><span>原图 / 成品图精修 / 成品图排版</span></div>` +
     details.map(groupCard).join('') +
     washSection(washes) +
+    sizeSection(sizes) +
     derivedSection(data.derived);
   bindCards();
   updateSummary();

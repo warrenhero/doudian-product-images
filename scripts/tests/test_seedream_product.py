@@ -1,7 +1,8 @@
 from pathlib import Path
 from types import SimpleNamespace
 
-from PIL import Image
+import numpy as np
+from PIL import Image, ImageDraw
 
 from pipeline import seedream
 from pipeline.doubao import RunResult
@@ -65,3 +66,64 @@ def test_generate_reference_image_is_upright(tmp_path):
                       "prompt", SimpleNamespace(), run_fn, "t")
 
     assert seen["size"] == (200, 300)
+
+
+def test_generate_rotates_material_reference_to_lower_left_upper_right(tmp_path):
+    """材质参考图旋转 +45° 后，水平折痕变成左低右高（左下到右上），且无旋转黑角。"""
+    src = Image.new("RGB", (800, 800), (220, 220, 220))
+    ImageDraw.Draw(src).rectangle((100, 370, 699, 429), fill=(40, 40, 40))
+    src.save(tmp_path / "src.jpg", "JPEG", quality=95)
+
+    seen: dict[str, object] = {}
+
+    def run_fn(work, _prompt, _cfg):
+        with Image.open(Path(work) / "in" / "参考图.jpg") as ref:
+            arr = np.asarray(ref.convert("RGB"))
+            seen["size"] = ref.size
+            dark = arr.mean(axis=2) < 110
+            ys, xs = np.nonzero(dark)
+            seen["left_y"] = float(ys[xs < ref.width * 0.35].mean())
+            seen["right_y"] = float(ys[xs > ref.width * 0.65].mean())
+            seen["corners"] = [arr[0, 0], arr[0, -1], arr[-1, 0], arr[-1, -1]]
+        out = Path(work) / "out"
+        out.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (800, 800), (210, 215, 220)).save(out / "result.jpg")
+        return RunResult(ok=True, products=sorted(out.iterdir()),
+                         error=None, elapsed_s=0.0, attempts=1)
+
+    seedream.generate(tmp_path / "src.jpg", tmp_path / "work",
+                      "prompt", SimpleNamespace(), run_fn, "t", rotate=45.0)
+
+    width, height = seen["size"]
+    assert width == height and 540 <= width <= 570  # 内接正方形，避开旋转空白
+    # 图像 y 轴向下：左侧中心 y 更大（更低），右侧更小（更高）
+    assert seen["left_y"] > seen["right_y"] + 10
+    assert all(int(pixel.min()) > 150 for pixel in seen["corners"])
+
+
+def test_generate_without_rotate_keeps_original_orientation(tmp_path):
+    """未传 rotate（带背景的普通细节图）不改参考图方向与比例。"""
+    src = Image.new("RGB", (800, 600), (220, 220, 220))
+    ImageDraw.Draw(src).rectangle((0, 270, 799, 329), fill=(40, 40, 40))
+    src.save(tmp_path / "src.jpg", "JPEG", quality=95)
+    seen: dict[str, object] = {}
+
+    def run_fn(work, _prompt, _cfg):
+        with Image.open(Path(work) / "in" / "参考图.jpg") as ref:
+            arr = np.asarray(ref.convert("RGB"))
+            seen["size"] = ref.size
+            dark = arr.mean(axis=2) < 110
+            ys, xs = np.nonzero(dark)
+            seen["left_y"] = float(ys[xs < ref.width * 0.25].mean())
+            seen["right_y"] = float(ys[xs > ref.width * 0.75].mean())
+        out = Path(work) / "out"
+        out.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (800, 600), (210, 215, 220)).save(out / "result.jpg")
+        return RunResult(ok=True, products=sorted(out.iterdir()),
+                         error=None, elapsed_s=0.0, attempts=1)
+
+    seedream.generate(tmp_path / "src.jpg", tmp_path / "work",
+                      "prompt", SimpleNamespace(), run_fn, "t")
+
+    assert seen["size"] == (800, 600)
+    assert abs(seen["left_y"] - seen["right_y"]) < 5

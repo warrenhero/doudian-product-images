@@ -63,26 +63,41 @@ def test_faith_and_iron_prompts_do_not_mix():
 
 
 def test_detail_prompt_preserves_intentional_material_folds():
-    """材质细节特写以原图为准，保留为展示材质人工特意做的折痕；主图不适用。"""
-    iron = _build("detail", "细节图")
-    assert "先看参考原图" in iron
-    assert "人工特意做的折痕" in iron
-    assert "不要熨平" in iron
-    assert "只保留最突出的一两处自然褶皱" not in iron
-    assert "背景、画面边缘和不重要的角落做平整、柔化处理" in iron
+    """材质细节特写以原图为准，保留为展示材质人工特意做的折痕；主图/带背景细节不适用。"""
+    material = _build("detail", "细节图", background=False)
+    assert "先看参考原图" in material
+    assert "人工特意做的折痕" in material
+    assert "不要熨平" in material
+    assert "只保留最突出的一两处自然褶皱" not in material
+    assert "不要再次旋转" in material
+    background = _build("detail", "细节图", background=True)
+    assert "背景、画面边缘和不重要的角落做平整、柔化处理" in background
+    assert "人工特意做的折痕" not in background
     assert "褶皱只留最突出的" not in _build("main", "主图")
     assert "人工特意做的折痕" not in _build("main", "主图")
 
 
 def test_detail_prompt_fold_direction_and_quality():
-    """材质图主折痕斜对角 45°（左下到右上）、居中完整清晰顺畅、质感与光影要求。"""
-    iron = _build("detail", "细节图")
-    for text in ("斜对角 45 度", "从左下到右上", "主折痕完整、清晰、顺畅、居中",
-                 "真实质感、配色高级、光影通透"):
+    """无背景材质图主折痕斜对角 45°（左下到右上）、居中完整清晰顺畅、质感与光影要求。"""
+    iron = _build("detail", "细节图", background=False)
+    for text in ("斜对角 45 度", "从左下到右上",
+                 "主折痕完整、清晰、顺畅、居中", "真实质感、配色高级、光影通透"):
         assert text in iron, text
+    background = _build("detail", "细节图", background=True)
+    assert "斜对角 45 度" not in background
+    assert "从左下到右上" not in background
     main = _build("main", "主图")
     assert "斜对角 45 度" not in main
     assert "主折痕完整" not in main
+
+
+def test_material_detail_iron_does_not_ask_to_iron_out_the_fold():
+    """材质特写的折痕是人工特意做的，不能再下达「明显褶皱必须熨平」的冲突指令。"""
+    material = _build("detail", "细节图", background=False)
+    assert "明显的褶皱、压痕必须熨平" not in material
+    assert "不要整烫、熨平或抹平" in material
+    background = _build("detail", "细节图", background=True)
+    assert "明显的褶皱、压痕必须熨平" in background
 
 
 def test_detail_background_defaults_to_efefef_and_respects_config():
@@ -161,7 +176,8 @@ def test_detail_job_passes_configured_background(tmp_path, monkeypatch):
         encoding="utf-8")
     seen: list[str] = []
 
-    def fake_generate(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000):
+    def fake_generate(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000,
+                      rotate=0.0):
         seen.append(prompt)
         path = tmp_path / "seedream" / tag / "out" / "product.png"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -180,3 +196,46 @@ def test_detail_job_passes_configured_background(tmp_path, monkeypatch):
         variants=("iron",), prompts_root=prompts, detail_bg="#112233")
 
     assert seen and "#112233" in seen[0] and "17,34,51" in seen[0]
+
+
+def test_material_detail_job_rotates_reference_and_scopes_fold_prompt(tmp_path, monkeypatch):
+    """无背景材质图（iron）先旋转 45° 再送 Seedream；带背景细节不旋转也不提 45° 折痕。"""
+    from pipeline import refine
+    from pipeline.select import Selection
+
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    (prompts / "seedream.md").write_text(
+        "{{part}}\n{{background}}\n{{iron}}\n{{detail}}\n"
+        "<!-- wash:begin -->\n<!-- wash:end -->",
+        encoding="utf-8")
+    seen: dict[str, tuple[float, str]] = {}
+
+    def fake_generate(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000,
+                      rotate=0.0):
+        seen[tag] = (rotate, prompt)
+        path = tmp_path / "seedream" / tag / "out" / "product.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        from PIL import Image
+        Image.new("RGB", (64, 64), (180, 180, 180)).save(path)
+        return path
+
+    monkeypatch.setattr(refine, "DETAIL_SIZE", (64, 64))
+    monkeypatch.setattr(refine.seedream, "generate", fake_generate)
+    cfg = SimpleNamespace(work_max_edge=2000, parallel_tasks=1)
+    selection = Selection(
+        main="", details=["mat.jpg", "bg.jpg"],
+        has_background={"mat.jpg": False, "bg.jpg": True})
+
+    refine.refine_product(
+        tmp_path, selection, tmp_path / "work", cfg, {}, run_fn=lambda *_a, **_k: None,
+        variants=("iron",), prompts_root=prompts, detail_bg="#112233")
+
+    material_rotate, material_prompt = seen["detail-1-iron"]
+    background_rotate, background_prompt = seen["detail-2-iron"]
+    assert material_rotate == 45.0
+    assert "斜对角 45 度" in material_prompt
+    assert "从左下到右上" in material_prompt
+    assert "参考图已预先旋转" in material_prompt
+    assert background_rotate == 0.0
+    assert "斜对角 45 度" not in background_prompt

@@ -9,7 +9,7 @@
 
 设计文档：`docs/superpowers/specs/2026-12-01-商品图自动处理链路-design.md`
 
-日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.3.md`。
+日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.4.md`。
 
 ## 目录约定（单品）
 
@@ -159,9 +159,9 @@
 ```
 SKILL.md                   技能入口
 README.md                  本文件（技术细节）
-抖店商品图自动处理-使用说明-v1.6.3.md   使用手册
+抖店商品图自动处理-使用说明-v1.6.4.md   使用手册
 交付清单.md                 交给客户/管理员时的打包与装机清单
-VERSION                    当前版本号（1.6.3，发布 tag 为 vX.Y.Z）
+VERSION                    当前版本号（1.6.4，发布 tag 为 vX.Y.Z）
 .github/workflows/release.yml  推送 v*.*.* tag 时自动测试、构建并发布 GitHub Release
 app.bat                   统一命令行入口（转发到 scripts/app.py，按需定位 Python）
 安装.bat                   一键安装（依赖 + 工作区 + 计划任务；转发 app.bat install）
@@ -329,7 +329,7 @@ python scripts/run_once.py --open-console
 `work_api.py update` 只允许 supervisor 托管模式（通过 `app.py start` / `启动控制台.bat` /
 开机自启运行）；直接调试启动 `console.py` 时先 `stop` 再 `start --no-open` 后重试。
 完整自然语言映射见 `SKILL.md`「用户常用口令」，面向最终用户的通俗版本见
-`抖店商品图自动处理-使用说明-v1.6.3.md`。
+`抖店商品图自动处理-使用说明-v1.6.4.md`。
 
 ## 交付与安装
 
@@ -373,7 +373,7 @@ lark-cli 首次使用要先 `lark-cli config init --new`（输出授权链接）
 
 ## 远程更新
 
-- 版本号在根目录 `VERSION`（当前 `1.6.3`）；`scripts/pipeline/updater.py` 的
+- 版本号在根目录 `VERSION`（当前 `1.6.4`）；`scripts/pipeline/updater.py` 的
   `GITHUB_REPO` 已配置为公开仓库 `warrenhero/doudian-product-images`，也可在工作区 `config.yaml`
   的 `update.repo` 填写其他仓库（优先于代码常量）。仓库未配置或仍是占位 `OWNER/REPO` 时控制台检查更新会直接提示「未配置更新仓库」。
 - 控制台「系统设置 → 版本与更新」和页面右上角显示 GitHub 仓库链接（`update.repo` 可覆盖），
@@ -505,6 +505,18 @@ python scripts/run_once.py --max-tasks 1
 ```
 
 ## 版本变更记录
+
+### v1.6.4（2026-12-19）
+
+- 修复抖音排版成图颜色失真：细节图背景统一前增加四角中位色与边缘环均匀性校验，紧裁衣身/满幅面料
+  不再被误当纯色背景整体平移；无背景材质特写跳过背景统一，保留精修原图颜色。
+- 材质图折痕方向校正：无背景材质特写先逆时针旋转 45° 并裁中心内接正方形再交 Seedream 补全细节；
+  45° 折痕要求限定到无背景材质图，同步移除材质特写的「明显褶皱必须熨平」冲突文案。
+- 尺码图加入逐图审核看板：展示尺码表原图与 1:1 / 3:4 两张尺码图，支持标为不合格并填写原因；
+  打回后移出已归档尺码图并清复用标记，只重做尺码图，不重跑主图/细节图也不清空已有精修产物。
+- 修复控制台重试的断点续跑竞态：`requeue`/`reopen` 与 `start_task` 先写入 `run_now`、`resume_request`
+  等标记再切到 queued，避免执行器抢先取任务时缺少续跑标记导致重新生图。
+- 新增排版颜色失真、材质图旋转与提示词、尺码图看板/局部重做、重试续跑标记等回归测试。
 
 ### v1.6.3（2026-12-19）
 

@@ -619,12 +619,12 @@ class ConsoleServer(ReviewRoutesMixin):
                 raise ValueError(f"当前状态不能重试：{STATUS_LABELS.get(task.status, task.status)}")
             orch = self._orchestrator(store)
             now = self.clock()
+            # 控制台点「重试」期待立刻处理且保留已生成的图：重排与续跑标记必须一次完成，
+            # 不能先 requeue 再 start_task，否则执行器可能在两步之间抢先取走任务。
             if task.status == state.FAILED:
-                orch.requeue(task_id, now)
+                orch.requeue(task_id, now, immediate=True)
             else:
-                orch.reopen(task_id, now)
-            # 控制台点「重试」期待立刻处理：补一条立即处理标记并确保执行器在跑
-            orch.start_task(task_id, now)
+                orch.reopen(task_id, now, immediate=True)
         finally:
             store.close()
         return {"ok": True, **self._ensure_service()}

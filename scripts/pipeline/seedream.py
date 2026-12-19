@@ -4,6 +4,7 @@
 调色、落规格、软键等后处理由 refine 完成。
 """
 
+import math
 import shutil
 from pathlib import Path
 from typing import Callable
@@ -135,6 +136,11 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
         if iron else
         "保持参考图原样：不熨平褶皱、不调整对称、不修腰线；只允许去掉背景杂物（如适用）。"
     )
+    if kind == "detail" and not has_background and iron:
+        # 材质特写不走通用熨烫文案：它的折痕是人工为展示材质特意做的，必须保留
+        iron_text = ("材质特写以参考图为准：不要整烫、熨平或抹平参考图中为展示材质人工做的折痕"
+                     "与造型褶皱；只整理无关碎褶、线头与杂乱阴影，保持面料颜色、纹理、材质"
+                     "与折痕形态和参考图一致。")
     # 细节图（尤其材质特写）：先保材质纹理与部件数量不变，再做折痕/背景整理；主图/水洗标不追加
     detail_text = ""
     if kind == "detail":
@@ -150,16 +156,26 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
         )
         background = ("背景、画面边缘和不重要的角落做平整、柔化处理，"
                       "不留杂乱褶皱、阴影、线头与杂物，整体干净整洁。")
-        detail_text = (fidelity +
-            "- 折痕先看参考原图：保留原图中为展示材质细节人工特意做的折痕/造型褶皱，"
-            "不要熨平、弱化或删除，也不要额外新增原图没有的褶皱与碎褶；"
-            "折痕走向为斜对角 45 度（从左下到右上），"
-            "主折痕完整、清晰、顺畅、居中，真实质感、配色高级、光影通透。\n"
-            f"- {background}"
-            if iron else
-            fidelity +
-            f"- 背景与边角平整：{background}衣物本身的褶皱保持参考图原样，不额外熨平。"
-        )
+        if iron and not has_background:
+            detail_text = (fidelity +
+                "- 材质特写专项：参考图已预先旋转到目标角度，请保持当前朝向与构图，"
+                "不要再次旋转、镜像或反向转回。\n"
+                "- 折痕先看参考原图：保留原图中为展示材质细节人工特意做的折痕/造型褶皱"
+                "（最多保留最突出的一两处），不要熨平、弱化或删除，也不要额外新增原图没有的"
+                "褶皱与碎褶；主折痕走向为斜对角 45 度（从左下到右上），"
+                "主折痕完整、清晰、顺畅、居中，真实质感、配色高级、光影通透。\n"
+                "- 参考图旋转与裁切后缺失的四角/边缘按现有面料纹理、颜色与走向自然补全，"
+                "不改变面料材质、织纹与颜色。\n"
+            )
+        elif iron:
+            detail_text = (fidelity +
+                "- 折痕先看参考原图：衣物本身的褶皱保持参考图原样，不额外熨平或新增褶皱；"
+                f"{background}真实质感、配色高级、光影通透。\n"
+            )
+        else:
+            detail_text = (fidelity +
+                f"- 背景与边角平整：{background}衣物本身的褶皱保持参考图原样，不额外熨平。"
+            )
     main_text = _MAIN_GUIDANCE if kind == "main" else ""
     rendered = (_without_wash(template)
                 .replace("{{part}}", part)
@@ -176,9 +192,29 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
     return rendered
 
 
+def _rotate_reference(img: Image.Image, degrees: float) -> Image.Image:
+    """按指定角度旋转参考图；非直角旋转裁中心内接正方形，避开四角空白。
+
+    当前仅材质特写使用 45°（逆时针）：水平折痕旋转后变成从左下到右上的斜线。
+    """
+    rotated = img.rotate(degrees, expand=True, resample=Image.Resampling.BICUBIC)
+    if degrees % 90 == 0:
+        return rotated
+    # 45° 时内接正方形边长上界为 min(w, h) / √2；留 4px 余量避免插值采到旋转外空白
+    side = max(1, int(min(img.width, img.height) / math.sqrt(2)) - 4)
+    side = min(side, rotated.width, rotated.height)
+    left = (rotated.width - side) // 2
+    top = (rotated.height - side) // 2
+    return rotated.crop((left, top, left + side, top + side))
+
+
 def generate(original: Path, work_dir: Path, prompt: str, cfg: DoubaoConfig,
-             run_fn: RunFn, tag: str, max_edge: int = 4000) -> Path:
-    """生成一张成品并返回路径；失败抛 RuntimeError。"""
+             run_fn: RunFn, tag: str, max_edge: int = 4000,
+             rotate: float = 0.0) -> Path:
+    """生成一张成品并返回路径；失败抛 RuntimeError。
+
+    rotate 非 0 时先把参考图旋转并裁成方形再交给模型（材质特写校正折痕走向）。
+    """
     work = Path(work_dir) / "seedream" / tag
     in_dir, out_dir = work / "in", work / "out"
     for path in (in_dir, out_dir):
@@ -187,6 +223,8 @@ def generate(original: Path, work_dir: Path, prompt: str, cfg: DoubaoConfig,
         path.mkdir(parents=True)
     with imaging.open_upright(original) as img:
         img = img.convert("RGB")
+        if rotate:
+            img = _rotate_reference(img, float(rotate))
         img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
         img.save(in_dir / "参考图.jpg", "JPEG", quality=95)
     result = run_fn(work, prompt, cfg)
