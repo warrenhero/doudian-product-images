@@ -70,6 +70,29 @@ def test_old_workspace_without_baseline_is_diverged(tmp_path):
         prompts.merge_official(root, "seedream.md", src)
 
 
+def test_ensure_prompts_auto_updates_untouched_official_template(tmp_path):
+    src = _src(tmp_path)
+    root = _root_with_official(tmp_path, src)
+    (src / "seedream.md").write_text("a\nb\nc2\n", encoding="utf-8")
+
+    changed = prompts.ensure_prompts(root, src)
+
+    assert "seedream.md" in changed
+    assert (root / "seedream.md").read_text(encoding="utf-8") == "a\nb\nc2\n"
+    items = {i["name"]: i for i in prompts.template_status(root, src)}
+    assert items["seedream.md"]["state"] == "same"
+
+
+def test_ensure_prompts_keeps_modified_template_when_official_changes(tmp_path):
+    src = _src(tmp_path)
+    root = _root_with_official(tmp_path, src)
+    (root / "seedream.md").write_text("本地修改\n", encoding="utf-8")
+    (src / "seedream.md").write_text("a\nb\nc2\n", encoding="utf-8")
+
+    assert prompts.ensure_prompts(root, src) == []
+    assert (root / "seedream.md").read_text(encoding="utf-8") == "本地修改\n"
+
+
 def test_three_way_merge_keeps_both_when_not_overlapping():
     merged, conflicts = prompts.three_way_merge(
         "a\nb\nc\nd\n", "A\nb\nc\nd\n", "a\nb\nc\nD\n")

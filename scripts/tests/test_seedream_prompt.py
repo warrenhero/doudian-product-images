@@ -24,8 +24,12 @@ def test_prompt_does_not_demand_4k_output():
 
 
 def test_canvas_guidance_matches_part():
-    assert "1200×1200" in _build("main", "主图", iron=True)
-    assert "1200×1200" in _build("detail", "细节图")
+    assert "1200×1200" in _build("main", "主图")
+    detail = _build("detail", "细节图")
+    assert "1:1" in detail and "3:4" in detail
+    assert "目标像素尺寸由流水线脚本按比例等比缩放" in detail
+    assert "不要为了凑像素数重跑" in detail
+    assert "1200×1200" not in detail and "900×1200" not in detail
     assert "1200×1200" in _build("wash", "水洗标")
     for kind, part in (("main", "主图"), ("detail", "细节图"), ("wash", "水洗标")):
         prompt = _build(kind, part)

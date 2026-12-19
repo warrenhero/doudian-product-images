@@ -367,8 +367,8 @@ def _final_items(selection, variants: tuple[str, ...],
         label = label_of[pick(key)]
         items.append((key, "layout", f"细节图-{index}-{label}.jpg",
                       f"细节图/{index:02d}_细节图.jpg"))
-        # 3:4 由 Seedream 同一轮基于提示词生成（900×1200，保留主体完整构图），
-        # 代码只校验比例与像素数；与 细节图/ 同名同序
+        # 3:4 由 Seedream 同一轮基于提示词生成（保留主体完整构图），
+        # 代码校验比例后缩放至 900×1200；与 细节图/ 同名同序
         items.append((key, "detail3x4", f"细节图-{index}-{label}.jpg",
                       f"细节图3x4/{index:02d}_细节图.jpg"))
 

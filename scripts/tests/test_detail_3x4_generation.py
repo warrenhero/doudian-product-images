@@ -1,4 +1,4 @@
-"""细节图 3:4：由 Seedream 同次按提示词生成 1:1 与 3:4，代码只校验比例/像素并直接暂存归档。"""
+"""细节图 3:4：由 Seedream 同次按提示词生成 1:1 与 3:4，代码校验比例并缩放落目标像素。"""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -118,8 +118,37 @@ def test_refine_detail_outputs_both_ratios_without_cropping(tmp_path, monkeypatc
     assert "1:1" in seen_prompt[0] and "3:4" in seen_prompt[0]
 
 
-@pytest.mark.parametrize("sizes", [((32, 32), (30, 40)), ((40, 40), (40, 40))])
-def test_refine_detail_rejects_wrong_ratio_or_pixels(tmp_path, monkeypatch, sizes):
+def test_refine_detail_resizes_matching_ratios_to_target_pixels(tmp_path, monkeypatch):
+    src = tmp_path / "d.jpg"
+    Image.new("RGB", (40, 40), (220, 220, 220)).save(src)
+
+    def fake_pair(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000,
+                  rotate=0.0):
+        base = Path(work_dir) / "seedream" / tag / "out"
+        base.mkdir(parents=True, exist_ok=True)
+        sp, tp = base / "square.jpg", base / "tall.jpg"
+        Image.new("RGB", (32, 32), (239, 239, 239)).save(sp, "JPEG")
+        Image.new("RGB", (24, 32), (239, 239, 239)).save(tp, "JPEG")
+        return sp, tp
+
+    monkeypatch.setattr(refine, "DETAIL_SIZE", (40, 40))
+    monkeypatch.setattr(refine, "DETAIL_3X4_SIZE", (30, 40))
+    monkeypatch.setattr(refine, "_anchor_color", lambda img, *a, **k: img)
+    monkeypatch.setattr(refine.seedream, "generate_detail_pair", fake_pair)
+    cfg = SimpleNamespace(work_max_edge=2000, parallel_tasks=1)
+    selection = Selection(main="", details=["d.jpg"], has_background={"d.jpg": True})
+
+    result = refine_product(
+        tmp_path, selection, tmp_path / "work", cfg, {}, run_fn=lambda *_a, **_k: None,
+        variants=("iron",), prompts_root=_prompts(tmp_path), detail_bg="#EFEFEF")
+
+    assert result.failures == []
+    sizes = {a.kind: Image.open(a.path).size for a in result.assets}
+    assert sizes == {"detail": (40, 40), "detail3x4": (30, 40)}
+
+
+@pytest.mark.parametrize("sizes", [((40, 40), (40, 40)), ((40, 30), (30, 40))])
+def test_refine_detail_rejects_wrong_ratio(tmp_path, monkeypatch, sizes):
     src = tmp_path / "d.jpg"
     Image.new("RGB", (40, 40), (220, 220, 220)).save(src)
     square_size, tall_size = sizes
@@ -146,7 +175,19 @@ def test_refine_detail_rejects_wrong_ratio_or_pixels(tmp_path, monkeypatch, size
 
     assert result.assets == []
     assert result.failures
-    assert "比例/像素不符" in result.failures[0]["reason"]
+    assert "比例不符" in result.failures[0]["reason"]
+
+
+def test_seedream_default_pixels_resized_to_1200_and_900x1200(tmp_path):
+    """Seedream 原生输出 1536×1536 / 1330×1773：比例达标，由代码规格化为目标像素。"""
+    square = _jpeg(tmp_path / "square.jpg", (1536, 1536))
+    tall = _jpeg(tmp_path / "tall.jpg", (1330, 1773))
+
+    detail = refine._require_detail_image(square, refine.DETAIL_SIZE, "1:1")
+    detail_3x4 = refine._require_detail_image(tall, refine.DETAIL_3X4_SIZE, "3:4")
+
+    assert detail.size == (1200, 1200)
+    assert detail_3x4.size == (900, 1200)
 
 
 def test_verify_detail_3x4_only_checks_ratio_and_pixels(tmp_path):

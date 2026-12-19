@@ -1,5 +1,6 @@
 """失败自动重试：有上限、有退避、可熔断，且识别代码类不可重试错误。"""
 
+import json
 from datetime import time as TimeOfDay
 from types import SimpleNamespace
 
@@ -243,3 +244,32 @@ def test_retry_scope_only_reruns_failed_images(tmp_path):
     names, feedback = orch._rerun_scope("t1", 1, selection)
     assert names == ["detail-1.jpg"]
     assert "构图" in feedback
+
+
+def test_rerun_scope_drops_legacy_pixel_mismatch_feedback(tmp_path):
+    """旧版像素数精确校验的失败原因不能回灌给 Seedream，避免模型为凑像素反复自检重跑。"""
+    orch, store, _texts = _orch(tmp_path)
+    now = NIGHT
+    _task(store, "t1", status=state.QUEUED, at=now)
+    legacy = ("细节图生成失败：细节图 1:1 成品比例/像素不符：1536×1536"
+              "（比例 1.000，要求 1200×1200，比例 1.000）")
+    store.append_event("t1", "blocked", json.dumps({
+        "version": 1, "issues": [
+            {"file": "detail-1.jpg", "reason": legacy},
+            {"file": "detail-2.jpg", "reason": "颜色偏黄"},
+        ]}, ensure_ascii=False), now)
+    selection = Selection("main.jpg", ["detail-1.jpg", "detail-2.jpg"],
+                          category="shirt")
+
+    names, feedback = orch._rerun_scope("t1", 1, selection)
+
+    assert names == ["detail-1.jpg", "detail-2.jpg"]
+    assert feedback == "detail-2.jpg：颜色偏黄"
+
+    store.append_event("t1", "blocked", json.dumps({
+        "version": 1, "issues": [{"file": "detail-1.jpg", "reason": legacy}],
+    }, ensure_ascii=False), now + 1)
+    names, feedback = orch._rerun_scope("t1", 1, selection)
+
+    assert names == ["detail-1.jpg"]
+    assert feedback is None

@@ -30,6 +30,7 @@ MAIN_CANVAS = (1200, 1200)
 TIE_CANVAS = (1200, 1200)
 DETAIL_SIZE = (1200, 1200)
 DETAIL_3X4_SIZE = (900, 1200)
+_DETAIL_RATIO_TOLERANCE = 0.01
 COMPOSE_HEIGHT = (0.75, 0.80)
 
 # 水洗标成品：1:1 白底画布与四周留白（竖向标签也不能被裁掉）
@@ -831,19 +832,26 @@ def _detail_3x4_target(target: Path) -> Path:
 
 
 def _require_detail_image(path: Path, expected: tuple[int, int], label: str) -> Image.Image:
-    """只校验模型成品的比例与像素数，不裁切、不缩放、不拉伸。"""
+    """校验模型成品的画幅比例，再由规则代码按流水线取景/缩放落到目标像素。
+
+    模型默认输出原生分辨率（1:1 为 1536×1536、3:4 为 1330×1773），比例达标后
+    直接由代码处理像素规格，不因像素数不符要求模型重跑；比例偏差超 1% 才失败。
+    """
     try:
         with Image.open(path) as img:
             width, height = img.size
-            if (width, height) != expected:
-                ratio = width / height if height else 0.0
-                want_ratio = expected[0] / expected[1] if expected[1] else 0.0
+            ratio = width / height if height else 0.0
+            expected_w, expected_h = expected
+            want_ratio = expected_w / expected_h if expected_h else 0.0
+            if width <= 0 or height <= 0 or abs(ratio - want_ratio) > _DETAIL_RATIO_TOLERANCE:
                 raise RuntimeError(
-                    f"细节图 {label} 成品比例/像素不符：{width}×{height}"
-                    f"（比例 {ratio:.3f}，要求 {expected[0]}×{expected[1]}，"
-                    f"比例 {want_ratio:.3f}）"
+                    f"细节图 {label} 成品比例不符：{width}×{height}"
+                    f"（比例 {ratio:.3f}，要求 {want_ratio:.3f}）"
                 )
-            return img.convert("RGB")
+            rgb = img.convert("RGB")
+            if rgb.size != expected:
+                rgb = _fit_detail_to(rgb, expected)
+            return rgb
     except RuntimeError:
         raise
     except Exception as exc:
@@ -1161,7 +1169,7 @@ def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
                 has_background: bool, index: int, target: Path,
                 detail_bg: str = "#EFEFEF",
                 tone: dict | None = None) -> list[RefinedAsset]:
-    """细节图作业：预取景参考图 → 一次 Seedream 同出 1:1 与 3:4 → 校验比例/像素 → 锚定落盘。"""
+    """细节图作业：预取景参考图 → 一次 Seedream 同出 1:1 与 3:4 → 校验比例并缩放落规格 → 锚定落盘。"""
     prompt = seedream.build_prompt(
         template, part="细节图", kind="detail",
         has_background=has_background, iron=variant == "iron",
@@ -1179,7 +1187,7 @@ def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
             has_background=has_background, detail_bg=detail_bg)
     square_product, tall_product = seedream.generate_detail_pair(
         reference, work_dir, prompt, cfg, run_fn, tag, rotate=rotate)
-    # 两张成品由模型按画幅直接生成：代码只校验比例与像素数，不做裁切、缩放或拉伸
+    # 模型只负责按画幅构图：代码校验比例后等比缩放到目标像素，不裁切主体，也不因像素数重跑模型
     detail = _require_detail_image(square_product, DETAIL_SIZE, "1:1")
     tall = _require_detail_image(tall_product, DETAIL_3X4_SIZE, "3:4")
     # 带背景细节图用未补边的原图做颜色锚定参考：补边参考图四角是合成背景色，

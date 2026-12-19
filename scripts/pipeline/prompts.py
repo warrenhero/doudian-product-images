@@ -79,7 +79,11 @@ def categories(root: Path) -> list[dict]:
 
 
 def ensure_prompts(root: Path, source: Path | None = None) -> list[str]:
-    """把默认模板里缺失的提示词补进工作区；已存在的文件不覆盖。返回新增的相对路径。"""
+    """把默认模板里缺失的提示词补进工作区，并同步未改动过的官方模板。
+
+    已存在且本地改过的文件不覆盖；本地内容仍等于官方基线的模板自动升级到当前官方版，
+    避免旧提示词里的过期要求继续进入豆包。返回新增或自动更新的相对路径。
+    """
     root = Path(root)
     source = Path(source or DEFAULT_ROOT)
     if not source.is_dir():
@@ -94,6 +98,26 @@ def ensure_prompts(root: Path, source: Path | None = None) -> list[str]:
         shutil.copy2(path, target)
         copied.append(rel.as_posix())
     _record_baselines(root, source)
+    meta = _read_meta(root)
+    entries = meta.get("files") or {}
+    for name in _official_files(source):
+        entry = entries.get(name)
+        if not isinstance(entry, dict) or not entry.get("baseline_hash"):
+            continue
+        local = root / name
+        if not local.is_file():
+            continue
+        official_text = (source / name).read_text(encoding="utf-8")
+        official_hash = _sha(official_text)
+        if (entry["baseline_hash"] == _sha(local.read_text(encoding="utf-8"))
+                and entry["baseline_hash"] != official_hash):
+            snapshot(root, label=f"自动更新官方模板 {name}")
+            tmp = local.with_name("." + local.name + ".tmp")
+            tmp.write_text(official_text, encoding="utf-8", newline="\n")
+            tmp.replace(local)
+            os.utime(local, None)
+            _set_baseline(root, name, official_text)
+            copied.append(name)
     return copied
 
 
