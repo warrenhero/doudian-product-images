@@ -58,6 +58,7 @@ _CN_NAMES = {
     "ab": "中性色偏",
     "delta_e": "色差",
     "exposure": "整体亮度",
+    "visual": "视觉自检",
 }
 
 
@@ -580,6 +581,16 @@ def verify_detail(product: Path, original: Path, rules: dict) -> Verdict:
         _parts_result(product_mask, original_mask),
     ]
     return _verdict(results)
+
+
+def with_visual_failure(verdict: Verdict, reason: str) -> Verdict:
+    """把豆包视觉自检发现的问题并入验收结论；不通过时排在 failed 首位。"""
+    reason = str(reason or "").strip()
+    if not reason:
+        return verdict
+    metric = MetricResult("visual", 0.0, False, reason)
+    failed = ["visual"] + [name for name in verdict.failed if name != "visual"]
+    return Verdict(False, [metric, *verdict.results], failed, verdict.skipped)
 
 
 def summarize(verdicts: list[Verdict]) -> str:

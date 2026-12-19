@@ -97,6 +97,17 @@ def test_repo_batch_files_are_ascii_with_crlf():
         assert b"\n" not in data.replace(b"\r\n", b""), path.name
 
 
+def test_build_release_allows_output_dir_above_repo(tmp_path):
+    root = _make_root(tmp_path)
+    (root / "dist").mkdir()
+    (root / "dist" / "old.zip").write_bytes(b"old")
+    res = build_release.build_release(root, tmp_path, "1.6.0")
+    with zipfile.ZipFile(res["zip"]) as zf:
+        names = set(zf.namelist())
+    assert {"VERSION", "scripts/app.py", "安装.bat", "assets/config.yaml"} <= names
+    assert not any(n.startswith("dist/") for n in names)
+
+
 def test_build_release_rejects_missing_required_files(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()

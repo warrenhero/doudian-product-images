@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 from typing import Callable
 
-from PIL import Image
+from PIL import Image, ImageColor
 
 from pipeline import imaging
 from pipeline.config import DoubaoConfig
@@ -20,8 +20,9 @@ _WHITE_BG = (
     "背景是纯白（RGB 255,255,255）平涂：任何位置颜色一致，不要渐变、亮斑、光晕、"
     "反光、脏点、纹理。它用于后续软键去背景，衣服外不要画投影，也不要画地面。"
 )
+DEFAULT_DETAIL_BG = "#EFEFEF"
 _GREY_BG = (
-    "背景是纯色 #DCDBD5（RGB 220,219,213）平涂，像一块纯色卡纸：任何位置颜色完全一致，"
+    "背景是纯色 {hex}（RGB {r},{g},{b}）平涂，像一块纯色卡纸：任何位置颜色完全一致，"
     "不许出现渐变、亮斑、光晕、反光、脏点、纹理、明暗变化。去掉桌面、地板、桌沿、线缆、"
     "书本、墙面脏点等一切杂物。"
 )
@@ -38,23 +39,46 @@ _WASH_BG = (
     "不要渐变、亮斑、光晕、反光、脏点、纹理。去掉衣服绒面、手指、线头、桌面等一切杂物，"
     "标签四周留出均匀留白。"
 )
+_MAIN_GUIDANCE = """## 主图专项要求（最高优先级）
+
+- 样式遵循：尽量遵循参考图的原样与整体观感，不凭想象重新设计款式。
+- 可见信息优先：不生成参考图上看不见或不存在的细节，不臆造、不补画结构、纹理、装饰与配件。
+- 结构保真：缝线、绗线、压线、拉链、门襟、口袋、罗纹等结构的位置、走向、粗细、颜色与参考图一致，不加重、不加粗，不新增或删除缝线。
+- 版型与比例：版型保持成人款，不画成童装或幼态比例；上衣衣长、袖长、裤长、裙长、外套衣长等长短比例与参考图尽量统一，不擅自拉长或缩短。
+- 轮廓与垂感：衣袖按参考图自然顺直下垂，不要变成弧形、鼓包或向外翘起；衣身保持自然下垂感，不硬撑、不扭曲。遵循原图优先于美化，不得为了左右对称或好看而改变版型、衣袖形状与长短比例。
+- 呈现质量：产品清晰、完整、居中，真实面料质感，不塑料感、不过度平滑；配色高级克制，光影通透自然、不灰不脏不闷。
+- 场景与风格：场景与整体画风贴合目标市场审美；在保持上文背景要求（如纯白平涂）的前提下，不擅自更换背景或添加原图没有的道具、布景。"""
 
 # 最终画布由流水线脚本裁切，这里只告诉模型按什么构图留余量，不要求它输出该像素尺寸
 _CANVAS = {
-    "main": "最终画布 4000×4000（1:1 方形）：主体竖直居中，上下左右留出均匀余量，不要贴边。",
-    "detail": "最终画布 6000×4000（3:2 横向）：主体居中，四周留出余量，不要贴边。",
+    "main": "最终画布 1200×1200（1:1 方形）：主体竖直居中，上下左右留出均匀余量，不要贴边。",
+    "detail": "最终画布 1200×1200（1:1 方形）：主体居中，四周留出余量，不要贴边。",
     "wash": "最终画布 1200×1200（1:1 方形）：标签居中，四周留出均匀留白。",
 }
 
 
 
-def background_text(kind: str, has_background: bool) -> str:
+def _detail_bg_text(color: str) -> str:
+    """细节图背景纯色说明；颜色非法时回落默认 #EFEFEF。"""
+    value = str(color or "").strip()
+    try:
+        rgb = ImageColor.getrgb(value)
+        if len(rgb) != 3:
+            raise ValueError
+    except (ValueError, AttributeError):
+        value = DEFAULT_DETAIL_BG
+        rgb = ImageColor.getrgb(value)
+    return _GREY_BG.format(hex=value.upper(), r=rgb[0], g=rgb[1], b=rgb[2])
+
+
+def background_text(kind: str, has_background: bool,
+                    detail_bg: str = DEFAULT_DETAIL_BG) -> str:
     if kind == "main":
         return _WHITE_BG
     if kind == "wash":
         return _WASH_BG
     if has_background:
-        return f"{_GREY_BG}\n{_GREY_SHADOW}"
+        return f"{_detail_bg_text(detail_bg)}\n{_GREY_SHADOW}"
     return _KEEP_BG
 
 
@@ -85,7 +109,8 @@ def _without_wash(template: str) -> str:
 
 
 def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
-                 iron: bool, color: str = "") -> str:
+                 iron: bool, color: str = "",
+                 detail_bg: str = DEFAULT_DETAIL_BG) -> str:
     canvas = _CANVAS.get(kind, "")
     if kind == "wash":
         # 水洗标走专用分支：只做摆正、去反光与干净背景，文字必须原样保留
@@ -110,25 +135,45 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
         if iron else
         "保持参考图原样：不熨平褶皱、不调整对称、不修腰线；只允许去掉背景杂物（如适用）。"
     )
-    # 材质细节特写：只留最突出的褶皱，背景与边角做平整处理；主图/水洗标不追加这段
+    # 细节图（尤其材质特写）：先保材质纹理与部件数量不变，再做折痕/背景整理；主图/水洗标不追加
     detail_text = ""
     if kind == "detail":
+        fidelity = (
+            "- 材质保真（最高优先级）：面料材质、织法纹理（平纹/斜纹/针织/绒面等）、"
+            "纹理粗细与走向、颗粒感、光泽与颜色必须与参考图完全一致，原样保留；"
+            "不得重绘、替换或强化面料纹理，不得把一种织纹改成另一种，"
+            "不得新增参考图没有的纹理、压纹、格纹或滤镜感。\n"
+            "- 部件与构图保真：严格按参考图还原画面中出现的部件（袖筒、袖口、领口、拉链、"
+            "纽扣等）的数量、位置、朝向与遮挡关系，一个部位只出现一次；"
+            "不得复制、镜像、拼接或新增部件（例如把一只袖子生成两只）；"
+            "构图、视角与主体大小与参考图一致，不放大、不缩小。\n"
+        )
         background = ("背景、画面边缘和不重要的角落做平整、柔化处理，"
                       "不留杂乱褶皱、阴影、线头与杂物，整体干净整洁。")
-        detail_text = (
-            f"- 褶皱只留最突出的：只保留最突出的一两处自然褶皱，其余褶皱弱化、抚平，"
-            f"不要满图碎褶与压痕。\n- {background}"
+        detail_text = (fidelity +
+            "- 折痕先看参考原图：保留原图中为展示材质细节人工特意做的折痕/造型褶皱，"
+            "不要熨平、弱化或删除，也不要额外新增原图没有的褶皱与碎褶；"
+            "折痕走向为斜对角 45 度（从左下到右上），"
+            "主折痕完整、清晰、顺畅、居中，真实质感、配色高级、光影通透。\n"
+            f"- {background}"
             if iron else
+            fidelity +
             f"- 背景与边角平整：{background}衣物本身的褶皱保持参考图原样，不额外熨平。"
         )
-    return (_without_wash(template)
-            .replace("{{part}}", part)
-            .replace("{{color}}", color or "该颜色")
-            .replace("{{canvas}}", canvas)
-            .replace("{{background}}", background_text(kind, has_background))
-            .replace("{{beautify}}", beautify_text)
-            .replace("{{detail}}", detail_text)
-            .replace("{{iron}}", iron_text))
+    main_text = _MAIN_GUIDANCE if kind == "main" else ""
+    rendered = (_without_wash(template)
+                .replace("{{part}}", part)
+                .replace("{{color}}", color or "该颜色")
+                .replace("{{canvas}}", canvas)
+                .replace("{{background}}", background_text(kind, has_background,
+                                                             detail_bg))
+                .replace("{{beautify}}", beautify_text)
+                .replace("{{detail}}", detail_text)
+                .replace("{{iron}}", iron_text)
+                .replace("{{main}}", main_text))
+    if main_text and "{{main}}" not in template:
+        rendered = f"{rendered.rstrip()}\n\n{main_text}\n"
+    return rendered
 
 
 def generate(original: Path, work_dir: Path, prompt: str, cfg: DoubaoConfig,

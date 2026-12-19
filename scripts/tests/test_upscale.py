@@ -78,10 +78,8 @@ def test_real_espcn_model_quadruples():
     assert out.size == (256, 192)
 
 
-def test_refine_upscales_seedream_products(tmp_path, monkeypatch):
-    """主图补到画布长边、细节图补到落规格长边，且只对 Seedream 产物做。"""
-    monkeypatch.setattr(refine, "MAIN_CANVAS", (400, 400))
-    monkeypatch.setattr(refine, "DETAIL_SIZE", (600, 400))
+def test_refine_does_not_upscale_seedream_products(tmp_path, monkeypatch):
+    """Seedream 产物不再走超分；1:1 主图与细节图直接落 1200×1200。"""
     edges = []
     monkeypatch.setattr(upscale, "upscale",
                         lambda img, edge: edges.append(edge) or img)
@@ -100,10 +98,15 @@ def test_refine_upscales_seedream_products(tmp_path, monkeypatch):
         return RunResult(ok=True, products=[product], error=None, elapsed_s=0.0,
                          attempts=1)
 
-    refine.refine_product(
+    result = refine.refine_product(
         tmp_path,
         Selection(main="main.jpg", details=["d1.jpg"],
                   has_background={"d1.jpg": True}),
         tmp_path / "work", SimpleNamespace(), {}, run_fn=run_fn,
         variants=("iron",), prompts_root=prompts)
-    assert edges == [400, 600]
+    assert edges == []
+    assert result.failures == []
+    with Image.open(result.main_png) as img:
+        assert img.size == (1200, 1200)
+    with Image.open(result.detail_jpgs[0]) as img:
+        assert img.size == (1200, 1200)

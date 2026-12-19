@@ -86,6 +86,27 @@ class ConsoleConfig:
 
 
 @dataclass(frozen=True)
+class BoardConfig:
+    """飞书多维表格控制面：审核结论从表里回流，任务状态投影到表里。
+
+    base_token / task_table_id / prompt_table_id 由 scripts/setup_board.py 首次建表后写回；
+    identity 用 user（base 命令按登录用户身份读写，与 feishu.identity=bot 并存）。
+    """
+
+    enabled: bool = False
+    base_token: str = ""
+    task_table_id: str = ""
+    prompt_table_id: str = ""       # 「品类提示词」表；空时只用本地提示词文件
+    prompt_view_url: str = ""       # 品类提示词表直达链接
+    image_table_id: str = ""        # 已弃用：旧版两表模式兼容保留
+    review_view_url: str = ""      # 群通知里带的审核表链接
+    upload_images: bool = True     # false = 只写审核结论，成品图不上云
+    lark_cli: str = "lark-cli"
+    identity: str = "user"
+    max_tasks: int = 2             # 一次巡视最多处理几款（豆包工作定时任务约 30 分钟一次）
+
+
+@dataclass(frozen=True)
 class ServiceConfig:
     """执行器调度：自动处理默认关闭，只在运行窗口内启动/保持执行器。"""
 
@@ -106,6 +127,15 @@ class WatermarkConfig:
 
 
 @dataclass(frozen=True)
+class DetailConfig:
+    """细节图版式：统一背景色与上下留白像素（默认 #EFEFEF，上下各 10px）。"""
+
+    background: str = "#EFEFEF"
+    padding_top: int = 10
+    padding_bottom: int = 10
+
+
+@dataclass(frozen=True)
 class Config:
     watch_root: Path
     staging_root: Path
@@ -121,8 +151,10 @@ class Config:
     variants: tuple[str, ...] = ("iron",)
     review: ReviewConfig = ReviewConfig()
     console: ConsoleConfig = ConsoleConfig()
+    board: BoardConfig = BoardConfig()
     service: ServiceConfig = ServiceConfig()
     watermark: WatermarkConfig = WatermarkConfig()
+    detail: DetailConfig = DetailConfig()
     update_repo: str = ""             # GitHub Releases 仓库 owner/repo；留空用 updater 常量
     prompts_root: Path | None = None  # 留空时用技能自带 assets/prompts（只读默认）
     state_root: Path | None = None    # 运行时状态目录；None 时沿用 staging_root（兼容旧配置）
@@ -155,6 +187,59 @@ def _watermark_config(data: dict) -> WatermarkConfig:
                            position_y=position_y)
 
 
+def _detail_config(data: dict) -> DetailConfig:
+    """读取并清洗细节图设置；缺失或非法值回落默认（#EFEFEF，上下各 10px）。"""
+    raw = data.get("detail") if isinstance(data.get("detail"), dict) else {}
+    background = str(raw.get("background") or "").strip()
+    if not _WATERMARK_COLOR_RE.match(background):
+        background = "#EFEFEF"
+    background = background.upper()
+
+    def padding(key: str) -> int:
+        value = raw.get(key, 10)
+        if isinstance(value, bool):
+            return 10
+        if isinstance(value, int):
+            number = value
+        elif isinstance(value, float) and value.is_integer():
+            number = int(value)
+        elif isinstance(value, str):
+            text = value.strip()
+            if not (text.isascii() and text.isdigit() and len(text) <= 4):
+                return 10
+            number = int(text)
+        else:
+            return 10
+        return number if 0 <= number <= 300 else 10
+
+    return DetailConfig(background=background,
+                        padding_top=padding("padding_top"),
+                        padding_bottom=padding("padding_bottom"))
+
+
+_LEGACY_VERIFY_SIZES = {
+    "size_default": ([4000, 4000], [1200, 1200]),
+    "size_tie": ([5982, 5982], [1200, 1200]),
+    "detail_size": ([6000, 4000], [1200, 1200]),
+}
+
+
+def _migrate_verify(verify: dict) -> dict:
+    """旧工作区 config.yaml 仍写着旧成品尺寸时迁移到 1200×1200；自定义尺寸保留。"""
+    if not isinstance(verify, dict):
+        return verify
+    migrated = dict(verify)
+    for key, (legacy, current) in _LEGACY_VERIFY_SIZES.items():
+        value = migrated.get(key)
+        try:
+            size = [int(v) for v in value] if isinstance(value, (list, tuple)) else None
+        except (TypeError, ValueError):
+            size = None
+        if size == legacy:
+            migrated[key] = list(current)
+    return migrated
+
+
 def load_config(path: Path) -> Config:
     """读取 config.yaml，缺任何一段或字段都抛 KeyError。"""
     path = Path(path)
@@ -164,7 +249,7 @@ def load_config(path: Path) -> Config:
     doubao = data["doubao"]
     reference = data["reference"]
     feishu = data["feishu"]
-    verify = data["verify"]
+    verify = _migrate_verify(data["verify"])
 
     start, end = watch["run_window"]
     try:
@@ -174,6 +259,7 @@ def load_config(path: Path) -> Config:
     intake = data.get("intake") or {}
     review = data.get("review") or {}
     console = data.get("console") or {}
+    board = data.get("board") if isinstance(data.get("board"), dict) else {}
     service = data.get("service") or {}
     update = data.get("update") if isinstance(data.get("update"), dict) else {}
     service_start, service_end = service.get("run_window") or (start, end)
@@ -209,6 +295,19 @@ def load_config(path: Path) -> Config:
             token_required=(None if console.get("token_required") is None
                             else bool(console.get("token_required"))),
         ),
+        board=BoardConfig(
+            enabled=bool(board.get("enabled", False)),
+            base_token=str(board.get("base_token") or "").strip(),
+            task_table_id=str(board.get("task_table_id") or "").strip(),
+            prompt_table_id=str(board.get("prompt_table_id") or "").strip(),
+            prompt_view_url=str(board.get("prompt_view_url") or "").strip(),
+            image_table_id=str(board.get("image_table_id") or "").strip(),
+            review_view_url=str(board.get("review_view_url") or "").strip(),
+            upload_images=bool(board.get("upload_images", True)),
+            lark_cli=str(board.get("lark_cli") or feishu.get("lark_cli") or "lark-cli"),
+            identity=str(board.get("identity") or "user"),
+            max_tasks=max(1, int(board.get("max_tasks", 2))),
+        ),
         service=ServiceConfig(
             auto_enabled=bool(service.get("auto_enabled", False)),
             run_window=(_parse_time(service_start), _parse_time(service_end)),
@@ -240,6 +339,7 @@ def load_config(path: Path) -> Config:
         ),
         verify=verify,
         watermark=_watermark_config(data),
+        detail=_detail_config(data),
         update_repo=str(update.get("repo") or "").strip(),
         reference=ReferenceConfig(
             enabled=reference["enabled"],

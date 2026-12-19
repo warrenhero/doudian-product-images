@@ -133,7 +133,11 @@ def fingerprint(product_dir: Path, rules_fp: str, input_subdir: str = "") -> str
 
 
 def _reason(verdict: Verdict) -> str:
-    """未通过原因的中文短句，复用 verify.summarize 的指标名映射。"""
+    """未通过原因的中文短句；视觉自检直接带出模型给出的具体问题，便于反馈重做。"""
+    if verdict.failed and verdict.failed[0] == "visual":
+        detail = next((r.detail for r in verdict.results
+                       if r.name == "visual" and r.detail), "")
+        return f"视觉自检：{detail}" if detail else "视觉自检未通过"
     return summarize([verdict]).split("：", 1)[-1]
 
 
@@ -620,13 +624,18 @@ class Orchestrator:
         self._move(tid, state.VERIFYING, now)
         flush(stage=state.VERIFYING, current="")
 
-        verdicts = self._verify(product_dir, selection, refined)
+        verdicts = self._verify(product_dir, selection, refined, vdir, version)
         audit.append(product_dir, batch_of(version), task.product, "verify", {
             "verdicts": {name: verdict.passed for name, verdict in verdicts},
         })
         issues += [{"file": name, "reason": _reason(verdict)}
                    for name, verdict in verdicts if not verdict.passed]
         if issues:
+            self._event(tid, "verify_failed", now, {
+                "version": version,
+                "category": prompt_store.canonical(selection.category),
+                "issues": issues,
+            })
             self._failed_round(task, selection, vdir, verdicts, issues, now)
         else:
             self._review(task, selection, verdicts, vdir, now,
@@ -725,7 +734,8 @@ class Orchestrator:
                         path.unlink(missing_ok=True)
 
     def _verify(self, product_dir: Path, selection: Selection,
-                refined: RefineResult) -> list[tuple[str, Verdict]]:
+                refined: RefineResult, vdir: Path | None = None,
+                version: int = 1) -> list[tuple[str, Verdict]]:
         results: list[tuple[str, Verdict]] = []
         source = input_root(product_dir, self.cfg.input_dir)
         if refined.assets:
@@ -743,18 +753,31 @@ class Orchestrator:
                                     verify.verify_static(asset.path)))
                 else:
                     results.append((asset.path.name, verify.verify_static(asset.path)))
-            return results
-        if refined.main_png is not None:
-            main_name = Path(selection.main).name
-            results.append((main_name, self.deps.verify_main_fn(
-                refined.main_png, source / main_name, selection.category)))
-        by_name = {p.name: p for p in refined.detail_jpgs}
-        for index, name in enumerate(selection.details, start=1):
-            target = by_name.get(f"细节图-{index}.jpg")
-            if target is None:  # 缺产物的图已在 issues 中
-                continue
-            detail_name = Path(name).name
-            results.append((detail_name, self.deps.verify_detail_fn(target, source / detail_name)))
+        else:
+            if refined.main_png is not None:
+                main_name = Path(selection.main).name
+                results.append((main_name, self.deps.verify_main_fn(
+                    refined.main_png, source / main_name, selection.category)))
+            by_name = {p.name: p for p in refined.detail_jpgs}
+            for index, name in enumerate(selection.details, start=1):
+                target = by_name.get(f"细节图-{index}.jpg")
+                if target is None:  # 缺产物的图已在 issues 中
+                    continue
+                detail_name = Path(name).name
+                results.append((detail_name, self.deps.verify_detail_fn(
+                    target, source / detail_name)))
+        visual_fn = getattr(self.deps, "visual_verify_fn", None)
+        if visual_fn is not None and vdir is not None and results:
+            try:
+                failures = visual_fn(product_dir, selection, refined,
+                                     Path(vdir) / "visual_check", version)
+            except Exception as exc:
+                self._log(f"视觉自检跳过：{type(exc).__name__}: {exc}")
+                failures = {}
+            if failures:
+                results = [(name, verify.with_visual_failure(
+                    verdict, failures.get(Path(name).name, "")))
+                    for name, verdict in results]
         return results
 
     def _failed_round(self, task: Task, selection: Selection, vdir: Path,
@@ -887,7 +910,7 @@ class Orchestrator:
             if stats["size"] not in ("", "已生成", "未提供"):
                 lines.append(f"尺码表：{stats['size']}")
             if review_url:
-                lines.append(f"逐图审核：{review_url}")
+                lines.append(f"逐图审核表：{review_url}")
             message_id = self._call(self.deps.send_text_fn, "\n".join(lines))
         except Exception as exc:
             self._event(tid, "notify_failed", now, {
@@ -1449,7 +1472,12 @@ class Orchestrator:
         return self.store.get_task(tid).review_round + 1
 
     def _review_url(self, task: Task, review_round: int) -> str | None:
-        """生成本轮看板链接并落盘 token；未启用看板时返回 None。"""
+        """本轮审核入口链接：优先审核表（board.review_view_url）；未启表时退回看板 token 链接。"""
+        board = getattr(self.cfg, "board", None)
+        if board is not None and getattr(board, "enabled", False):
+            table_url = getattr(board, "review_view_url", "") or ""
+            if table_url:
+                return table_url
         if not self.cfg.review.enabled:
             return None
         from pipeline.review_dashboard import create_review_token, review_base_url

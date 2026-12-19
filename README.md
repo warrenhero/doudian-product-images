@@ -26,11 +26,11 @@
     05_审核记录/              预留
   03_成图/                    验收通过后自动按商详顺序归档的成品；人工复核可标不合格后移出
     主图/                     01_组合图.png、02_<颜色>.png（单色为 01_主图.png）
-    主图3x4/                  与主图同名同序的 3:4 成品（由 1:1 主图裁切，3000×4000）
+    主图3x4/                  与主图同名同序的 3:4 成品（由 1:1 主图自动识别主体裁切，900×1200）
     白底图/                   白底图.jpg；多色为 白底图_<主推色>.jpg
     规格图/                   <颜色>.jpg；单色为 规格图.jpg
-    细节图/                   01_细节图.jpg、02_细节图.jpg…
-    细节图3x4/                与细节图同名同序的 3:4 成品（由 1:1 细节图居中裁切，900×1200）
+    细节图/                   01_细节图.jpg、02_细节图.jpg…（1200×1200）
+    细节图3x4/                与细节图同名同序的 3:4 成品（由 1:1 细节图自动识别主体裁切，900×1200）
     模特尺码图/               尺码图.jpg（1000×1000，1:1）
     模特尺码图3x4/            尺码图.jpg（750×1000，3:4）
     水洗标/                   01_水洗标.jpg（Seedream 美化，1200×1200，文字原样保留）
@@ -50,23 +50,29 @@
    校验失败带反馈重试 1 次，仍失败直接报错，不猜。
 3. `materialize`：按用途把原图复制到 `02_已分类/`（重复图只记录、不复制），
    并写 `01_识别/识别清单_<批次>.json`。
-4. `refine`：同款内最多 `doubao.parallel_tasks`（默认 3）个 Seedream 会话并发；每个颜色每版本一张主图（Seedream → ESPCN 超分补到画布长边 → 4000×4000 → soft key RGBA）；主推色白底；
-   每色规格图；多色组合图；细节图逐张走模型整理版型与褶皱；
+4. `refine`：同款内最多 `doubao.parallel_tasks`（默认 3）个 Seedream 会话并发；Seedream 产物不做超分；
+   每个颜色每版本一张主图（Seedream → 居中裁切/构图到 1200×1200 → soft key RGBA）；主推色白底；
+   每色规格图；多色组合图（1200×1200）；细节图逐张走模型整理版型与褶皱，落 1200×1200；
    水洗标逐张走 Seedream 摆正、去反光与干净背景，等比 contain 到 1200×1200（文字原样保留）。
    某个会话被判定为占用时，线程池结束后串行补跑一次；仍失败才记该图失败。
-5. `layout`：细节图按版本各出一张 1200×1200，灰底 `#DCDBD5` + 可配置文字水印（默认留空不加水印）。
-   `detail3x4`：归档时把排版好的 1:1 细节图按 3:4 居中裁切（保持全高、左右各裁
-   150px，900×1200），不调生成模型。
+5. `layout`：细节图按版本各出一张 1200×1200，背景统一为 `#EFEFEF`（可配置）并默认上下各留 10px 纯白边
+   + 可配置文字水印（默认留空不加水印）。
+   `detail3x4`：归档时把排版好的 1:1 细节图自动识别主体后裁成 3:4（保持全高、按主体位置取宽，
+   900×1200，不切主体），不调生成模型。
    `size_chart`：分类为 `model_size` 的原图交给豆包读成表格 JSON，校验后用 Pillow
    按 `assets/rules/size.yaml` 渲染 750×1000 与 1000×1000 两张尺码表（数字原样搬运，不生图）。
 6. `verify`：主图按构图/宽度/IoU 验收，细节图按尺寸/部件/ΔE/纹理验收，派生产物只查可打开与 1:1。
+   验收后可选豆包视觉自检（`verify.visual_check`，默认开）：原图与主图/细节图成品成对交给豆包，
+   按 `prompts/visual_check.md` 检查材质、部件数量、缝线、版型、背景等；未通过的图并入该图验收结论，
+   带具体问题作为 feedback 在重试上限内重做对应图，失败只记审计不阻断交付。
 7. `review`：验收通过后**先自动归档**到 `03_成图/` 并置为 `archived`（控制台显示“已完成·可复核”），
    再发飞书卡片和逐图看板；看板逐张确认成品图，标不合格并写原因后，把对应成品移到
    `04_存档/不合格/<批次>-r<轮次>/`，同版本只重做这些图并重新归档。自动重跑超过上限仍不过的，
    发“待处理”卡片；自动归档失败则保持待审核，不影响人工复核。
 8. `archive`：按看板选择归档到 `03_成图/`，未选择时使用唯一版本（成品图）；人工点“合格”只记录决策，
-   若选择了非默认版本则按选择幂等重归档。每张 1:1 主图同时裁出同名 3:4（3000×4000，主体不裁切）
-   落到 `主图3x4/`；细节图 3:4（900×1200，居中裁切不切主体）随 1:1 一起落到 `细节图3x4/`；
+   若选择了非默认版本则按选择幂等重归档。每张 1:1 主图同时按主体 alpha 自动裁出同名 3:4
+   （900×1200，主体不裁切）落到 `主图3x4/`；细节图 3:4（900×1200，自动识别主体裁剪不切主体）
+   随 1:1 一起落到 `细节图3x4/`；
    识别出的尺码表按画幅分目录：1:1 方图落 `模特尺码图/`，3:4 长图落 `模特尺码图3x4/`
    （两张都是 `尺码图.jpg`）；水洗标美化成品落到 `水洗标/`。
 
@@ -91,23 +97,29 @@
 ├─ retouch.md         # 局部修图 / 去背景（整份模板）
 ├─ size.md            # 水洗标 / 尺码表识别（整份模板）
 ├─ seedream.md        # Seedream 生图基础模板（含可覆盖 block 与水洗标分支）
+├─ visual_check.md    # 豆包视觉自检（原图与成品对比，返回未通过图与问题）
+├─ suggest.md         # 豆包提示词修改建议（输入原因，输出字段建议）
 ├─ select.md          # 随包附带，当前没有代码读取（编辑不生效）
 ├─ categories/        # 品类补丁：outerwear / pants / top / dress / accessory.md
+├─ .official.json     # 各官方模板的官方基线（哈希 + 全文），用于判断本地/官方改动与三方合并
 └─ .versions/         # 控制台保存提示词时的自动快照（最多保留最近 6 份）
 ```
 
 - 首次运行/升级时从技能自带 `assets/prompts/` 复制**缺失**文件到工作区，已存在的文件不覆盖；
-  官方更新默认提示词后，已有工作区需要手工合并（或备份后删除对应文件，让程序重新落盘默认版）。
+  同时在 `.official.json` 记录官方基线：本地内容等于官方则记基线，旧工作区已有差异且无基线时标为
+  “与官方不同（无基线）”。官方更新不会静默覆盖客户文件，由客户在控制台查看差异后合并或恢复默认。
 - `select.md` 随包附带但当前没有代码读取（选图数量与朝向在 `assets/rules/select.yaml`），
   编辑它不生效。
-- 品类补丁只作用于 Seedream 生图提示词（`prompts.seedream_template` → `refine.py`）；
-  分类、修图、尺码识别的提示词只能直接改工作区对应 `.md`，控制台没有入口。
+- 所有官方 `.md` 模板（含 `classify.md` / `size.md` / `retouch.md`）均可在控制台「提示词」卡片下方
+  的「官方模板文件」直接编辑、查看与官方差异、合并官方更新或恢复官方默认；品类补丁仍走上方五段表单。
 - 合并规则：基础模板里可覆盖的段落用 `<!-- block: 名称 -->…<!-- /block -->` 包住，
   品类文件只写要改的 block（`texture` / `parts` / `shape` / `forbid` / `extra`），
   没写的沿用基础版，写成空 block 表示删除该段。旧品类 `knit`/`woven` 归到 `top`，
   `bag`/`tie` 归到 `accessory`；手工新增的 `categories/<新品类>.md` 也会出现在控制台下拉框。
 - 占位符在运行时由代码填充：`{{part}} {{color}} {{canvas}} {{background}} {{beautify}}
-  {{iron}} {{detail}}`，其中 `{{detail}}`（细节图只留最突出褶皱、背景边角平整）文案写在
+  {{iron}} {{detail}} {{main}}`，其中 `{{detail}}`（细节图以原图为准保留为展示材质人工特意做的折痕、
+  主折痕斜对角 45° 从左下到右上并居中完整、背景边角平整）与
+  `{{main}}`（主图遵循原图样式、成人版型与长短比例、衣袖自然下垂、真实质感与目标市场审美）文案写在
   `pipeline/seedream.py` 的 `build_prompt` 里，客户改不了；水洗标走 `_wash_template` 独立分支
   （`seedream.md` 里的 `<!-- wash:begin -->…<!-- wash:end -->`）。`classify.md` / `retouch.md` /
   `size.md` 同样含 `{{inputs}} {{rule}} {{feedback}}` 等占位符，手工编辑时需保留。
@@ -128,8 +140,15 @@
   改 `seedream.md` 时保留 `<!-- block -->` 与 `<!-- wash:begin/end -->` 标记，否则对应段落无法被
   品类覆盖或分支解析失败；改任何模板都要保留 `{{...}}` 占位符。手工修改**不会**自动生成版本快照，
   改前请备份原文件（例如同目录另存为 `classify.md.bak-<日期>`，不要用 `.md` 后缀，避免计入快照与指纹）。
-- **反哺**：审核页打回原因按品类记入事件；提示词卡片下方列出当前品类最近的高频原因，
-  点「写入」把「避免出现：…」追加到补充说明，由用户确认保存后生效。
+- **官方模板管理（控制台）**：卡片下方「官方模板文件」按 `.official.json` 基线显示状态
+  （已是最新 / 官方有更新 / 本地已修改 / 双方都有修改 / 与官方不同（无基线）），展示与官方默认的
+  unified diff；可直接编辑保存、一键恢复官方默认、合并官方更新（行级三方合并，冲突保留本地并提示数量）。
+  所有操作前自动留一份 `.versions/` 快照，可与回滚互用；保存/合并/恢复后下一次生图生效。
+- **提示词修改建议（豆包）**：审核原因区点「让豆包给修改建议」，把当前品类字段、合并预览与最近
+  打回/自检失败原因交给豆包（`suggest.md`），只返回摘要与建议字段；点「采用建议填入表单」仅填入
+  表单，仍需人工检查后点「保存提示词」（保存时自动留快照）；与生图共用豆包每日调用上限。
+- **反哺**：审核页打回原因与自动验收/视觉自检失败（`verify_failed`）按品类记入事件；提示词卡片
+  下方列出当前品类最近的高频原因（原因 + 次数），可手动点「写入」追加到补充说明，或交给豆包生成修改建议。
 - **影响面**：`rules_fingerprint` 计入 `prompts/**/*.md` 与 `prompts/categories/*.md`（不含
   `.versions/`），改提示词后排队/待审核/失败的款会按新内容新开一版重做；已归档且 `03_成图/`
   有成品的款不再自动重做。
@@ -166,6 +185,7 @@ scripts/                   可执行入口
   console.py               统一常驻控制台（唯一 Web 入口 + 进程内执行器，固定 8765）
   tunnel.py                公网隧道（通常由 supervisor 按配置托管）
   build_release.py         构建发布包 doudian-product-images.zip + SHA256SUMS.txt（带清单）
+  work_api.py              豆包工作侧薄封装：CLI 调用本机控制台 API（status/progress/start/stop/set-detail/set-watermark/api）
   resend_card.py           刷新卡片链接
   install_tasks.ps1        计划任务（只注册 ProductImageConsole：登录时用 pythonw 启动 supervisor）
   probe_ab.py              A/B 探针
@@ -177,15 +197,15 @@ scripts/                   可执行入口
                            review_dashboard、review_routes、console_server、console_launcher、
                            lifecycle、exec_lock、console_ui.html、review_ui.html、
                            static/（CSS/JS）、jobs、service_manager、proc、tray、
-                           app_version、updater）
+                           app_version、updater、visual_verify、prompt_advice）
 references/                文档
   image-rules.md           生图规格与验收口径
 assets/                    静态资源
   config.yaml              工作区配置模板（不含 chat_id，首启自动建群后写入）
-  prompts/                 classify.md、size.md、seedream.md、retouch.md、select.md
-                           categories/*.md（五个品类补丁）
+  prompts/                 classify.md、size.md、seedream.md、retouch.md、select.md、
+                           visual_check.md、suggest.md、categories/*.md（五个品类补丁）
   rules/                   intake.yaml、select.yaml、tone.yaml、layout.yaml、verify.yaml、size.yaml
-  sr/                      ESPCN_x2.pb、ESPCN_x4.pb（超分模型，缺任一文件则退回 Lanczos）
+  sr/                      ESPCN_x2.pb、ESPCN_x4.pb（超分模型，保留兼容；主流程已不做超分）
   workspace/               工作区目录模板
 ```
 
@@ -379,7 +399,7 @@ pinggy 免费隧道首次用浏览器打开会先出现一次 “Caution” 页�
 60 分钟后失效，传输量稍大还会被远端断开。serveo 匿名转发约 10~12 分钟过期。
 Cloudflare 免费临时隧道近期常返回 429；localhost.run 带宽极低，大图会卡住。
 固定域名也可以在控制台「系统设置 → 公网访问 → 固定域名」直接填，保存即写回该项。
-看板缩略图 600px、点开大图 1600px，不直接传 4000/6000px 原件，避免公网隧道超时。
+看板缩略图 600px、点开大图 1600px，不直接传成品原图，避免公网隧道超时。
 注意：token 即审核口令，公网链接不要转发；长期使用建议再加一层登录。
 
 - 每张图展示：原图、成品图；主图额外展示 3:4 衍生图，细节图额外展示成品图排版图，均可点开大图；
@@ -409,6 +429,10 @@ Cloudflare 免费临时隧道近期常返回 429；localhost.run 带宽极低，
 - `service` 段控制执行器调度：`auto_enabled`（默认 `false`）、`run_window`（默认 `19:00–08:00`，
   缺省时回退到 `watch.run_window`）、`scan_seconds`（默认 5）。面板保存设置会写回工作区
   `config.yaml`，并保留一份 `.bak-<时间戳>` 备份；YAML 注释不会保留。
+- `detail` 段控制细节图版式：`background`（主体外背景统一色 `#RRGGBB`，默认 `#EFEFEF`）、
+  `padding_top` / `padding_bottom`（上下纯白留白像素 0–300，默认各 10，留白固定 `#FFFFFF`）。背景色同时写入 Seedream
+  细节图提示词并在排版层把背景归一到该颜色；控制台「系统设置 → 细节图」保存会写回工作区
+  `config.yaml` 并留备份，执行器运行中会在当前款完成后重启生效；旧工作区缺省按默认值生效。
 - `watermark` 段控制细节图文字水印：`text`（文案，默认空=不加水印，最多 60 字）、`font`
   （字体文件名或绝对路径，默认 `msyh.ttc`）、`size`（字号 12–300，默认 68）、`color`
   （`#RRGGBB`，默认 `#FFFFFF`）、`position_y`（垂直位置 0–1，默认 0.5 居中）。水印只叠加在
@@ -491,6 +515,30 @@ python scripts/run_once.py --max-tasks 1
 - 修复 `app.bat` 使用 LF 换行且包含 UTF-8 中文内容导致 Windows 下批处理入口无响应：
   `app.bat` 改为 CRLF + 纯 ASCII，新增 `.gitattributes` 固定 `*.bat`/`*.cmd` 为 CRLF，
   发布包构建时统一把 `.bat`/`.cmd` 规范为 CRLF 并补充回归测试。
+- 出图规格调整：Seedream 产物不再做超分；1:1 成品统一 1200×1200（主图/领带/细节图/白底图/规格图/组合图/水洗标），
+  3:4 成品 900×1200 由 1:1 成品自动识别主体裁切派生（按主体位置取宽，主体完整不裁切）；
+  旧工作区 `config.yaml` 里的旧尺寸验收规则在加载时自动迁移，提示词画布说明同步改为 1200×1200。
+- 内置提示词补充主图专项要求：遵循原图样式、不生成看不见的细节、成人款版型与长短比例统一、
+  衣袖自然顺垂不变弧形、产品清晰居中真实质感、场景贴合目标市场审美、配色高级光影通透。
+- 细节图版式新增「细节图」设置：背景统一 `#EFEFEF`（默认，可在控制台自定义）、上下默认各留 10px 纯白边
+  （可自定义）；材质图提示词改为以原图为准保留为展示材质人工特意做的折痕，折痕走向斜对角 45°
+  （从左下到右上），主折痕完整清晰顺畅居中、真实质感、配色高级、光影通透。
+- 修复白底软键把深色中性部件（深蓝拉链、内衬、扣子、五金）当阴影抠掉导致白底图出现白色缺口：
+  主体判定纳入暗色中性像素，外圈只清浅中性灰投影；保留浅色衣身带深色 logo 的明度兜底。
+- 强化细节图提示词：材质保真（织法/纹理/颜色原样保留，不得把平纹改成斜纹等）、
+  部件与构图保真（不复制、不镜像、不拼接部件，避免一只袖子变两只）；
+  主图补充结构保真，要求缝线/绗线/拉链位置与粗细不变。
+- 豆包视觉自检：`pipeline/visual_verify.py` + `assets/prompts/visual_check.md`，验收后成对对比原图与成品，
+  未通过并入 `Verdict`（`visual` 指标）并带问题重做，`verify.visual_check` 可关；失败只记审计不阻断交付；
+  与分类/尺码/精修共用豆包每日调用上限。
+- 提示词官方模板机制：`prompts.py` 新增 `.official.json` 基线与 `template_status` / `template_detail` /
+  `save_template` / `apply_official` / `three_way_merge` / `merge_official`，控制台提示词卡片支持官方模板
+  状态/差异/编辑/合并/恢复默认；`classify.md`、`size.md`、`retouch.md` 等纳入控制台编辑。
+- 提示词效果闭环：`pipeline/prompt_advice.py` + `assets/prompts/suggest.md` + `/api/prompts/suggest`，
+  按品类汇总打回与自动验收/视觉自检失败原因（`verify_failed`），由豆包生成最小字段修改建议，
+  人工确认后填入表单保存，不自动改写提示词。
+- 豆包工作侧薄封装：新增 `scripts/work_api.py`（status/progress/start/stop/restart/settings/set-detail/
+  set-watermark/api），用 CLI 或自然语言映射调用本机控制台 API，`--json` 方便豆包继续处理。
 - 使用说明同步更新为 `抖店商品图自动处理-使用说明-v1.6.0.md`。
 
 ### v1.5.7（2026-12-12）

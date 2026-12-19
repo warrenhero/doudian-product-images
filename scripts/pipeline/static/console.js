@@ -9,7 +9,9 @@ const GROUPS = [
 const TAB_KEYS = new Set(["pending", "running", "review", "archive", "done", "failed"]);
 
 const state = { group: "all", query: "", watchRoot: "", view: "queue", service: null,
-                promptCategory: "", publicBaseUrl: "" };
+                promptCategory: "", publicBaseUrl: "", promptFieldLabels: {},
+                promptTemplates: [], promptTemplate: "", promptTemplateLoaded: "",
+                promptSuggestion: null };
 let toastTimer = null;
 let settingsDirty = false;
 const jobWatchers = {};
@@ -1084,6 +1086,7 @@ async function loadSettings() {
     await loadTunnel();
     await loadHealth();
     applyWatermark(settings.watermark || {}, settings.watermark_fonts || []);
+    applyDetail(settings.detail || {});
     await loadPrompts(state.promptCategory);
     if (document.getElementById("card-doubao")?.classList.contains("open")) {
       await loadDoubaoSessions();
@@ -1129,8 +1132,12 @@ function applyPrompts(data) {
       </label>`).join("");
 
   document.getElementById("prompt-preview").textContent = data.preview || "";
+  state.promptFieldLabels = Object.fromEntries(
+    (data.field_labels || []).map((field) => [field.key, field.label]));
   renderPromptReasons(data.reasons || []);
   renderPromptVersions(data.versions || []);
+  renderPromptTemplates(data.templates || []);
+  resetPromptSuggestion();
   const filled = (data.field_labels || [])
     .filter((field) => (fields[field.key] || "").trim()).length;
   setChips("sum-prompts", [{ text: `已填 ${filled}/5 段`, tone: filled ? "ok" : "warn" }]);
@@ -1223,6 +1230,162 @@ async function restorePrompt(version) {
     toast(out.message || "已回滚");
   } catch (err) {
     toast(err.message, true);
+  }
+}
+
+function renderPromptTemplates(items) {
+  state.promptTemplates = items;
+  const select = document.getElementById("prompt-template");
+  const names = items.map((item) => item.name);
+  const current = names.includes(state.promptTemplate) ? state.promptTemplate : (names[0] || "");
+  select.innerHTML = items.map((item) =>
+    `<option value="${esc(item.name)}">${esc(item.name)}（${esc(item.state_label)}）</option>`).join("");
+  select.value = current;
+  if (!current) {
+    document.getElementById("prompt-template-state").textContent = "没有可管理的模板";
+    return;
+  }
+  if (state.promptTemplateLoaded !== current) {
+    loadPromptTemplate(current).catch((err) => toast(err.message, true));
+  }
+}
+
+async function loadPromptTemplate(name) {
+  if (!name) return;
+  state.promptTemplate = name;
+  const data = await api("/api/prompts/template?name=" + encodeURIComponent(name));
+  state.promptTemplateLoaded = data.name;
+  renderPromptTemplate(data);
+}
+
+function renderPromptTemplate(data) {
+  document.getElementById("prompt-template").value = data.name;
+  const stateEl = document.getElementById("prompt-template-state");
+  stateEl.textContent = `${data.state_label}${data.baseline_known ? "" : "（旧工作区无基线）"}`;
+  const diff = data.diff || "";
+  document.getElementById("prompt-template-diff").textContent = diff || "与官方默认完全一致";
+  document.getElementById("prompt-template-edit").value = data.local || "";
+  const mergeBtn = document.getElementById("prompt-template-merge");
+  mergeBtn.disabled = !data.merge_available || !(data.official_changed || data.state === "update");
+  document.getElementById("prompt-template-restore").disabled = data.state === "same";
+}
+
+async function savePromptTemplate(action) {
+  const name = document.getElementById("prompt-template").value;
+  if (!name) return;
+  const payload = { name, action, category: document.getElementById("prompt-category").value };
+  if (action === "save") payload.content = document.getElementById("prompt-template-edit").value;
+  if (action === "restore_official") {
+    if (!confirm(`恢复 ${name} 为官方默认？本地内容会先自动留档。`)) return;
+  }
+  if (action === "merge") {
+    if (!confirm(`把官方更新合并到 ${name}？本地修改会保留，操作前会自动留档。`)) return;
+  }
+  try {
+    const out = await api("/api/prompts/template", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    applyPrompts(out);
+    if (out.template) renderPromptTemplate(out.template);
+    state.promptTemplateLoaded = name;
+    toast(out.message || "已保存");
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function resetPromptSuggestion() {
+  state.promptSuggestion = null;
+  const box = document.getElementById("prompt-suggestion");
+  if (box) box.hidden = true;
+}
+
+async function suggestPrompts() {
+  const category = document.getElementById("prompt-category").value;
+  const btn = document.getElementById("prompt-suggest");
+  btn.disabled = true;
+  try {
+    const out = await api("/api/prompts/suggest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ category })
+    });
+    state.promptSuggestion = out;
+    const box = document.getElementById("prompt-suggestion");
+    const fieldsBox = document.getElementById("prompt-suggestion-fields");
+    document.getElementById("prompt-suggestion-summary").textContent = out.summary || "";
+    const labels = state.promptFieldLabels || {};
+    const entries = Object.entries(out.fields || {});
+    fieldsBox.innerHTML = entries.map(([key, text]) => `
+      <div class="suggestion-field">
+        <b>${esc(labels[key] || key)}</b>
+        <div>${esc(text)}</div>
+      </div>`).join("");
+    document.getElementById("prompt-suggestion-adopt").hidden = !out.suggested || !entries.length;
+    box.hidden = false;
+    if (!out.suggested) toast(out.summary || "暂无建议");
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function adoptSuggestion() {
+  const fields = (state.promptSuggestion || {}).fields || {};
+  const entries = Object.entries(fields);
+  if (!entries.length) return;
+  entries.forEach(([key, text]) => {
+    const el = document.querySelector(`#prompt-fields [data-field="${key}"]`);
+    if (el) el.value = text;
+  });
+  toast("已填入表单，请检查后点「保存提示词」");
+}
+
+/* ---------------- 细节图 ---------------- */
+
+function applyDetail(dt) {
+  dt = dt || {};
+  const bg = /^#[0-9a-fA-F]{6}$/.test(dt.background || "")
+    ? dt.background.toLowerCase() : "#efefef";
+  const top = Number.isFinite(Number(dt.padding_top)) ? Number(dt.padding_top) : 10;
+  const bottom = Number.isFinite(Number(dt.padding_bottom)) ? Number(dt.padding_bottom) : 10;
+
+  document.getElementById("dt-bg").value = bg;
+  document.getElementById("dt-pad-top").value = top;
+  document.getElementById("dt-pad-bottom").value = bottom;
+
+  setChips("sum-detail", [{
+    text: `背景 ${bg.toUpperCase()} · 上留白 ${top}px · 下留白 ${bottom}px`,
+    tone: "ok"
+  }]);
+  const pill = document.getElementById("dt-state");
+  pill.textContent = "已保存";
+  pill.className = "pill ok";
+}
+
+async function saveDetail() {
+  const btn = document.getElementById("dt-save");
+  btn.disabled = true;
+  try {
+    const out = await api("/api/settings/detail", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        background: document.getElementById("dt-bg").value,
+        padding_top: document.getElementById("dt-pad-top").value.trim(),
+        padding_bottom: document.getElementById("dt-pad-bottom").value.trim()
+      })
+    });
+    settingsDirty = false;
+    applyDetail(out.detail || {});
+    toast(out.message || "细节图设置已保存");
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -1753,6 +1916,20 @@ document.getElementById("prompt-reason-list").addEventListener("click", (event) 
 document.getElementById("prompt-versions").addEventListener("click", (event) => {
   const btn = event.target.closest("[data-restore]");
   if (btn) restorePrompt(btn.dataset.restore);
+});
+document.getElementById("prompt-template").addEventListener("change", (event) => {
+  state.promptTemplate = event.target.value;
+  loadPromptTemplate(event.target.value).catch((err) => toast(err.message, true));
+});
+document.getElementById("prompt-template-save").addEventListener("click", () => savePromptTemplate("save"));
+document.getElementById("prompt-template-merge").addEventListener("click", () => savePromptTemplate("merge"));
+document.getElementById("prompt-template-restore").addEventListener("click", () => savePromptTemplate("restore_official"));
+document.getElementById("prompt-suggest").addEventListener("click", suggestPrompts);
+document.getElementById("prompt-suggestion-adopt").addEventListener("click", adoptSuggestion);
+document.getElementById("dt-save").addEventListener("click", saveDetail);
+["dt-bg", "dt-pad-top", "dt-pad-bottom"].forEach((id) => {
+  document.getElementById(id).addEventListener("input", () => { settingsDirty = true; });
+  document.getElementById(id).addEventListener("change", () => { settingsDirty = true; });
 });
 document.getElementById("wm-save").addEventListener("click", saveWatermark);
 ["wm-text", "wm-size", "wm-color", "wm-font-custom"].forEach((id) => {

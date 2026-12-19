@@ -9,6 +9,10 @@ import numpy as np
 from PIL import Image
 
 _FLOOR = 90.0
+# 暗色中性部件（深蓝拉链、黑色扣子、深色内衬）也算主体，不能被当阴影清掉
+_DARK_FLOOR = 110.0
+# 只清除比这更亮的中性灰（模型画的浅灰投影），暗色中性像素保留
+_SHADOW_MIN = 130.0
 
 
 def _fill_holes(mask: np.ndarray) -> np.ndarray:
@@ -26,17 +30,24 @@ def soft_key(rgb: np.ndarray, floor: float = _FLOOR) -> tuple[np.ndarray, np.nda
     spread = rgb.max(axis=2) - rgb.min(axis=2)
     alpha = np.clip((255.0 - lo) / (255.0 - floor), 0.0, 1.0)
 
-    # 主体靠「暖色 + 有明度」判定；模型画的投影是中性灰，不能按暗度算主体
-    warm = ((spread > 22) & (alpha > 0.35)).astype(np.uint8)
-    if cv2.countNonZero(warm) < warm.size * 0.001:
-        # 白/米白/浅灰主体几乎没有色差：退回「比纯白暗一点」的明度掩膜，
-        # 否则 solid 为空，整图都会被当成背景清成透明。
-        warm = (lo < 250).astype(np.uint8)
-        warm = cv2.morphologyEx(warm, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    # 主体靠「暖色/带色 + 暗色」判定；模型画的投影是浅中性灰，不能按暗度算主体。
+    # 深色中性部件（拉链、扣子、内衬）同样属于衣物，必须算进主体，否则会被当投影抠掉。
+    warm = (((spread > 22) | (lo < _DARK_FLOOR)) & (alpha > 0.35)).astype(np.uint8)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(warm, 8)
     if count > 1:
         keep = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
         warm = (labels == keep).astype(np.uint8)
+    if cv2.countNonZero(warm) < warm.size * 0.02:
+        # 浅色主体（白/米白/浅灰）上只有 logo、印花是深色或带色时，上面的掩膜
+        # 只抓到小块配饰：退回「比纯白暗一点」的明度掩膜，避免整件主体被清成透明。
+        fallback = (lo < 250).astype(np.uint8)
+        fallback = cv2.morphologyEx(fallback, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(fallback, 8)
+        if count > 1:
+            keep = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+            fallback = (labels == keep).astype(np.uint8)
+        if cv2.countNonZero(fallback) > cv2.countNonZero(warm):
+            warm = fallback
     solid = cv2.morphologyEx(warm, cv2.MORPH_CLOSE, np.ones((31, 31), np.uint8))
     solid = _fill_holes(solid)
     if cv2.countNonZero(solid) == 0:
@@ -49,8 +60,9 @@ def soft_key(rgb: np.ndarray, floor: float = _FLOOR) -> tuple[np.ndarray, np.nda
     alpha = np.where(inner, 1.0, alpha).astype(np.float32)
     alpha = np.where(solid == 0, np.minimum(alpha, 0.98), alpha).astype(np.float32)
 
+    # 外圈只清浅中性灰投影；暗色中性像素（拉链、内衬、五金）保留，避免白底图出现缺口
     outer_band = (cv2.dilate(solid, np.ones((81, 81), np.uint8)) > 0) & (solid == 0)
-    shadowish = outer_band & (spread < 18)
+    shadowish = outer_band & (spread < 18) & (lo >= _SHADOW_MIN)
     alpha = np.where(shadowish, 0.0, alpha).astype(np.float32)
 
     # 只留最大连通域，去掉零散碎点与轮廓外的 1px 细丝

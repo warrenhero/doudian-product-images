@@ -159,6 +159,38 @@ def _service(staging):
             "queue": data.get("queue"), "current": data.get("current") or ""}
 
 
+def _check_board(config_path):
+    """审核表（飞书多维表格）是否已初始化并能连通；未启用 board 段时不出现该项。"""
+    if not config_path or not Path(config_path).exists():
+        return None
+    try:
+        from pipeline.config import load_config
+        cfg = load_config(Path(config_path))
+    except Exception:
+        return None
+    board = getattr(cfg, "board", None)
+    if board is None or not getattr(board, "enabled", False):
+        return None
+    if not (board.base_token and board.task_table_id):
+        return {"name": "board", "kind": "connector", "required": False, "ok": False,
+                "detail": "工作台未初始化", "hint": "运行 python scripts/setup_board.py 建表"}
+    cli = find_cli(board.lark_cli) or board.lark_cli
+    cmd = [cli, "base", "+base-get", "--base-token", board.base_token]
+    if board.identity:
+        cmd += ["--as", board.identity]
+    code, text = _run(cmd)
+    if code == 0:
+        if not getattr(board, "prompt_table_id", ""):
+            return {"name": "board", "kind": "connector", "required": True, "ok": True,
+                    "detail": "工作台已连接；品类提示词表未初始化",
+                    "hint": "运行 python scripts/setup_board.py 建立品类提示词表"}
+        return {"name": "board", "kind": "connector", "required": True, "ok": True,
+                "detail": "工作台与品类提示词表已连接", "hint": ""}
+    detail = (text.splitlines() or ["访问失败"])[0]
+    return {"name": "board", "kind": "connector", "required": True, "ok": False,
+            "detail": detail, "hint": "检查 lark-cli 登录，或重跑 python scripts/setup_board.py"}
+
+
 def _state_dir(result) -> Path:
     """按工作区 config.yaml 解析状态目录；旧配置没有 state.root 时沿用旧 staging 目录。"""
     if result.config_path:
@@ -184,6 +216,9 @@ def inspect(root=None, *, install=True):
         _check_feishu(),
         _check_node(),
     ]
+    board_check = _check_board(result.config_path)
+    if board_check is not None:
+        checks.append(board_check)
     payload = {
         "ok": all(item["ok"] for item in checks if item["required"]),
         "workspace": str(result.root),
@@ -207,12 +242,16 @@ def _print_human(payload):
             print(f"     → {item['hint']}")
     for note in payload["notes"]:
         print(f"- {note}")
-    svc = payload["service"]
-    if svc["heartbeat_age_seconds"] is None:
-        print("服务：控制台未运行（双击「启动控制台.bat」或运行 python scripts/console.py）")
+    board_item = next((c for c in payload["checks"] if c["name"] == "board"), None)
+    if board_item is not None and board_item["ok"]:
+        print("服务：审核表模式（python scripts/tick.py 一次巡视；由豆包工作定时任务触发，无常驻控制台）")
     else:
-        print(f"服务：执行器运行中，队列 {svc['queue']}，"
-              f"当前 {svc['current'] or '空闲'}")
+        svc = payload["service"]
+        if svc["heartbeat_age_seconds"] is None:
+            print("服务：控制台未运行（双击「启动控制台.bat」或运行 python scripts/console.py）")
+        else:
+            print(f"服务：执行器运行中，队列 {svc['queue']}，"
+                  f"当前 {svc['current'] or '空闲'}")
     print("环境就绪。" if payload["ok"] else "环境未就绪，按上面的提示处理后重跑。")
 
 

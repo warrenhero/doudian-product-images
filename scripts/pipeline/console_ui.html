@@ -537,8 +537,18 @@
                   <pre id="prompt-preview"></pre>
                 </details>
                 <div class="prompt-reasons" id="prompt-reasons" hidden>
-                  <h3>最近打回原因 <small>按当前品类统计，点「写入」追加到补充说明</small></h3>
+                  <h3>最近打回 / 自检失败原因 <small>按当前品类统计，点「写入」追加到补充说明</small></h3>
                   <div id="prompt-reason-list"></div>
+                  <div class="tile-grid single">
+                    <button class="tile" id="prompt-suggest" type="button">
+                      <span class="tile-text"><b>让豆包给修改建议</b><small>结合原因生成建议，人工确认后再保存</small></span>
+                    </button>
+                  </div>
+                  <div id="prompt-suggestion" hidden>
+                    <p class="hint" id="prompt-suggestion-summary"></p>
+                    <div id="prompt-suggestion-fields"></div>
+                    <button class="btn btn-ghost btn-mini" id="prompt-suggestion-adopt" type="button">采用建议填入表单</button>
+                  </div>
                 </div>
                 <div class="tile-grid single">
                   <button class="tile" id="prompt-save">
@@ -547,7 +557,95 @@
                   </button>
                 </div>
                 <div class="version-list" id="prompt-versions"></div>
+                <div class="template-box" id="prompt-templates">
+                  <h3>官方模板文件 <small>基础生图 / 分类 / 尺码等；官方更新后可对比、合并或恢复默认</small></h3>
+                  <div class="set-row">
+                    <div class="row-main">
+                      <b>模板</b>
+                      <small id="prompt-template-state">读取中…</small>
+                    </div>
+                    <div class="row-ctl">
+                      <select class="input" id="prompt-template"></select>
+                    </div>
+                  </div>
+                  <details class="prompt-preview" id="prompt-template-diff-box">
+                    <summary>查看与官方默认的差异</summary>
+                    <pre id="prompt-template-diff"></pre>
+                  </details>
+                  <label class="prompt-field">
+                    <span>模板内容（可直接编辑保存）</span>
+                    <textarea id="prompt-template-edit" rows="6"></textarea>
+                  </label>
+                  <div class="tile-grid three">
+                    <button class="tile" id="prompt-template-save" type="button">
+                      <span class="tile-text"><b>保存模板</b><small>自动留档，可回滚</small></span>
+                    </button>
+                    <button class="tile" id="prompt-template-merge" type="button">
+                      <span class="tile-text"><b>合并官方更新</b><small>保留本地修改</small></span>
+                    </button>
+                    <button class="tile" id="prompt-template-restore" type="button">
+                      <span class="tile-text"><b>恢复官方默认</b><small>覆盖本地内容</small></span>
+                    </button>
+                  </div>
+                </div>
                 <p class="hint" id="prompt-note"></p>
+              </div>
+            </section>
+
+            <section class="card" id="card-detail" data-card="detail" data-tone="detail" data-open="false">
+              <button class="card-head" type="button" aria-expanded="false" aria-controls="body-detail">
+                <span class="card-icon" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                       stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+                    <path d="M3 9h18M3 15h18"></path>
+                  </svg>
+                </span>
+                <div class="card-title">
+                  <h2>细节图</h2>
+                  <p>统一细节图背景色，上下可留白边；保存后下一款生效</p>
+                </div>
+                <div class="card-summary" id="sum-detail"></div>
+                <span class="pill" id="dt-state">读取中…</span>
+                <svg class="card-caret" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+              </button>
+              <div class="card-body" id="body-detail">
+                <div class="set-row">
+                  <div class="row-main">
+                    <b>背景色</b>
+                    <small>细节图主体外背景统一为此颜色，默认 #EFEFEF（RGB 239,239,239）</small>
+                  </div>
+                  <div class="row-ctl">
+                    <input class="wm-color" id="dt-bg" type="color" value="#efefef" aria-label="细节图背景色">
+                  </div>
+                </div>
+                <div class="set-row">
+                  <div class="row-main">
+                    <b>上留白</b>
+                    <small>细节图顶部留出的纯白边，默认 10 像素</small>
+                  </div>
+                  <div class="row-ctl">
+                    <input class="input scan" id="dt-pad-top" type="number" min="0" max="300" step="1" value="10">
+                    <span class="inline">像素</span>
+                  </div>
+                </div>
+                <div class="set-row">
+                  <div class="row-main">
+                    <b>下留白</b>
+                    <small>细节图底部留出的纯白边，默认 10 像素</small>
+                  </div>
+                  <div class="row-ctl">
+                    <input class="input scan" id="dt-pad-bottom" type="number" min="0" max="300" step="1" value="10">
+                    <span class="inline">像素</span>
+                  </div>
+                </div>
+                <div class="tile-grid single">
+                  <button class="tile" id="dt-save">
+                    <span class="tile-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"></path><path d="M17 21v-8H7v8M7 3v5h8"></path></svg></span>
+                    <span class="tile-text"><b>保存细节图设置</b><small>写回 config.yaml</small></span>
+                  </button>
+                </div>
+                <p class="hint">背景色用于细节图底色；上下留白边固定为纯白色。修改后若执行器正在运行，会在当前款完成后重启生效。</p>
               </div>
             </section>
 

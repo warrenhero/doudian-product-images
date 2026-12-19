@@ -12,6 +12,8 @@
 文件改动按 mtime+size 自动失效缓存，保存后下一次生图即生效，无需重启。
 """
 
+import difflib
+import hashlib
 import json
 import os
 import re
@@ -91,7 +93,279 @@ def ensure_prompts(root: Path, source: Path | None = None) -> list[str]:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
         copied.append(rel.as_posix())
+    _record_baselines(root, source)
     return copied
+
+
+# ---------------------------------------------------------------------------
+# 官方模板版本、差异与三方合并
+
+META_FILE = ".official.json"
+TEMPLATE_MAX_CHARS = 50000
+STATE_LABELS = {
+    "same": "已是最新",
+    "update": "官方有更新",
+    "both": "双方都有修改",
+    "local": "本地已修改",
+    "diverged": "与官方不同（无基线）",
+}
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _meta_path(root: Path) -> Path:
+    return Path(root) / META_FILE
+
+
+def _read_meta(root: Path) -> dict:
+    try:
+        data = json.loads(_meta_path(root).read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("files"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"files": {}}
+
+
+def _write_meta(root: Path, meta: dict) -> None:
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    tmp = _meta_path(root).with_name(META_FILE + ".tmp")
+    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(_meta_path(root))
+
+
+def _official_files(source: Path | None = None) -> list[str]:
+    source = Path(source or DEFAULT_ROOT)
+    if not source.is_dir():
+        return []
+    return sorted(p.name for p in source.glob("*.md") if p.is_file())
+
+
+def _record_baselines(root: Path, source: Path | None = None) -> None:
+    """给没有基线的官方模板建档；已有基线不随程序升级自动变化。"""
+    root = Path(root)
+    source = Path(source or DEFAULT_ROOT)
+    meta = _read_meta(root)
+    entries = meta.setdefault("files", {})
+    changed = False
+    for name in _official_files(source):
+        if name in entries:
+            continue
+        local = root / name
+        if not local.is_file():
+            continue
+        local_text = local.read_text(encoding="utf-8")
+        official_text = (source / name).read_text(encoding="utf-8")
+        if local_text == official_text:
+            entries[name] = {"baseline_hash": _sha(official_text),
+                             "baseline_text": official_text}
+        else:
+            # 旧工作区升级：无法判断差异来自客户修改还是官方更新，留空基线
+            entries[name] = {"baseline_hash": "", "baseline_text": ""}
+        changed = True
+    if changed:
+        _write_meta(root, meta)
+
+
+def _set_baseline(root: Path, name: str, text: str) -> None:
+    meta = _read_meta(root)
+    meta.setdefault("files", {})[name] = {
+        "baseline_hash": _sha(text), "baseline_text": text}
+    _write_meta(root, meta)
+
+
+def _template_item(root: Path, name: str, official_text: str, entry: dict) -> dict:
+    local_path = Path(root) / name
+    local_text = local_path.read_text(encoding="utf-8") if local_path.is_file() else ""
+    local_hash = _sha(local_text)
+    official_hash = _sha(official_text)
+    baseline_hash = str(entry.get("baseline_hash") or "")
+    baseline_known = bool(baseline_hash)
+    local_changed = baseline_known and local_hash != baseline_hash
+    official_changed = baseline_known and official_hash != baseline_hash
+    if local_hash == official_hash:
+        state = "same"
+    elif not baseline_known:
+        state = "diverged"
+    elif not local_changed and official_changed:
+        state = "update"
+    elif local_changed and not official_changed:
+        state = "local"
+    else:
+        state = "both"
+    diff = "".join(difflib.unified_diff(
+        local_text.splitlines(keepends=True), official_text.splitlines(keepends=True),
+        fromfile=f"本地/{name}", tofile=f"官方/{name}"))
+    return {
+        "name": name,
+        "state": state,
+        "state_label": STATE_LABELS[state],
+        "local_changed": local_changed,
+        "official_changed": official_changed,
+        "baseline_known": baseline_known,
+        "local_hash": local_hash,
+        "official_hash": official_hash,
+        "baseline_hash": baseline_hash,
+        "diff": diff,
+    }
+
+
+def template_status(root: Path, source: Path | None = None) -> list[dict]:
+    """每个官方模板文件的状态：是否最新、官方有更新、本地已修改或双方都改。"""
+    root = Path(root)
+    source = Path(source or DEFAULT_ROOT)
+    _record_baselines(root, source)
+    meta = _read_meta(root).get("files", {})
+    items: list[dict] = []
+    for name in _official_files(source):
+        official_text = (source / name).read_text(encoding="utf-8")
+        items.append(_template_item(root, name, official_text, meta.get(name) or {}))
+    return items
+
+
+def _require_template(name: str, source: Path | None = None) -> str:
+    name = Path(str(name or "")).name
+    if name not in _official_files(source):
+        raise ValueError(f"模板文件不存在：{name}")
+    return name
+
+
+def template_detail(root: Path, name: str, source: Path | None = None) -> dict:
+    """单个模板的本地/官方全文与差异，供控制台对比、编辑、合并。"""
+    root = Path(root)
+    source = Path(source or DEFAULT_ROOT)
+    name = _require_template(name, source)
+    _record_baselines(root, source)
+    official_text = (source / name).read_text(encoding="utf-8")
+    entry = (_read_meta(root).get("files") or {}).get(name) or {}
+    item = _template_item(root, name, official_text, entry)
+    local_path = root / name
+    item.update({
+        "local": local_path.read_text(encoding="utf-8") if local_path.is_file() else "",
+        "official": official_text,
+        "merge_available": bool(entry.get("baseline_hash")),
+        "baseline": str(entry.get("baseline_text") or ""),
+    })
+    return item
+
+
+def save_template(root: Path, name: str, content: str, source: Path | None = None) -> dict:
+    """直接编辑某个模板文件（含 classify/size 等），保存前自动留档。"""
+    root = Path(root)
+    source = Path(source or DEFAULT_ROOT)
+    name = _require_template(name, source)
+    text = str(content or "")
+    if not text.strip():
+        raise ValueError("模板内容不能为空")
+    if len(text) > TEMPLATE_MAX_CHARS:
+        raise ValueError(f"模板内容最多 {TEMPLATE_MAX_CHARS} 字")
+    if not text.endswith("\n"):
+        text += "\n"
+    snapshot(root, label=f"保存模板 {name}")
+    target = root / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name("." + target.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    tmp.replace(target)
+    os.utime(target, None)
+    return template_detail(root, name, source)
+
+
+def apply_official(root: Path, name: str, source: Path | None = None) -> dict:
+    """恢复某个模板为当前官方默认（覆盖本地内容），并把基线更新到当前官方。"""
+    root = Path(root)
+    source = Path(source or DEFAULT_ROOT)
+    name = _require_template(name, source)
+    official_text = (source / name).read_text(encoding="utf-8")
+    snapshot(root, label=f"恢复官方默认 {name}")
+    target = root / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name("." + target.name + ".tmp")
+    tmp.write_text(official_text, encoding="utf-8", newline="\n")
+    tmp.replace(target)
+    os.utime(target, None)
+    _set_baseline(root, name, official_text)
+    return template_detail(root, name, source)
+
+
+def _hunks(base: list[str], other: list[str]) -> list[tuple[int, int, list[str]]]:
+    sm = difflib.SequenceMatcher(None, base, other, autojunk=False)
+    out: list[tuple[int, int, list[str]]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag != "equal":
+            out.append((i1, i2, other[j1:j2]))
+    return out
+
+
+def _overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    a1, a2 = a
+    b1, b2 = b
+    if a1 == a2 and b1 == b2:
+        return a1 == b1
+    if a1 == a2:
+        return b1 < a1 < b2
+    if b1 == b2:
+        return a1 < b1 < a2
+    return a1 < b2 and b1 < a2
+
+
+def three_way_merge(base: str, local: str, official: str) -> tuple[str, int]:
+    """按行三方合并；重叠改动保留本地并计入冲突数。返回（合并文本，冲突数）。"""
+    base_lines = base.splitlines(keepends=True)
+    local_hunks = _hunks(base_lines, local.splitlines(keepends=True))
+    official_hunks = _hunks(base_lines, official.splitlines(keepends=True))
+    chosen: list[tuple[int, int, list[str]]] = []
+    conflicts = 0
+    for hunk in official_hunks:
+        clash = False
+        for mine in local_hunks:
+            if _overlap(hunk[:2], mine[:2]):
+                if hunk[2] == mine[2]:
+                    # 双方做了同样修改
+                    clash = True
+                    break
+                conflicts += 1
+                clash = True
+                break
+        if not clash:
+            chosen.append(hunk)
+    chosen.extend(local_hunks)
+    chosen.sort(key=lambda h: (h[0], h[1]))
+    out: list[str] = []
+    pos = 0
+    for i1, i2, repl in chosen:
+        if i1 < pos:
+            continue
+        out.extend(base_lines[pos:i1])
+        out.extend(repl)
+        pos = i2
+    out.extend(base_lines[pos:])
+    return "".join(out), conflicts
+
+
+def merge_official(root: Path, name: str, source: Path | None = None) -> dict:
+    """把官方更新合并进本地模板，保留本地未冲突的修改。"""
+    root = Path(root)
+    source = Path(source or DEFAULT_ROOT)
+    name = _require_template(name, source)
+    detail = template_detail(root, name, source)
+    if not detail["merge_available"]:
+        raise ValueError("缺少官方基线，无法自动合并；请手动编辑或恢复官方默认")
+    merged, conflicts = three_way_merge(
+        detail["baseline"], detail["local"], detail["official"])
+    snapshot(root, label=f"合并官方更新 {name}")
+    target = root / name
+    tmp = target.with_name("." + target.name + ".tmp")
+    tmp.write_text(merged, encoding="utf-8", newline="\n")
+    tmp.replace(target)
+    os.utime(target, None)
+    _set_baseline(root, name, detail["official"])
+    result = template_detail(root, name, source)
+    result["conflicts"] = conflicts
+    return result
 
 
 def read(root: Path, name: str) -> str:

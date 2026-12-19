@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable
 
 from pipeline import (audit, classify, feishu, intake, layout, refine, size_chart,
-                      staging, verify)
+                      staging, verify, visual_verify)
 from pipeline import prompts as prompt_store
 from pipeline.config import Config
 from pipeline.doubao import (DailyLimit, DailyLimitReached, _default_exec, command,
@@ -115,6 +115,8 @@ class Deps:
     archive_selected_fn: Callable[..., object] | None = None
     archive_finals_fn: Callable[..., object] | None = None
     size_fn: Callable[[Path, Selection, Path], list[Path]] | None = None
+    visual_verify_fn: Callable[..., dict[str, str]] | None = None
+    """visual_verify_fn(product_dir, selection, refined, work_dir, version) -> {原图文件: 问题描述}"""
 
 
 def build_deps(cfg: Config, rules_root: Path | None = None,
@@ -253,7 +255,10 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
                                      feedback=feedback, only=only,
                                      variants=cfg.variants,
                                      prompts_root=prompts_root,
-                                     progress=progress, reuse=reuse)
+                                     progress=progress, reuse=reuse,
+                                     detail_bg=getattr(
+                                         getattr(cfg, "detail", None),
+                                         "background", "#EFEFEF"))
 
     def size_fn(product_dir: Path, selection: Selection, out_dir: Path) -> list[Path]:
         """识别手写尺码表并按模板渲染；没有 model_size 原图时直接返回空。"""
@@ -284,9 +289,79 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
     def verify_detail_fn(product: Path, original: Path) -> Verdict:
         return verify.verify_detail(product, original, cfg.verify)
 
+    def visual_verify_fn(product_dir: Path, selection: Selection,
+                         refined: RefineResult, work_dir: Path,
+                         version: int) -> dict[str, str]:
+        """豆包视觉自检：把原图与主图/细节图成品成对对比，返回未通过的图与原因。
+
+        提示词在 `prompts/visual_check.md`；任何调用/解析异常都只记审计，不阻断交付。
+        """
+        if not bool((cfg.verify or {}).get("visual_check", True)):
+            return {}
+        source = input_root(product_dir, cfg.input_dir)
+        entries: list[tuple[str, str, Path, Path]] = []
+        seen: set[str] = set()
+
+        def add(name: str, kind: str, original: Path, generated: Path) -> None:
+            key = Path(name).name
+            if key in seen or not original.is_file() or not Path(generated).is_file():
+                return
+            seen.add(key)
+            entries.append((key, kind, original, Path(generated)))
+
+        if refined.assets:
+            for asset in refined.assets:
+                if asset.kind == "main" and asset.original:
+                    add(asset.original, "主图", source / asset.original, asset.path)
+                elif asset.kind == "detail" and asset.original:
+                    add(asset.original, "细节图", source / asset.original, asset.path)
+        else:
+            if refined.main_png is not None and selection.main:
+                add(selection.main, "主图", source / Path(selection.main).name,
+                    refined.main_png)
+            by_name = {p.name: p for p in refined.detail_jpgs}
+            for index, name in enumerate(selection.details, start=1):
+                target = by_name.get(f"细节图-{index}.jpg")
+                if target is not None:
+                    add(Path(name).name, "细节图", source / Path(name).name, target)
+        if not entries:
+            return {}
+        work = _fresh_dir(Path(work_dir))
+        (work / "in").mkdir(parents=True, exist_ok=True)
+        pair_defs = []
+        for index, (file, kind, original, generated) in enumerate(entries, start=1):
+            orig_rel, gen_rel = visual_verify.prepare_pair(
+                original, generated, work / "in", index)
+            pair_defs.append({"file": file, "kind": kind,
+                              "original": orig_rel, "generated": gen_rel})
+        batch = batch_of(version)
+        try:
+            template = prompt_store.read(prompts_root, "visual_check.md")
+            prompt = visual_verify.build_prompt(template, selection.category, pair_defs)
+            code, output = _exec_doubao(
+                command(work, cfg.doubao), work, cfg.doubao.timeout_seconds,
+                lambda: None, stdin_text=prompt, limit=limit)
+        except Exception as exc:
+            audit.append(product_dir, batch, product_dir.name, "visual_check",
+                         {"skipped": f"{type(exc).__name__}: {exc}"})
+            return {}
+        if code != 0 or is_quota_exhausted(output):
+            audit.append(product_dir, batch, product_dir.name, "visual_check", {
+                "skipped": "额度用尽" if is_quota_exhausted(output) else f"code={code}",
+                "checked": [p["file"] for p in pair_defs],
+            })
+            return {}
+        failures = visual_verify.parse_results(output, [p["file"] for p in pair_defs])
+        audit.append(product_dir, batch, product_dir.name, "visual_check", {
+            "checked": [p["file"] for p in pair_defs], "failures": failures,
+        })
+        return {name: "；".join(issues) for name, issues in failures.items()}
+
     def layout_fn(refined: RefineResult, out_dir: Path, category: str, material: str) -> list[Path]:
+        detail_cfg = getattr(cfg, "detail", None)
         return layout.render_all(refined, out_dir, category, material, layout_rules,
-                                 asdict(cfg.watermark))
+                                 asdict(cfg.watermark),
+                                 detail=asdict(detail_cfg) if detail_cfg is not None else None)
 
     def archive_fn(staging_dir: Path, product_dir: Path, backup_dir: Path,
                    category: str | None) -> object:
@@ -320,6 +395,7 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
         refine_fn=refine_fn,
         verify_main_fn=verify_main_fn,
         verify_detail_fn=verify_detail_fn,
+        visual_verify_fn=visual_verify_fn,
         layout_fn=layout_fn,
         archive_fn=archive_fn,
         archive_selected_fn=archive_selected_fn,

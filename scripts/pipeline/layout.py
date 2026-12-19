@@ -1,16 +1,18 @@
 """抖音层排版：细节图落版、白底主图、单主图与功能图（全部 PIL 实现）。
 
-画布、dpi、背景色、注释表从 rules/layout.yaml 读取，水印文案/字体/字号/颜色/
-位置从工作区 config.yaml 的 watermark 段读取。
+画布、dpi、背景色、注释表从 rules/layout.yaml 读取，细节图背景色与上下留白
+从工作区 config.yaml 的 detail 段读取，水印文案/字体/字号/颜色/位置从
+工作区 config.yaml 的 watermark 段读取。
 """
 
 import os
+import re
 import sys
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageColor, ImageDraw, ImageFont
+from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
 
 from pipeline import imaging, segment
 from pipeline.refine import RefineResult
@@ -20,7 +22,7 @@ _SUBJECT_HEIGHT_RATIO = 0.65
 # 背景分档亮度阈值（luma = 0.299R + 0.587G + 0.114B）
 _LIGHT_LUMA = 200.0
 _DARK_LUMA = 45.0
-# 主色采样的缩略尺寸（取平均色用，避免对 6000×4000 逐像素计算）
+# 主色采样的缩略尺寸（取平均色用，避免对整张大图逐像素计算）
 _DOMINANT_SAMPLE = (64, 64)
 # 注释字体（需带中文字形）与颜色；缺失时回退 Pillow 默认字体
 _NOTE_FONT_NAME = "msyh.ttc"
@@ -41,6 +43,14 @@ _COLLAGE_MARGIN = 60
 _COLLAGE_NOTE_BAND = 120
 _COLLAGE_FABRIC_SIZE = 480
 _JPEG_QUALITY = 95
+_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+# 细节图默认版式（工作区 config.yaml 的 detail 段可覆盖）
+_DEFAULT_DETAIL_BG = "#EFEFEF"
+_DEFAULT_DETAIL_PADDING = 10
+_DETAIL_PADDING_MAX = 300
+_DETAIL_PADDING_COLOR = "#FFFFFF"
+# 与 segment/_background_color 一致的四角取色比例
+_CORNER_RATIO = 0.08
 
 
 def pick_background(dominant: tuple[int, int, int], category: str, rule: dict) -> str:
@@ -203,13 +213,74 @@ def _draw_watermark(canvas: Image.Image, watermark: dict, rule: dict) -> None:
     canvas.paste(Image.new("RGB", ink.size, color), (x, y), ink)
 
 
-def render_detail(src: Path, out: Path, bg: str, watermark: dict, rule: dict) -> Path:
-    """源图按主体居中裁 1:1 → 缩放到画布 → 铺背景 → 叠水印。
+def _detail_options(detail: dict | None) -> tuple[str, tuple[int, int]]:
+    """取出细节图背景色与上下留白；非法值回落默认。"""
+    raw = detail if isinstance(detail, dict) else {}
+    bg = str(raw.get("background") or "").strip()
+    if not _COLOR_RE.match(bg):
+        bg = _DEFAULT_DETAIL_BG
+    bg = bg.upper()
 
-    6000×4000 裁成方形时只能留中间 4000 宽，按主体 bbox 中心取窗口，
-    保证本张要展示的部位（袖口/领口）不被居中裁掉。
+    def padding(key: str) -> int:
+        value = raw.get(key, _DEFAULT_DETAIL_PADDING)
+        if isinstance(value, bool):
+            return _DEFAULT_DETAIL_PADDING
+        if isinstance(value, int):
+            number = value
+        elif isinstance(value, float) and value.is_integer():
+            number = int(value)
+        elif isinstance(value, str):
+            text = value.strip()
+            if not (text.isascii() and text.isdigit() and len(text) <= 4):
+                return _DEFAULT_DETAIL_PADDING
+            number = int(text)
+        else:
+            return _DEFAULT_DETAIL_PADDING
+        if 0 <= number <= _DETAIL_PADDING_MAX:
+            return number
+        return _DEFAULT_DETAIL_PADDING
+
+    return bg, (padding("padding_top"), padding("padding_bottom"))
+
+
+def _corner_color(rgb: np.ndarray) -> np.ndarray:
+    """四角小方块的逐通道中位色，作为当前背景色。"""
+    height, width = rgb.shape[:2]
+    bh = max(1, int(height * _CORNER_RATIO))
+    bw = max(1, int(width * _CORNER_RATIO))
+    corners = np.concatenate(
+        [rgb[:bh, :bw], rgb[:bh, -bw:], rgb[-bh:, :bw], rgb[-bh:, -bw:]], axis=0
+    ).reshape(-1, 3)
+    return np.median(corners, axis=0).astype(np.float32)
+
+
+def _unify_background(img: Image.Image, target: tuple[int, int, int]) -> Image.Image:
+    """把主体外的背景按当前底色整体平移到目标色，保留主体与阴影层次。
+
+    无主体（满幅面料特写）时原样返回，不误改面料像素。
+    """
+    rgb = np.asarray(img.convert("RGB"))
+    mask = segment.segment_subject(img)
+    if not mask.any():
+        return img.convert("RGB")
+    delta = np.array(target, dtype=np.float32) - _corner_color(rgb)
+    arr = rgb.astype(np.float32)
+    background = ~mask
+    arr[background] = np.clip(arr[background] + delta, 0.0, 255.0)
+    return Image.fromarray(np.round(arr).astype(np.uint8))
+
+
+def render_detail(src: Path, out: Path, bg: str, watermark: dict, rule: dict,
+                  padding: tuple[int, int] = (0, 0)) -> Path:
+    """源图按主体居中裁 1:1 → 统一背景色 → 上下留纯白边 → 叠水印。
+
+    细节图精修产物已是 1200×1200 时不做裁切，只统一背景并叠水印；
+    源图不是方形时按主体 bbox 中心取窗口，保证本张要展示的部位不被居中裁掉。
     """
     w, h = rule["canvas"]
+    pad_top = max(0, int(padding[0]))
+    pad_bottom = max(0, int(padding[1]))
+    content_h = max(1, h - pad_top - pad_bottom)
     with Image.open(src) as img:
         rgb = img.convert("RGB")
     side = min(rgb.size)
@@ -220,10 +291,13 @@ def render_detail(src: Path, out: Path, bg: str, watermark: dict, rule: dict) ->
         center_x = (int(cols[0]) + int(cols[-1])) // 2
         left = min(max(center_x - side // 2, 0), rgb.width - side)
     top = (rgb.height - side) // 2
-    square = rgb.crop((left, top, left + side, top + side)).convert("RGBA")
-    square = square.resize((w, h), Image.Resampling.LANCZOS)
-    base = Image.new("RGB", (w, h), ImageColor.getrgb(bg))
-    base.paste(square, (0, 0), square)
+    square = rgb.crop((left, top, left + side, top + side))
+    content = ImageOps.fit(square, (w, content_h), Image.Resampling.LANCZOS)
+    bg_rgb = ImageColor.getrgb(bg)
+    content = _unify_background(content, bg_rgb)
+    # 留白边固定纯白，不随细节图背景色变化
+    base = Image.new("RGB", (w, h), ImageColor.getrgb(_DETAIL_PADDING_COLOR))
+    base.paste(content, (0, pad_top))
     _draw_watermark(base, watermark, rule)
     return _save(base, out, rule["dpi"])
 
@@ -285,28 +359,28 @@ def render_feature_collage(png: Path, fabric: Path | None, note: str | None,
 
 
 def render_all(refined: RefineResult, out_dir: Path, category: str, material: str,
-               rule: dict, watermark: dict) -> list[Path]:
-    """细节图按各自主色选背景排版为 细节图-1..N；main_png 非 None 时白底图续编为 细节图-(N+1)（纯白无水印）。
+               rule: dict, watermark: dict, detail: dict | None = None) -> list[Path]:
+    """细节图统一背景色与上下留白排版为 细节图-1..N；main_png 非 None 时白底图续编（纯白无水印）。
 
     material 参数当前未使用：功能图不在此产出，由调用方另行调用 render_feature_collage。
     main_png 为 None 时只返回细节图；单主图同样由调用方产出。
+    detail 为 config.yaml 的 detail 段：background / padding_top / padding_bottom。
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     outputs: list[Path] = []
+    bg, padding = _detail_options(detail)
     if refined.assets:
-        # 按版本：细节图逐版各出一张 1200，背景统一客户浅灰
-        bg = rule["backgrounds"]["light"]
+        # 按版本：细节图逐版各出一张 1200，背景统一为客户配置色
         for asset in refined.assets:
             if asset.kind != "detail":
                 continue
             outputs.append(render_detail(asset.path, out_dir / f"{asset.path.stem}.jpg",
-                                         bg, watermark, rule))
+                                         bg, watermark, rule, padding=padding))
         return outputs
     for index, src in enumerate(refined.detail_jpgs, start=1):
-        bg = pick_background(_dominant_color(src), category, rule)
         outputs.append(render_detail(src, out_dir / f"细节图-{index}.jpg", bg,
-                                     watermark, rule))
+                                     watermark, rule, padding=padding))
     if refined.main_png is not None:
         white_index = len(refined.detail_jpgs) + 1
         outputs.append(render_white_main(refined.main_png,

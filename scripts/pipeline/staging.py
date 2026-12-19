@@ -9,7 +9,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
+
+from pipeline import segment
 
 VERSION_SUBDIRS =("work", "out", "refined", "layout", "detail3x4", "preview", "size")
 FINALS_SUBDIR = "03_成图"
@@ -184,7 +187,7 @@ MAIN_3X4_DIR = "main3x4"
 
 
 def crop_main_3x4(src: Path, out: Path) -> Path:
-    """把 1:1 主图裁成 3:4（宽:高 = 0.75）：保持全高，从主体中心取宽度。
+    """把 1:1 主图（1200×1200）裁成 3:4（900×1200）：保持全高，从主体中心取宽度。
 
     主体按 alpha 求 bbox；主体比裁切窗口宽时整体等比缩小后居中，
     保证左右不切掉主体（模板要求 3:4 不得切画面主体）。
@@ -225,20 +228,66 @@ DETAIL_3X4_RATIO = 0.75
 DETAIL_3X4_BG = (220, 219, 213)
 
 
+def _corner_color(rgb: Image.Image) -> tuple[int, int, int]:
+    """四角小方块各自缩成 1 像素后取中位色，作为补齐画布的背景色。"""
+    width, height = rgb.size
+    size = max(1, min(width, height) // 50)
+    boxes = (
+        (0, 0, size, size),
+        (width - size, 0, width, size),
+        (0, height - size, size, height),
+        (width - size, height - size, width, height),
+    )
+    samples = [rgb.crop(box).resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))
+               for box in boxes]
+    return tuple(sorted(sample[channel] for sample in samples)[1]
+                 for channel in range(3))
+
+
+def _subject_span(mask: np.ndarray) -> tuple[int, int] | None:
+    """主体掩膜的最左、最右列（含端点）；掩膜为空返回 None。"""
+    cols = np.flatnonzero(np.any(mask, axis=0))
+    if cols.size == 0:
+        return None
+    return int(cols[0]), int(cols[-1])
+
+
 def crop_detail_3x4(src: Path, out: Path) -> Path:
-    """把 1:1 细节图裁成 3:4（宽:高 = 0.75）：保持全高，画面居中取宽。"""
+    """把 1:1 细节图裁成 3:4（900×1200）：保持全高，按主体位置取宽。
+
+    背景色距离法自动识别主体：主体比裁切窗口窄时窗口对准主体中心，保证
+    关键展示部位完整；主体比窗口宽且未贴边时整图等比缩小、上下补背景色，
+    不硬裁主体；铺满画面的贴边特写照常居中裁切，不缩成带边框的小图。
+    """
     src = Path(src)
     out = Path(out)
     with Image.open(src) as img:
         rgb = img.convert("RGB")
     width, height = rgb.size
     crop_w = max(1, round(height * DETAIL_3X4_RATIO))
+    bg = _corner_color(rgb)
     if crop_w >= width:
-        canvas = Image.new("RGB", (crop_w, height), DETAIL_3X4_BG)
+        canvas = Image.new("RGB", (crop_w, height), bg)
         canvas.paste(rgb, ((crop_w - width) // 2, 0))
     else:
-        x0 = (width - crop_w) // 2
-        canvas = rgb.crop((x0, 0, x0 + crop_w, height))
+        span = _subject_span(segment.segment_subject(rgb))
+        left, right = span if span is not None else (0, width - 1)
+        subject_w = right - left + 1
+        touches_edge = left <= 1 or right >= width - 2
+        if subject_w > crop_w and not touches_edge:
+            scale = crop_w / subject_w
+            scaled = rgb.resize(
+                (max(1, round(width * scale)), max(1, round(height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+            x0 = min(max(round(left * scale), 0), max(0, scaled.width - crop_w))
+            window = scaled.crop((x0, 0, x0 + crop_w, scaled.height))
+            canvas = Image.new("RGB", (crop_w, height), bg)
+            canvas.paste(window, (0, (height - scaled.height) // 2))
+        else:
+            center = (left + right + 1) // 2
+            x0 = min(max(center - crop_w // 2, 0), width - crop_w)
+            canvas = rgb.crop((x0, 0, x0 + crop_w, height))
     out.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out, "JPEG", quality=95, dpi=(300, 300))
     return out
@@ -318,7 +367,7 @@ def _final_items(selection, variants: tuple[str, ...],
         label = label_of[pick(key)]
         items.append((key, "layout", f"细节图-{index}-{label}.jpg",
                       f"细节图/{index:02d}_细节图.jpg"))
-        # 1:1 细节图同时派生 3:4（900×1200，居中裁切），与 细节图/ 同名同序
+        # 1:1 细节图同时派生 3:4（900×1200，自动识别主体裁剪），与 细节图/ 同名同序
         items.append((key, "detail3x4", f"细节图-{index}-{label}.jpg",
                       f"细节图3x4/{index:02d}_细节图.jpg"))
 

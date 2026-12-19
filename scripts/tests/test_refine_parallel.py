@@ -17,10 +17,9 @@ IRON = "成品图"
 
 @pytest.fixture(autouse=True)
 def _fast_images(monkeypatch):
-    """小画布 + 桩掉超分/构图/软键，测试只关注并发与顺序。"""
+    """小画布 + 桩掉构图/软键，测试只关注并发与顺序。"""
     monkeypatch.setattr(refine, "MAIN_CANVAS", (64, 64))
     monkeypatch.setattr(refine, "DETAIL_SIZE", (64, 40))
-    monkeypatch.setattr(refine.upscale, "upscale", lambda img, edge: img)
     monkeypatch.setattr(refine, "_fit_detail", lambda img: img)
     monkeypatch.setattr(
         refine, "normalize_composition",

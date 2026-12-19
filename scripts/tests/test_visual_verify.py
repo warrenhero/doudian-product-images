@@ -1,0 +1,154 @@
+"""豆包视觉自检：解析、合入验收结论、编排器关联失败与依赖调用。"""
+
+import json
+from types import SimpleNamespace
+
+from PIL import Image
+
+from pipeline import deps as deps_mod
+from pipeline import verify, visual_verify
+from pipeline.config import (Config, DoubaoConfig, FeishuConfig,
+                             ReferenceConfig, _parse_time)
+from pipeline.deps import build_deps
+from pipeline.doubao import DailyLimit
+from pipeline.orchestrator import Orchestrator, _reason
+from pipeline.refine import RefineResult, RefinedAsset
+from pipeline.select import Selection
+from pipeline.verify import MetricResult, Verdict
+
+
+def test_build_prompt_fills_pairs():
+    template = "品类：{{category}}\n{{pairs}}"
+    pairs = [{"file": "细节1.jpg", "kind": "细节图",
+              "original": "in/01_orig.jpg", "generated": "in/01_gen.jpg"}]
+
+    text = visual_verify.build_prompt(template, "top", pairs)
+
+    assert "品类：top" in text
+    assert "细节1.jpg" in text and "细节图" in text
+    assert "in/01_orig.jpg" in text and "in/01_gen.jpg" in text
+
+
+def test_parse_results_accepts_fenced_json_and_filters_files():
+    raw = """说明文字
+```json
+{"results": [
+  {"file": "主图.jpg", "passed": true, "issues": []},
+  {"file": "细节1.jpg", "passed": false, "issues": ["一只袖子变两只"]},
+  {"file": "不存在.jpg", "passed": false, "issues": ["忽略"]}
+]}
+```"""
+    got = visual_verify.parse_results(raw, ["主图.jpg", "细节1.jpg"])
+
+    assert got == {"细节1.jpg": ["一只袖子变两只"]}
+
+
+def test_parse_results_without_valid_json_returns_empty():
+    assert visual_verify.parse_results("看不清", ["主图.jpg"]) == {}
+    assert visual_verify.parse_results('{"results": []}', ["主图.jpg"]) == {}
+
+
+def test_with_visual_failure_marks_verdict_failed_first():
+    base = Verdict(True, [MetricResult("size", 1.0, True, "1200x1200")], [], [])
+
+    failed = verify.with_visual_failure(base, "缝线变粗")
+
+    assert failed.passed is False
+    assert failed.failed == ["visual"]
+    assert _reason(failed) == "视觉自检：缝线变粗"
+    assert _reason(verify.with_visual_failure(base, "")) == "全部通过"
+
+
+def test_orchestrator_verify_merges_visual_failures(tmp_path):
+    product = tmp_path / "产品A"
+    source = product / "01_原始资料"
+    source.mkdir(parents=True)
+    for name in ("主图.jpg", "细节1.jpg"):
+        (source / name).write_bytes(b"x")
+    main_out, detail_out = tmp_path / "out_main.png", tmp_path / "out_detail.jpg"
+    main_out.write_bytes(b"x")
+    detail_out.write_bytes(b"x")
+    selection = Selection(main="主图.jpg", details=["细节1.jpg"], category="top")
+    refined = RefineResult(assets=[
+        RefinedAsset(kind="main", variant="iron", path=main_out, original="主图.jpg"),
+        RefinedAsset(kind="detail", variant="iron", path=detail_out, original="细节1.jpg"),
+    ])
+
+    class FakeDeps:
+        verify_main_fn = staticmethod(lambda *a, **k: Verdict(True, [], [], []))
+        verify_detail_fn = staticmethod(lambda *a, **k: Verdict(True, [], [], []))
+        visual_verify_fn = staticmethod(
+            lambda *a, **k: {"细节1.jpg": "面料平纹变斜纹"})
+
+    orch = object.__new__(Orchestrator)
+    orch.cfg = SimpleNamespace(input_dir="01_原始资料")
+    orch.deps = FakeDeps()
+
+    results = orch._verify(product, selection, refined, tmp_path / "v1", 1)
+
+    by_name = dict(results)
+    assert by_name["主图.jpg"].passed is True
+    assert by_name["细节1.jpg"].passed is False
+    assert by_name["细节1.jpg"].failed == ["visual"]
+    assert _reason(by_name["细节1.jpg"]) == "视觉自检：面料平纹变斜纹"
+
+
+def _cfg(tmp_path, visual_check=True):
+    doubao = DoubaoConfig(cli="doubao.cmd", timeout_seconds=60, occupied_retries=0,
+                          occupied_retry_delay=0, kill_gui=False, kill_image="",
+                          work_max_edge=2000, daily_task_limit=10)
+    return Config(
+        watch_root=tmp_path / "watch", staging_root=tmp_path / "staging", settle_seconds=0,
+        run_window=(_parse_time("19:00"), _parse_time("08:00")), doubao=doubao,
+        feishu=FeishuConfig(chat_id="", review_timeout_hours=12, expire_hours=24,
+                            lark_cli="lark"),
+        verify={"visual_check": visual_check},
+        reference=ReferenceConfig(enabled=False, max_images=2, archive_root=tmp_path / "ref"),
+        input_dir="01_原始资料", variants=("iron",))
+
+
+def test_deps_visual_verify_calls_doubao_and_returns_failures(tmp_path, monkeypatch):
+    product = tmp_path / "watch" / "2026-12-19" / "p1"
+    source = product / "01_原始资料"
+    source.mkdir(parents=True)
+    Image.new("RGB", (64, 64), (230, 230, 230)).save(source / "细节1.jpg")
+    gen = tmp_path / "gen_detail.jpg"
+    Image.new("RGB", (64, 64), (200, 210, 200)).save(gen)
+    refined = RefineResult(assets=[
+        RefinedAsset(kind="detail", variant="iron", path=gen, original="细节1.jpg")])
+    selection = Selection(main="", details=["细节1.jpg"], category="top")
+    cfg = _cfg(tmp_path)
+    limit = DailyLimit(tmp_path / "daily.json", limit=5, day_fn=lambda now: "20261219")
+    deps = build_deps(cfg, limit=limit)
+    captured = {}
+
+    def fake_exec(cmd, cwd, timeout, on_occupied, stdin_text=None, limit=None):
+        captured["prompt"] = stdin_text
+        captured["cwd"] = cwd
+        return 0, json.dumps({"results": [
+            {"file": "细节1.jpg", "passed": False, "issues": ["一只袖子变两只"]}]},
+            ensure_ascii=False)
+
+    monkeypatch.setattr(deps_mod, "_exec_doubao", fake_exec)
+
+    failures = deps.visual_verify_fn(product, selection, refined,
+                                     tmp_path / "vdir" / "visual_check", 1)
+
+    assert failures == {"细节1.jpg": "一只袖子变两只"}
+    assert "细节1.jpg" in captured["prompt"]
+    assert (captured["cwd"] / "in" / "01_orig.jpg").is_file()
+    assert (captured["cwd"] / "in" / "01_gen.jpg").is_file()
+
+
+def test_deps_visual_verify_can_be_disabled(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path, visual_check=False)
+    limit = DailyLimit(tmp_path / "daily.json", limit=5, day_fn=lambda now: "20261219")
+    deps = build_deps(cfg, limit=limit)
+
+    def fail_exec(*a, **k):
+        raise AssertionError("关闭视觉自检后不应调用豆包")
+
+    monkeypatch.setattr(deps_mod, "_exec_doubao", fail_exec)
+
+    assert deps.visual_verify_fn(SimpleNamespace(), SimpleNamespace(), RefineResult(),
+                                 tmp_path / "work", 1) == {}

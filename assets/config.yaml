@@ -16,6 +16,9 @@ feishu: {chat_id: "", review_timeout_hours: 12,
          expire_hours: 24, lark_cli: "lark-cli", identity: "bot", callbacks: true}
 review: {enabled: true, host: "0.0.0.0", port: 8765, base_url: "", token_hours: 72, auto_archive: true}
 console: {enabled: true, host: "0.0.0.0", port: 8765}
+board: {enabled: true, base_token: "", task_table_id: "", prompt_table_id: "",
+        review_view_url: "", prompt_view_url: "",
+        upload_images: true, lark_cli: "lark-cli", identity: "user", max_tasks: 2}
 service: {auto_enabled: false, run_window: ["19:00", "08:00"], scan_seconds: 5}
 watermark:
   text: ""
@@ -23,11 +26,16 @@ watermark:
   size: 68
   color: "#FFFFFF"
   position_y: 0.5
+detail:
+  background: "#EFEFEF"
+  padding_top: 10
+  padding_bottom: 10
 update: {repo: ""}
 verify:
-  size_default: [4000, 4000]
-  size_tie: [5982, 5982]
-  detail_size: [6000, 4000]
+  visual_check: true
+  size_default: [1200, 1200]
+  size_tie: [1200, 1200]
+  detail_size: [1200, 1200]
   compose_height: [0.75, 0.81]
   center_tolerance: 0.02
   corner_range: [190, 230]

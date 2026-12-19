@@ -36,14 +36,15 @@ REASON_TOP = 5          # 每个品类取前几条
 
 def reason_stats(store: Store, category: str = "", *, events: int = REASON_EVENTS,
                  top: int = REASON_TOP) -> list[dict]:
-    """按品类汇总最近打回原因，供控制台反哺提示词。
+    """按品类汇总最近打回原因与自动验收失败原因，供控制台反哺提示词。
 
     `category` 为空时统计全部品类；否则只统计该品类的事件。
     返回 [{"reason": 原因, "count": 次数}]，按次数倒序。
     """
     wanted = (category or "").strip()
     counts: Counter[str] = Counter()
-    for event in store.recent_events(("reject_items", "rejected"), limit=events):
+    for event in store.recent_events(
+            ("reject_items", "rejected", "verify_failed"), limit=events):
         try:
             payload = json.loads(event.payload or "{}")
         except ValueError:

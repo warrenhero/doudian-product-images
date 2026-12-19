@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from pipeline import imaging, metrics, seedream, segment, softkey, upscale
+from pipeline import imaging, metrics, seedream, segment, softkey
 from pipeline import prompts as prompt_store
 from pipeline.config import DoubaoConfig
 from pipeline.doubao import DailyLimitReached, RunResult, run_task
@@ -25,10 +25,10 @@ from pipeline.select import ColorGroup, Selection, render_prompt
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# 主图画布（领带例外 5982）、细节图落规格与构图占高窗口
-MAIN_CANVAS = (4000, 4000)
-TIE_CANVAS = (5982, 5982)
-DETAIL_SIZE = (6000, 4000)
+# 1:1 成品画布（主图/领带统一 1200）、细节图落规格与构图占高窗口
+MAIN_CANVAS = (1200, 1200)
+TIE_CANVAS = (1200, 1200)
+DETAIL_SIZE = (1200, 1200)
 COMPOSE_HEIGHT = (0.75, 0.80)
 
 # 水洗标成品：1:1 白底画布与四周留白（竖向标签也不能被裁掉）
@@ -522,7 +522,7 @@ def _refine_main(
 
 
 def _fit_detail(img: Image.Image) -> Image.Image:
-    """等比缩放到覆盖 6000×4000 后居中裁切，保证落规格。"""
+    """等比缩放到覆盖 1200×1200 后裁方形；非方形源图按主体位置取窗口，避免裁掉展示部位。"""
     target_w, target_h = DETAIL_SIZE
     scale = max(target_w / img.width, target_h / img.height)
     if scale != 1.0:
@@ -530,8 +530,18 @@ def _fit_detail(img: Image.Image) -> Image.Image:
             (max(1, round(img.width * scale)), max(1, round(img.height * scale))),
             Image.Resampling.LANCZOS,
         )
+    if img.size == (target_w, target_h):
+        return img
     left = (img.width - target_w) // 2
     top = (img.height - target_h) // 2
+    mask = segment.segment_subject(img)
+    if mask.any():
+        rows = np.flatnonzero(mask.any(axis=1))
+        cols = np.flatnonzero(mask.any(axis=0))
+        center_x = (int(cols[0]) + int(cols[-1])) // 2
+        center_y = (int(rows[0]) + int(rows[-1])) // 2
+        left = min(max(center_x - target_w // 2, 0), img.width - target_w)
+        top = min(max(center_y - target_h // 2, 0), img.height - target_h)
     return img.crop((left, top, left + target_w, top + target_h))
 
 
@@ -697,6 +707,7 @@ def refine_product(
     prompts_root: Path | None = None,
     progress: Callable[[int, int, str], None] | None = None,
     reuse: bool = False,
+    detail_bg: str = "#EFEFEF",
 ) -> RefineResult:
     """精修入口；variants 为 None 时走旧单版本实现，否则按 variants 逐版生成。
 
@@ -707,7 +718,8 @@ def refine_product(
                               feedback=feedback, only=only, prompts_root=prompts_root)
     return _refine_variants(original, selection, work_dir, cfg, rules, run_fn,
                             feedback=feedback or "", only=only, variants=variants,
-                            prompts_root=prompts_root, progress=progress, reuse=reuse)
+                            prompts_root=prompts_root, progress=progress, reuse=reuse,
+                            detail_bg=detail_bg)
 
 
 def _subject_crop(rgba: Image.Image) -> Image.Image:
@@ -758,7 +770,7 @@ def _wash_jpg(img: Image.Image, out: Path, side: int = WASH_CANVAS,
     return out
 
 
-def _combo_png(mains: list[Image.Image], out: Path, side: int = 4000,
+def _combo_png(mains: list[Image.Image], out: Path, side: int = 1200,
                gap: int = 40) -> Path:
     base = Image.new("RGB", (side, side), (220, 219, 213))
     columns = 2
@@ -807,7 +819,7 @@ class _Job:
 def _job_main(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
               rules: dict, run_fn: RunFn, template: str, feedback: str,
               variant: str, color: str, target: Path, is_tie: bool = False) -> RefinedAsset:
-    """主图作业：Seedream 生图 + 补长边 + 构图归一 + 软键，落盘 PNG。"""
+    """主图作业：Seedream 生图 + 居中裁切到 1200 + 构图归一 + 软键，落盘 PNG。"""
     prompt = seedream.build_prompt(
         template, part="主图", kind="main", has_background=True,
         iron=variant == "iron", color=color)
@@ -815,12 +827,10 @@ def _job_main(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
         prompt += f"\n\n## 上次未通过的原因（请针对性修正）\n{feedback}\n"
     product = seedream.generate(original / name, work_dir, prompt, cfg,
                                 run_fn, f"main-{color or 'single'}-{variant}")
-    # 领带成品按 verify.size_tie 出 5982，其余品类 4000
+    # 1:1 主图统一 1200×1200（领带同样走 1200，不再单独出 5982）
     canvas = TIE_CANVAS if is_tie else MAIN_CANVAS
     with Image.open(product) as img:
         img = img.convert("RGB")
-        # Seedream 只出 1-2K，先补到画布长边，fit 才是缩小而不是放大
-        img = upscale.upscale(img, max(canvas))
         if rules.get("rotate"):
             img = img.rotate(-float(rules["rotate"]), expand=True)
         img = ImageOps.fit(img, canvas, Image.Resampling.LANCZOS)
@@ -835,18 +845,20 @@ def _job_main(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
 
 def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
                 run_fn: RunFn, template: str, feedback: str, variant: str,
-                has_background: bool, index: int, target: Path) -> RefinedAsset:
-    """细节图作业：Seedream 生图 + 补长边 + 落规格，落盘 JPEG。"""
+                has_background: bool, index: int, target: Path,
+                detail_bg: str = "#EFEFEF") -> RefinedAsset:
+    """细节图作业：Seedream 生图 + 裁 1:1 1200×1200，落盘 JPEG。"""
     prompt = seedream.build_prompt(
         template, part="细节图", kind="detail",
-        has_background=has_background, iron=variant == "iron")
+        has_background=has_background, iron=variant == "iron",
+        detail_bg=detail_bg)
     if feedback:
         prompt += f"\n\n## 上次未通过的原因（请针对性修正）\n{feedback}\n"
     product = seedream.generate(
         original / name, work_dir, prompt, cfg, run_fn,
         f"detail-{index}-{variant}")
     with Image.open(product) as img:
-        detail = _fit_detail(upscale.upscale(img.convert("RGB"), max(DETAIL_SIZE)))
+        detail = _fit_detail(img.convert("RGB"))
     detail.save(target, "JPEG", quality=95, dpi=(300, 300))
     return RefinedAsset("detail", variant, target, name, "", index)
 
@@ -881,6 +893,7 @@ def _refine_variants(
     prompts_root: Path | None,
     progress: Callable[[int, int, str], None] | None = None,
     reuse: bool = False,
+    detail_bg: str = "#EFEFEF",
 ) -> RefineResult:
     """Seedream 版本化精修：主图按颜色各一版，细节图按用途决定是否调模型。
 
@@ -980,7 +993,8 @@ def _refine_variants(
             stem = f"细节图-{index}-{variant_label(variant)}"
             target = refined / f"{stem}.jpg"
             run = partial(_job_detail, original, name, work_dir, cfg, run_fn,
-                          template, feedback, variant, has_background, index, target)
+                          template, feedback, variant, has_background, index, target,
+                          detail_bg=detail_bg)
             detail_jobs.append(_Job("detail", "细节图", variant, name, stem, target,
                                     run, index=index))
 

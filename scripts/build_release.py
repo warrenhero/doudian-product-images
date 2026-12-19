@@ -26,7 +26,7 @@ LEGACY_REMOVE = ("ange.bat", "scripts/ange.py")
 
 _REQUIRED = ("VERSION", "scripts/app.py", "安装.bat", "assets/config.yaml")
 _EXCLUDED_DIRS = {".git", ".github", "docs", ".tmp", ".state", ".playwright-mcp",
-                  "__pycache__", ".pytest_cache"}
+                  "__pycache__", ".pytest_cache", "dist"}
 _EXCLUDED_REL_DIRS = {"scripts/tests"}
 
 
@@ -44,6 +44,7 @@ def _release_bytes(path: Path) -> bytes:
 def _collect(root: Path, out_dir: Path) -> list[Path]:
     root = root.resolve()
     out_resolved = out_dir.resolve()
+    out_inside_root = out_resolved.is_relative_to(root)
     files: list[Path] = []
     for path in root.rglob("*"):
         if not path.is_file() or path.is_symlink():
@@ -63,11 +64,12 @@ def _collect(root: Path, out_dir: Path) -> list[Path]:
             continue
         if path.suffix in {".pyc", ".stackdump"} or path.name.startswith(".env"):
             continue
-        try:
-            if path.resolve().is_relative_to(out_resolved):
-                continue
-        except ValueError:
-            pass
+        if out_inside_root:
+            try:
+                if path.resolve().is_relative_to(out_resolved):
+                    continue
+            except ValueError:
+                pass
         files.append(path)
     return sorted(files, key=lambda p: p.relative_to(root).as_posix())
 

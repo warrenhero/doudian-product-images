@@ -37,10 +37,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import console_launcher, envcheck, progress as progress_file, state
-from . import app_version, layout, updater
+from . import app_version, layout, prompt_advice, updater
 from .sanitize import redact
 from . import doubao_sessions
 from . import prompts as prompt_store
+from .doubao import DailyLimit
 from .proc import resolve_cli
 from .config import UNIFIED_PORT, load_config, patch_config_file, resolve_paths
 from .jobs import JobManager
@@ -49,7 +50,8 @@ from .orchestrator import (Orchestrator, QUEUE_TASK_ID, build_deps, local_now,
 from .review_routes import ReviewRoutesMixin, STATUS_LABELS, _wall_time
 from .review_dashboard import _thumbnail as _review_thumbnail, reason_stats
 from .service_manager import ServiceManager
-from .state_paths import RESUME_FLAG_FILE, state_root
+from .state_paths import (DAILY_LIMIT_FILE, RESUME_FLAG_FILE, state_file,
+                          state_root)
 from .settle import input_root, iter_products, snapshot
 from .store import Store
 from .tunnel_manager import TunnelManager
@@ -822,6 +824,7 @@ class ConsoleServer(ReviewRoutesMixin):
 
     def settings(self) -> dict:
         watermark = getattr(self.cfg, "watermark", None)
+        detail = getattr(self.cfg, "detail", None)
         return {
             "chat_id": self.cfg.feishu.chat_id,
             "public_base_url": str(self.cfg.review.base_url or ""),
@@ -830,6 +833,9 @@ class ConsoleServer(ReviewRoutesMixin):
                           else {"text": "", "font": "msyh.ttc", "size": 68,
                                 "color": "#FFFFFF", "position_y": 0.5}),
             "watermark_fonts": layout.common_fonts(),
+            "detail": (dataclasses.asdict(detail) if detail is not None
+                       else {"background": "#EFEFEF", "padding_top": 10,
+                             "padding_bottom": 10}),
             "service": {
                 "auto_enabled": self.cfg.service.auto_enabled,
                 "run_window": [t.strftime("%H:%M") for t in self.cfg.service.run_window],
@@ -867,7 +873,70 @@ class ConsoleServer(ReviewRoutesMixin):
             "preview": prompt_store.seedream_template(root, selected),
             "reasons": reasons,
             "versions": prompt_store.versions(root),
+            "templates": prompt_store.template_status(root),
         }
+
+    def prompt_template(self, name: str) -> dict:
+        """读取单个官方模板的本地/官方全文与差异。"""
+        root = prompt_store.root_of(self.cfg)
+        prompt_store.ensure_prompts(root)
+        return {"ok": True, **prompt_store.template_detail(root, name)}
+
+    def save_prompt_template(self, body: dict) -> dict:
+        """模板文件操作：save(编辑保存) / merge(合并官方更新) / restore(恢复官方默认)。"""
+        root = prompt_store.root_of(self.cfg)
+        prompt_store.ensure_prompts(root)
+        name = str(body.get("name") or "")
+        action = str(body.get("action") or "save")
+        if action == "save":
+            detail = prompt_store.save_template(root, name, str(body.get("content") or ""))
+            message = "模板已保存，下一次生图生效"
+        elif action in ("restore", "restore_official", "apply_official"):
+            detail = prompt_store.apply_official(root, name)
+            message = "已恢复为当前官方默认"
+        elif action == "merge":
+            detail = prompt_store.merge_official(root, name)
+            conflicts = int(detail.get("conflicts") or 0)
+            message = ("已合并官方更新" if not conflicts
+                       else f"已合并官方更新，{conflicts} 处冲突保留本地内容，请检查")
+        else:
+            raise ValueError(f"未知模板操作：{action}")
+        state = self.prompts_state(str(body.get("category") or ""))
+        return {"ok": True, "message": message, "template": detail, **state}
+
+    def suggest_prompts(self, body: dict) -> dict:
+        """把最近打回/自检失败原因交给豆包生成提示词修改建议（只建议，不自动保存）。"""
+        root = prompt_store.root_of(self.cfg)
+        prompt_store.ensure_prompts(root)
+        category = prompt_store.canonical(str(body.get("category") or ""))
+        known = {c["key"] for c in prompt_store.categories(root)}
+        if category not in known:
+            raise ValueError("品类不存在")
+        cfgd = getattr(self.cfg, "doubao", None)
+        if cfgd is None:
+            raise ValueError("未配置豆包调用")
+        store = self._store()
+        try:
+            reasons = reason_stats(store, category)
+        finally:
+            store.close()
+        if not reasons:
+            return {"ok": True, "suggested": False, "fields": {},
+                    "summary": "当前品类还没有打回或自检失败记录，暂不需要修改提示词",
+                    "category": category}
+        fields = prompt_store.fields_of(root, category)
+        preview = prompt_store.seedream_template(root, category)
+        template = prompt_store.read(root, "suggest.md")
+        work = Path(self.cfg.staging_root) / "_prompt_suggest" / category
+        limit = DailyLimit(state_file(self.cfg, DAILY_LIMIT_FILE),
+                           cfgd.daily_task_limit)
+        try:
+            result = prompt_advice.run_suggestion(
+                cfgd, template, category, fields, reasons, preview, work, limit=limit)
+        except Exception as exc:
+            raise RuntimeError(f"生成修改建议失败：{exc}") from exc
+        return {"ok": True, "category": category, "reasons": reasons,
+                "fields_current": fields, **result}
 
     def save_prompts(self, body: dict) -> dict:
         """保存某个品类的提示词补丁；保存后立即生效（下一次生图即用新内容）。"""
@@ -1013,6 +1082,69 @@ class ConsoleServer(ReviewRoutesMixin):
         return {"ok": True, "changed": True, "restarting": running,
                 "backup": str(backup), "message": message,
                 "watermark": current, "watermark_fonts": fonts}
+
+    def save_detail(self, body: dict) -> dict:
+        """保存细节图背景色与上下留白；校验失败抛 ValueError，运行中则当前款完成后重启生效。"""
+        background = str(body.get("background") or "").strip()
+        if not WATERMARK_COLOR_RE.match(background):
+            raise ValueError("背景色格式应为 #RRGGBB")
+        background = background.upper()
+
+        def padding(key: str, label: str) -> int:
+            raw = body.get(key, 10)
+            if isinstance(raw, bool):
+                raise ValueError(f"{label}必须是整数")
+            if isinstance(raw, int):
+                number = raw
+            elif isinstance(raw, float):
+                if not raw.is_integer():
+                    raise ValueError(f"{label}必须是整数")
+                number = int(raw)
+            elif isinstance(raw, str):
+                text = raw.strip()
+                if not (text.isascii() and text.isdigit() and len(text) <= 4):
+                    raise ValueError(f"{label}必须是整数")
+                number = int(text)
+            else:
+                raise ValueError(f"{label}必须是整数")
+            if not 0 <= number <= 300:
+                raise ValueError(f"{label}应为 0–300 像素")
+            return number
+
+        new = {"background": background,
+               "padding_top": padding("padding_top", "上留白"),
+               "padding_bottom": padding("padding_bottom", "下留白")}
+        dt = getattr(self.cfg, "detail", None)
+        old = dataclasses.asdict(dt) if dt is not None else {
+            "background": "#EFEFEF", "padding_top": 10, "padding_bottom": 10}
+        if new == old:
+            return {"ok": True, "changed": False, "restarting": False, "backup": "",
+                    "message": "细节图设置未变化", "detail": old}
+
+        def mutate(data: dict) -> None:
+            data["detail"] = dict(new)
+
+        backup = self._save_config(mutate)
+        service_status = self.service.status() if self.service is not None else {}
+        exiting = bool(getattr(self, "_exit_started", False)
+                       or service_status.get("exiting"))
+        running = bool(service_status.get("running")) and not exiting
+        if running:
+            try:
+                self.service.restart()
+            except RuntimeError:
+                if not (getattr(self, "_exit_started", False)
+                        or self.service.status().get("exiting")):
+                    raise
+                running = False
+        if running:
+            message = "已保存；当前款完成后执行器将用新细节图设置重启生效"
+        else:
+            message = "已保存，下一款生效"
+        dt = getattr(self.cfg, "detail", None)
+        current = dataclasses.asdict(dt) if dt is not None else new
+        return {"ok": True, "changed": True, "restarting": running,
+                "backup": str(backup), "message": message, "detail": current}
 
     def _set_update_phase(self, phase: str, *, version: str | None = None,
                           message: str = "", error: str = "") -> None:
@@ -1497,6 +1629,10 @@ def _handler(server: ConsoleServer):
                 if path == "/api/prompts":
                     self._json(200, server.prompts_state((query.get("category") or [""])[0]))
                     return
+                if path == "/api/prompts/template":
+                    self._json(200, server.prompt_template(
+                        (query.get("name") or [""])[0]))
+                    return
                 if path == "/api/tunnel":
                     self._json(200, server.tunnel_status())
                     return
@@ -1664,6 +1800,9 @@ def _handler(server: ConsoleServer):
                 if path == "/api/settings/watermark":
                     self._json(200, server.save_watermark(self._read_body()))
                     return
+                if path == "/api/settings/detail":
+                    self._json(200, server.save_detail(self._read_body()))
+                    return
                 if path == "/api/update/check":
                     self._json(200, server.check_update())
                     return
@@ -1677,6 +1816,12 @@ def _handler(server: ConsoleServer):
                     return
                 if path == "/api/prompts":
                     self._json(200, server.save_prompts(self._read_body()))
+                    return
+                if path == "/api/prompts/template":
+                    self._json(200, server.save_prompt_template(self._read_body()))
+                    return
+                if path == "/api/prompts/suggest":
+                    self._json(200, server.suggest_prompts(self._read_body()))
                     return
                 if path == "/api/prompts/restore":
                     self._json(200, server.restore_prompts(self._read_body()))
