@@ -1,7 +1,28 @@
+import tracemalloc
+
 import numpy as np
 from PIL import Image, ImageDraw
 
 from pipeline import segment
+
+
+def test_large_image_segmentation_uses_bounded_memory():
+    """6000×4000 原图不能整图转 float64（单数组约 549 MiB），否则容易 MemoryError。"""
+    img = Image.new("RGB", (6000, 4000), (220, 219, 213))
+    ImageDraw.Draw(img).rectangle((5600, 1200, 5900, 2800), fill=(180, 60, 60))
+
+    tracemalloc.start()
+    try:
+        mask = segment.segment_subject(img)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 300 * 1024 * 1024, f"峰值内存过高: {peak / 1024 / 1024:.1f} MiB"
+    rows = np.flatnonzero(mask.any(axis=1))
+    cols = np.flatnonzero(mask.any(axis=0))
+    assert rows.size and cols.size
+    assert cols[-1] >= 5900 and cols[0] >= 5500
 
 
 def test_light_subject_falls_back_to_luma_mask():

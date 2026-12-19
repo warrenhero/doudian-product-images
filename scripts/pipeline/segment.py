@@ -15,6 +15,13 @@ Segmenter = Callable[[Image.Image], np.ndarray]
 # 四角各取的比例，与 metrics.corner_mean 保持一致
 _CORNER_RATIO = 0.08
 
+# 分块计算的像素数上限：6000×4000 整图转 float64 单个数组就要约 549 MiB
+_CHUNK_PIXELS = 1_000_000
+
+
+def _chunk_rows(width: int) -> int:
+    return max(1, _CHUNK_PIXELS // max(1, width))
+
 
 def _background_color(rgb: np.ndarray) -> np.ndarray:
     """四角各取 8% 方块像素的逐通道中位数，作为背景色。"""
@@ -52,16 +59,25 @@ def _luma_fallback(rgb: np.ndarray, background: np.ndarray) -> np.ndarray | None
     四边，不会被当成主体，避免纹理图被裁成一小块。
     """
     weights = np.array([0.299, 0.587, 0.114])
-    luma = rgb.astype(np.float64) @ weights
-    diff = np.abs(luma - float(background @ weights))
-    mask = (diff > 12).astype(np.uint8) * 255
+    height, width = rgb.shape[:2]
+    mask = np.empty((height, width), dtype=np.uint8)
+    rows = _chunk_rows(width)
+    bg_luma = float(background @ weights)
+    for top in range(0, height, rows):
+        bottom = min(top + rows, height)
+        luma = rgb[top:bottom].astype(np.float64) @ weights
+        mask[top:bottom] = (np.abs(luma - bg_luma) > 12).astype(np.uint8) * 255
 
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     if count <= 1:
         return None
     largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    mask = np.where(labels == largest, 255, 0).astype(np.uint8)
+    keep = labels == largest
+    del labels
+    mask = keep.astype(np.uint8)
+    del keep
+    mask *= 255
     mask = _fill_holes(mask)
 
     area = mask.size
@@ -77,15 +93,35 @@ def _luma_fallback(rgb: np.ndarray, background: np.ndarray) -> np.ndarray | None
     return mask
 
 
+def _distance_mask(
+    rgb: np.ndarray, background: np.ndarray, tolerance: int
+) -> np.ndarray:
+    """按与背景色的欧氏距离生成 0/255 掩膜；分块计算，避免大图整图转 float64。"""
+    height, width = rgb.shape[:2]
+    mask = np.empty((height, width), dtype=np.uint8)
+    rows = _chunk_rows(width)
+    threshold = tolerance * 3
+    for top in range(0, height, rows):
+        bottom = min(top + rows, height)
+        block = rgb[top:bottom].astype(np.float64)
+        block -= background
+        np.square(block, out=block)
+        distance = np.sqrt(block.sum(axis=2))
+        mask[top:bottom] = (distance > threshold).astype(np.uint8) * 255
+    return mask
+
+
 def segment_subject(img: Image.Image, tolerance: int = 18) -> np.ndarray:
     """背景色距离法：与四角背景色的 RGB 欧氏距离超过 tolerance*3 记为前景。
 
     白/米白/浅灰主体与白底的颜色距离过不了阈值时，退回明度差兜底。
     """
-    rgb = np.asarray(img.convert("RGB"))
+    if img.mode == "RGB":
+        rgb = np.asarray(img)
+    else:
+        rgb = np.asarray(img.convert("RGB"))
     background = _background_color(rgb)
-    distance = np.linalg.norm(rgb.astype(np.float64) - background, axis=2)
-    mask = (distance > tolerance * 3).astype(np.uint8) * 255
+    mask = _distance_mask(rgb, background, tolerance)
 
     # 开运算去掉零星噪点
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
@@ -96,9 +132,15 @@ def segment_subject(img: Image.Image, tolerance: int = 18) -> np.ndarray:
     )
     if count > 1:
         largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-        mask = np.where(labels == largest, 255, 0).astype(np.uint8)
+        keep = labels == largest
     else:
-        mask = np.zeros_like(mask)
+        keep = None
+        mask.fill(0)
+    del labels
+    if keep is not None:
+        mask = keep.astype(np.uint8)
+        del keep
+        mask *= 255
 
     mask = _fill_holes(mask)
     if np.count_nonzero(mask) < mask.size * 0.005:
