@@ -97,3 +97,16 @@ def test_second_refresh_skips_registered_product(tmp_path):
     assert again["queued"] == 0
     assert again["skipped"] == 1
     assert again["pending"] == 0
+
+
+def test_scan_backfills_02_process_layout_for_existing_product(tmp_path):
+    """刷新扫描时幂等补齐 02_图片处理，老款/沿用选图的款也不会缺该目录。"""
+    server, watch, _db = _make(tmp_path)
+    product = _product(watch, "老款B", old=True)
+    assert not (product / "02_图片处理").exists()
+
+    server.scan_watch()
+
+    assert (product / "02_图片处理" / "01_识别").is_dir()
+    assert (product / "02_图片处理" / "02_已分类" / "主图").is_dir()
+    assert (product / "02_图片处理" / "04_加工中间" / "缩略图").is_dir()

@@ -78,3 +78,33 @@ def test_anchor_color_clamps_shift_and_handles_missing_reference(tmp_path):
     missing = tmp_path / "missing.jpg"
     same = refine._anchor_color(product, missing, subject_only=False, tone={})
     assert np.array_equal(np.asarray(same), np.asarray(product))
+
+
+def test_anchor_color_skips_when_reference_subject_mask_is_unreliable():
+    """参考图四角不统一（例如衣身占住右侧两角）时跳过锚定，不把背景混入主体统计。"""
+    reference = Image.new("RGB", (200, 200), (198, 198, 198))
+    draw = ImageDraw.Draw(reference)
+    draw.rectangle((100, 0, 199, 199), fill=(150, 170, 200))
+    product = Image.new("RGB", (200, 200), (239, 239, 239))
+    ImageDraw.Draw(product).rectangle((50, 40, 150, 160), fill=(175, 195, 225))
+
+    out = refine._anchor_color(
+        product, reference, subject_only=True,
+        tone={"anchor": True, "anchor_strength": 1.0},
+    )
+
+    assert np.array_equal(np.asarray(out), np.asarray(product))
+
+
+def test_anchor_color_skips_when_product_subject_mask_is_unreliable():
+    """成品主体掩膜不可信时也不做整图拉色，保留 Seedream 原样输出。"""
+    reference = Image.new("RGB", (200, 200), (225, 225, 225))
+    ImageDraw.Draw(reference).rectangle((50, 40, 150, 160), fill=(150, 170, 200))
+    product = Image.new("RGB", (200, 200), (239, 239, 239))  # 无主体，掩膜为空
+
+    out = refine._anchor_color(
+        product, reference, subject_only=True,
+        tone={"anchor": True, "anchor_strength": 1.0},
+    )
+
+    assert np.array_equal(np.asarray(out), np.asarray(product))

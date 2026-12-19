@@ -395,3 +395,23 @@ def test_console_ui_shows_repo_and_auto_update_reminder():
     assert "autoCheckUpdate" in js
     assert "UPDATE_AUTO_INTERVAL" in js
     assert '"/api/update/check"' in js
+
+
+def test_update_status_refreshes_available_flag_against_current_version(tmp_path, monkeypatch):
+    server = _server(tmp_path)
+    server._update_latest = {
+        "current": "1.6.4", "latest": "1.6.5", "available": True,
+        "tag": "v1.6.5", "notes": "n",
+    }
+
+    monkeypatch.setattr(app_version, "current_version", lambda: "1.6.4")
+    data = server.update_status()
+    assert data["latest"]["available"] is True
+    assert data["latest"]["current"] == "1.6.4"
+
+    # 升级完成后同一份缓存不应再提示「有新版本」，否则旧页面会把提醒条重新显示出来
+    monkeypatch.setattr(app_version, "current_version", lambda: "1.6.5")
+    data = server.update_status()
+    assert data["current_version"] == "1.6.5"
+    assert data["latest"]["available"] is False
+    assert data["latest"]["current"] == "1.6.5"

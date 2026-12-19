@@ -27,6 +27,7 @@ from PIL import Image
 from . import state
 from .callbacks import CallbacksNotSubscribed, consume, mark_available, parse_action
 from .config import Config
+from . import intake
 from .exec_lock import ExecutionLock, ExecutorBusy
 from .feishu import _run_in
 from .orchestrator import ENQUEUE_REFUSED, Deps, Orchestrator, local_now, task_id_of
@@ -92,6 +93,11 @@ class Watcher:
         ready: list[Path] = []
         for product in products:
             try:
+                # 扫描到款目录时幂等补齐 02_图片处理（老款/升级前已选图的款也不会缺目录）
+                try:
+                    intake.ensure_layout(product)
+                except OSError as exc:
+                    _log(f"补齐款目录结构失败 {product}: {exc!r}")
                 if self._settled(product, now):
                     ready.append(product)
             except Exception as exc:  # 任何单款异常都不能中断整轮扫描

@@ -27,13 +27,18 @@ function groupCard(g) {
   const itemHtml = g.items.map(it => [
     shot(it.refined, it.label),
     it.main3x4 ? shot(it.main3x4, `主图3:4 · ${it.label}`) : '',
-    it.layout ? shot(it.layout, `抖音排版 · ${it.label}`) : ''
+    it.layout ? shot(it.layout, `抖音排版 · ${it.label}`) : '',
+    it.layout3x4 ? shot(it.layout3x4, `抖音排版·${it.label}3x4`) : ''
   ].join('')).join('');
+  const only = g.items.length === 1 ? g.items[0] : null;
   const radios = g.items.map(it => {
     const checked = g.selected === it.variant ? 'checked' : '';
     return `<label><input type="radio" name="pick-${esc(g.key)}" value="${esc(it.variant)}" ${checked}>
       ${esc(it.label)}</label>`;
   }).join('');
+  const versionPick = only
+    ? `<div class="radios"><span class="fixed-version" data-variant="${esc(only.variant)}" title="当前仅一个版本，无需选择">${esc(only.label)}</span></div>`
+    : `<div class="radios">${radios}</div>`;
   const original = shot(g.original, '原图');
   return `<section class="card" data-key="${esc(g.key)}">
     <div class="card-head">
@@ -42,7 +47,7 @@ function groupCard(g) {
     </div>
     <div class="grid">${original}${itemHtml}</div>
     <div class="choose">
-      <div class="radios">${radios}</div>
+      ${versionPick}
       <label class="reject-toggle"><input type="checkbox" class="reject-box"> 本图不合格</label>
     </div>
     <div class="reason"><textarea placeholder="写清问题，例如：袖口褶皱没熨平 / 颜色偏黄 / 边缘有白边"></textarea></div>
@@ -113,7 +118,7 @@ function render() {
   $('#content').innerHTML =
     `<div class="section-title"><h2>主图</h2><span>原图 / 成品图</span></div>` +
     mainGroups.map(groupCard).join('') +
-    `<div class="section-title"><h2>细节图</h2><span>原图 / 成品图精修 / 成品图排版</span></div>` +
+    `<div class="section-title"><h2>细节图</h2><span>原图 / 成品图精修 / 成品图排版 / 抖音排版3:4</span></div>` +
     details.map(groupCard).join('') +
     washSection(washes) +
     sizeSection(sizes) +
@@ -187,7 +192,9 @@ function collect() {
       return;
     }
     const picked = card.querySelector('input[type=radio]:checked');
+    const fixed = card.querySelector('.fixed-version');
     if (picked) selections[key] = picked.value;
+    else if (fixed) selections[key] = fixed.dataset.variant;
   });
   if (badReason) {
     toast(`请填写「${badReason}」的不合格理由`);

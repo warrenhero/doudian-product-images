@@ -713,9 +713,12 @@
   .input.scan { width: 98px; font-variant-numeric: tabular-nums; }
   select.input { cursor: pointer; }
 
-  /* 水印 */
+  /* 水印与字体 */
   .input.wm-text { width: 220px; }
   .input.wm-font-custom { width: 190px; }
+  .set-row .row-ctl.font-pick { flex-wrap: wrap; justify-content: flex-end; max-width: 72%; }
+  .font-pick select.input { min-width: 170px; max-width: 240px; }
+  .font-pick .btn { white-space: nowrap; }
   .wm-color {
     width: 44px; height: 36px; padding: 2px; border: 1px solid var(--line);
     border-radius: var(--r-sm); background: #fff; cursor: pointer;
@@ -1017,6 +1020,8 @@
     .input.grow { min-width: 0; }
     .set-row .row-ctl { flex-wrap: wrap; }
     .input.wm-text, .input.wm-font-custom { width: 100%; }
+    .set-row .row-ctl.font-pick { max-width: none; justify-content: flex-start; }
+    .font-pick select.input { width: 100%; max-width: none; }
     .fix-line .tile { margin-left: 0; }
   }
   @media (max-width: 640px) {

@@ -54,6 +54,7 @@ _ADVISORY = frozenset({"delta_e", "texture", "corner"})
 # 指标名到中文名的映射，供 summarize 使用
 _CN_NAMES = {
     "size": "尺寸",
+    "ratio": "画幅比例",
     "halo": "边缘白边",
     "compose": "构图",
     "iou": "结构保真",
@@ -268,6 +269,32 @@ def _size_detail(product: Path, img: Image.Image, rules: dict) -> MetricResult:
     return MetricResult(
         "size", None, ok, f"{img.size[0]}x{img.size[1]} vs {expected[0]}x{expected[1]}"
     )
+
+
+DETAIL_3X4_SIZE = (900, 1200)
+DETAIL_3X4_RATIO = 0.75
+_RATIO_TOLERANCE = 0.01
+
+
+def verify_detail_3x4(path: Path) -> Verdict:
+    """细节图 3:4 成品：只检验画面比例与像素数，不做任何裁切或缩放。"""
+    try:
+        with Image.open(path) as img:
+            width, height = img.size
+    except (OSError, ValueError) as exc:
+        return Verdict(False, [MetricResult("size", None, False, str(exc))],
+                       ["size"], [])
+    ratio = width / height if height else 0.0
+    ratio_ok = bool(abs(ratio - DETAIL_3X4_RATIO) <= _RATIO_TOLERANCE)
+    pixel_ok = bool((width, height) == DETAIL_3X4_SIZE)
+    results = [
+        MetricResult("ratio", ratio, ratio_ok,
+                     f"比例 {ratio:.3f}（要求 {DETAIL_3X4_RATIO:.2f}，偏差 ≤1%）"),
+        MetricResult("size", float(width * height), pixel_ok,
+                     f"{width}x{height} vs {DETAIL_3X4_SIZE[0]}x{DETAIL_3X4_SIZE[1]}"),
+    ]
+    failed = [item.name for item in results if not item.passed]
+    return Verdict(not failed, results, failed, [])
 
 
 def _halo_result(img: Image.Image) -> MetricResult:

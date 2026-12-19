@@ -118,3 +118,18 @@ def test_build_release_rejects_missing_required_files(tmp_path):
         pass
     else:
         raise AssertionError("缺少必需文件时应抛 ValueError")
+
+
+def test_repo_workspace_template_keeps_archive_04_dirs_in_release(tmp_path):
+    """图片处理模板不能跳过 04_存档：发布包必须带上占位文件，工作区复制才会建出目录。"""
+    rels = {
+        path.relative_to(build_release.ROOT).as_posix()
+        for path in build_release._collect(build_release.ROOT, tmp_path / "out")
+    }
+    for rel in (
+        "assets/workspace/_商品图片模板/04_存档/.gitkeep",
+        "assets/workspace/_商品图片模板/04_存档/历史成图/.gitkeep",
+        "assets/workspace/_商品图片模板/04_存档/驳回/.gitkeep",
+    ):
+        assert (build_release.ROOT / rel).is_file(), rel
+        assert rel in rels, rel

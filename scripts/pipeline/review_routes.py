@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -19,6 +20,14 @@ from .review_dashboard import (build_manifest, create_review_token, media_path,
 from .store import Store
 
 REVIEW_HTML = Path(__file__).with_name("review_ui.html")
+DECISION_LABELS = {
+    "approve": "已通过",
+    "approve_selected": "已通过",
+    "reject": "已打回",
+    "reject_items": "已打回",
+    "retry": "继续重跑",
+    "manual": "人工接手",
+}
 STATUS_LABELS = {
     state.DISCOVERED: "待入库", state.SEALING: "封包", state.QUEUED: "排队中",
     state.SELECTING: "识别选图", state.REFINING: "生成中", state.LAYING_OUT: "排版",
@@ -118,7 +127,9 @@ class ReviewRoutesMixin:
     def reviews(self, day: str = "") -> dict:
         """审核看板：默认列最近 24 小时动过的款，也可以按本地日期翻历史批次。
 
-        只列本轮还没决策的款；之前发出去的审核链接不受时间窗口影响，仍然可以直接打开。
+        未决策的款进「待审核」；已提交的审核记录（包括打回后正在重做、旧轮次
+        或已归档）按提交时间进「审核历史」，可查看，已完成的还能再次审核。
+        之前发出去的审核链接不受时间窗口影响，仍然可以直接打开。
         """
         now = self.clock()
         start, end = _review_window(now, day)
@@ -126,47 +137,99 @@ class ReviewRoutesMixin:
         try:
             self._reconcile_archived(store)
             items: list[dict] = []
-            days: dict[str, int] = {}
+            history: list[dict] = []
+            days: dict[str, set[str]] = {}
             for task in store.list_tasks():
                 if task.staging_only:
                     continue
-                if task.status not in (state.AWAITING_REVIEW, state.REMINDED,
-                                       state.ARCHIVED):
-                    continue
-                if store.get_decision(task.task_id, task.version,
-                                      review_round=task.review_round) is not None:
-                    continue
-                # 待决策款按本地日期归档，作为历史批次下拉的候选项
-                day_key = time.strftime("%Y-%m-%d", time.localtime(
-                    _wall_time(task.updated_at)))
-                days[day_key] = days.get(day_key, 0) + 1
-                if not start <= task.updated_at < end:
-                    continue
-                token = create_review_token(store, task, task.review_round,
-                                            self.cfg.review.token_hours)
-                items.append({
-                    "task_id": task.task_id,
-                    "product": task.product,
-                    "status": task.status,
-                    "status_label": ("已完成·可复核" if task.status == state.ARCHIVED
-                                     else STATUS_LABELS.get(task.status, task.status)),
-                    "auto_archived": task.status == state.ARCHIVED,
-                    # 自动重跑用尽仍未通过：才给「继续重跑 / 人工接手」入口
-                    "pending": task.status == state.AWAITING_REVIEW and _is_blocked(store, task),
-                    "version": task.version,
-                    "round": task.review_round,
-                    "updated_at": _wall_time(task.updated_at),
-                    "url": f"/r/{token}" if token else "",
-                })
+                decisions = [d for d in store.list_decisions(task.task_id)
+                             if d.version == task.version]
+                current = next((d for d in decisions
+                                if d.review_round == task.review_round), None)
+                # 仍在等人工确认、且本轮尚未提交的款进「待审核」
+                if (task.status in (state.AWAITING_REVIEW, state.REMINDED,
+                                    state.ARCHIVED)
+                        and current is None):
+                    day_key = time.strftime("%Y-%m-%d", time.localtime(
+                        _wall_time(task.updated_at)))
+                    days.setdefault(day_key, set()).add(task.task_id)
+                    if not start <= task.updated_at < end:
+                        continue
+                    token = create_review_token(store, task, task.review_round,
+                                                self.cfg.review.token_hours)
+                    items.append({
+                        "task_id": task.task_id,
+                        "product": task.product,
+                        "status": task.status,
+                        "status_label": ("已完成·可复核" if task.status == state.ARCHIVED
+                                         else STATUS_LABELS.get(task.status, task.status)),
+                        "auto_archived": task.status == state.ARCHIVED,
+                        # 自动重跑用尽仍未通过：才给「继续重跑 / 人工接手」入口
+                        "pending": (task.status == state.AWAITING_REVIEW
+                                    and _is_blocked(store, task)),
+                        "version": task.version,
+                        "round": task.review_round,
+                        "updated_at": _wall_time(task.updated_at),
+                        "url": f"/r/{token}" if token else "",
+                    })
+                # 每次已提交的审核都留在历史里：打回后状态变为排队/生成中也不消失
+                for decision in decisions:
+                    decided_at = float(decision.decided_at)
+                    decided_local = decided_at - time.timezone
+                    day_key = time.strftime("%Y-%m-%d", time.localtime(decided_at))
+                    days.setdefault(day_key, set()).add(task.task_id)
+                    if not start <= decided_local < end:
+                        continue
+                    token = create_review_token(store, task, decision.review_round,
+                                                self.cfg.review.token_hours)
+                    history.append({
+                        "task_id": task.task_id,
+                        "product": task.product,
+                        "status": task.status,
+                        "status_label": STATUS_LABELS.get(task.status, task.status),
+                        "decision_label": DECISION_LABELS.get(decision.action,
+                                                              decision.action),
+                        "version": task.version,
+                        "round": decision.review_round,
+                        "decided_at": decided_at,
+                        "url": f"/r/{token}" if token else "",
+                        # 仅已归档且是当前轮次决策时允许直接开启新一轮复核
+                        "can_reopen": (task.status == state.ARCHIVED
+                                       and decision.review_round == task.review_round),
+                    })
         finally:
             store.close()
         items.sort(key=lambda item: (-item["updated_at"], item["product"]))
+        history.sort(key=lambda item: (-item["decided_at"], item["product"]))
         return {
             "items": items,
+            "history": history,
             "scope": {"day": day, "start": _wall_time(start), "end": _wall_time(end)},
-            "days": [{"date": key, "count": count}
-                     for key, count in sorted(days.items(), reverse=True)],
+            "days": [{"date": key, "count": len(task_ids)}
+                     for key, task_ids in sorted(days.items(), reverse=True)],
         }
+
+    def review_again(self, task_id: str) -> dict:
+        """对已审核完成的款开启新一轮审核：本轮已决策则轮次 +1，否则复用当前轮。"""
+        store = self._store()
+        try:
+            self._reconcile_archived(store)
+            task = store.get_task(task_id)
+            if task is None:
+                raise KeyError("任务不存在")
+            if task.status != state.ARCHIVED or task.staging_only:
+                raise ValueError("只有已完成且已审核的款可以再次审核")
+            if store.get_decision(task.task_id, task.version,
+                                  review_round=task.review_round) is not None:
+                task = replace(task, review_round=task.review_round + 1)
+                store.upsert_task(task)
+            token = create_review_token(store, task, task.review_round,
+                                        self.cfg.review.token_hours)
+            if not token:
+                raise RuntimeError("无法创建审核链接")
+            return {"ok": True, "round": task.review_round, "url": f"/r/{token}"}
+        finally:
+            store.close()
 
     def review_decision(self, task_id: str, action: str) -> dict:
         """控制台入口，对应待处理卡的两个按钮：继续重跑（retry）/ 人工接手（manual）。

@@ -180,15 +180,18 @@ def test_detail_job_passes_configured_background(tmp_path, monkeypatch):
     def fake_generate(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000,
                       rotate=0.0):
         seen.append(prompt)
-        path = tmp_path / "seedream" / tag / "out" / "product.png"
-        path.parent.mkdir(parents=True, exist_ok=True)
+        base = tmp_path / "seedream" / tag / "out"
+        base.mkdir(parents=True, exist_ok=True)
         from PIL import Image
-        Image.new("RGB", (64, 64), (239, 239, 239)).save(path)
-        return path
+        square, upright = base / "square.jpg", base / "tall.jpg"
+        Image.new("RGB", (64, 64), (239, 239, 239)).save(square)
+        Image.new("RGB", (48, 64), (239, 239, 239)).save(upright)
+        return square, upright
 
     monkeypatch.setattr(refine, "MAIN_CANVAS", (64, 64))
     monkeypatch.setattr(refine, "DETAIL_SIZE", (64, 64))
-    monkeypatch.setattr(refine.seedream, "generate", fake_generate)
+    monkeypatch.setattr(refine, "DETAIL_3X4_SIZE", (48, 64))
+    monkeypatch.setattr(refine.seedream, "generate_detail_pair", fake_generate)
     cfg = SimpleNamespace(work_max_edge=2000, parallel_tasks=1)
     selection = Selection(main="", details=["d.jpg"], has_background={"d.jpg": True})
 
@@ -215,14 +218,17 @@ def test_material_detail_job_rotates_reference_and_scopes_fold_prompt(tmp_path, 
     def fake_generate(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000,
                       rotate=0.0):
         seen[tag] = (rotate, prompt)
-        path = tmp_path / "seedream" / tag / "out" / "product.png"
-        path.parent.mkdir(parents=True, exist_ok=True)
+        base = tmp_path / "seedream" / tag / "out"
+        base.mkdir(parents=True, exist_ok=True)
         from PIL import Image
-        Image.new("RGB", (64, 64), (180, 180, 180)).save(path)
-        return path
+        square, upright = base / "square.jpg", base / "tall.jpg"
+        Image.new("RGB", (64, 64), (180, 180, 180)).save(square)
+        Image.new("RGB", (48, 64), (180, 180, 180)).save(upright)
+        return square, upright
 
     monkeypatch.setattr(refine, "DETAIL_SIZE", (64, 64))
-    monkeypatch.setattr(refine.seedream, "generate", fake_generate)
+    monkeypatch.setattr(refine, "DETAIL_3X4_SIZE", (48, 64))
+    monkeypatch.setattr(refine.seedream, "generate_detail_pair", fake_generate)
     cfg = SimpleNamespace(work_max_edge=2000, parallel_tasks=1)
     selection = Selection(
         main="", details=["mat.jpg", "bg.jpg"],

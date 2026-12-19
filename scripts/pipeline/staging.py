@@ -150,7 +150,7 @@ def selected_filenames(selection, selected: dict[str, str],
         product.add(f"{spec}.jpg")
 
     white_variant = main_variant.get(primary, default)
-    product.add(f"白底图-{label_of[white_variant]}.jpg")
+    product.add(f"白底图-{label_of[white_variant]}.png")
     if selection.multi_color and len(groups) > 1:
         product.add(f"主图-组合-{label_of[white_variant]}.png")
 
@@ -220,7 +220,7 @@ def crop_main_3x4(src: Path, out: Path) -> Path:
         x0 = min(max(center - crop_w // 2, 0), width - crop_w)
         canvas = rgba.crop((x0, 0, x0 + crop_w, height))
     out.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out, dpi=(300, 300))
+    canvas.save(out, "PNG", dpi=(300, 300))
     return out
 
 
@@ -347,10 +347,10 @@ def _final_items(selection, variants: tuple[str, ...],
     white_key = f"main:{primary}" if multi else "main"
     white = label_of[pick(white_key)]
     if multi:
-        items.append((white_key, "refined", f"白底图-{white}.jpg",
-                      f"白底图/白底图_{primary}.jpg"))
+        items.append((white_key, "refined", f"白底图-{white}.png",
+                      f"白底图/白底图_{primary}.png"))
     else:
-        items.append(("main", "refined", f"白底图-{white}.jpg", "白底图/白底图.jpg"))
+        items.append(("main", "refined", f"白底图-{white}.png", "白底图/白底图.png"))
 
     for group in groups:
         key = f"main:{group.name}" if group.name else "main"
@@ -367,7 +367,8 @@ def _final_items(selection, variants: tuple[str, ...],
         label = label_of[pick(key)]
         items.append((key, "layout", f"细节图-{index}-{label}.jpg",
                       f"细节图/{index:02d}_细节图.jpg"))
-        # 1:1 细节图同时派生 3:4（900×1200，自动识别主体裁剪），与 细节图/ 同名同序
+        # 3:4 由 Seedream 同一轮基于提示词生成（900×1200，保留主体完整构图），
+        # 代码只校验比例与像素数；与 细节图/ 同名同序
         items.append((key, "detail3x4", f"细节图-{index}-{label}.jpg",
                       f"细节图3x4/{index:02d}_细节图.jpg"))
 
@@ -475,10 +476,10 @@ def archive_finals(staging_dir: Path, product_dir: Path, backup_dir: Path,
                 continue
             src = crop_main_3x4(source, staging_dir / sub / src_name)
         elif sub == "detail3x4":
-            source = staging_dir / "layout" / src_name
-            if not source.is_file():
+            # 直接使用模型同次生成的 3:4 成品，不再从 1:1 排版图裁切派生
+            src = staging_dir / "detail3x4" / src_name
+            if not src.is_file():
                 continue
-            src = crop_detail_3x4(source, staging_dir / sub / src_name)
         else:
             src = staging_dir / sub / src_name
             if not src.is_file():

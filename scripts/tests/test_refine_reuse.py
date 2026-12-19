@@ -24,6 +24,8 @@ def _seed(work_dir):
     for index in (1, 2):
         Image.new("RGB", (8, 8), (180, 180, 180)).save(
             refined / f"细节图-{index}-{IRON}.jpg", "JPEG")
+        Image.new("RGB", (6, 8), (180, 180, 180)).save(
+            refined / f"细节图-{index}-{IRON}-3x4.jpg", "JPEG")
 
 
 def _refine(tmp_path, reuse, run_fn):
@@ -47,8 +49,10 @@ def test_reuse_skips_generation_for_existing_assets(tmp_path):
     names = {asset.path.name for asset in result.assets}
     assert f"主图-{IRON}.png" in names
     assert f"细节图-1-{IRON}.jpg" in names
+    assert f"细节图-1-{IRON}-3x4.jpg" in names
     assert f"细节图-2-{IRON}.jpg" in names
-    assert f"白底图-{IRON}.jpg" in names
+    assert f"细节图-2-{IRON}-3x4.jpg" in names
+    assert f"白底图-{IRON}.png" in names
     assert f"规格图-{IRON}.jpg" in names
 
 

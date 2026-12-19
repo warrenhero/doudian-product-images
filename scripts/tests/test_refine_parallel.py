@@ -19,7 +19,8 @@ IRON = "成品图"
 def _fast_images(monkeypatch):
     """小画布 + 桩掉构图/软键，测试只关注并发与顺序。"""
     monkeypatch.setattr(refine, "MAIN_CANVAS", (64, 64))
-    monkeypatch.setattr(refine, "DETAIL_SIZE", (64, 40))
+    monkeypatch.setattr(refine, "DETAIL_SIZE", (64, 64))
+    monkeypatch.setattr(refine, "DETAIL_3X4_SIZE", (48, 64))
     monkeypatch.setattr(refine, "_fit_detail", lambda img: img)
     monkeypatch.setattr(
         refine, "normalize_composition",
@@ -48,6 +49,17 @@ def _product(work_dir, tag):
     return path
 
 
+def _detail_pair(work_dir, tag):
+    """细节图一次生成的两张成品：1:1 与 3:4 都按测试规格产出。"""
+    base = Path(work_dir) / "seedream" / tag / "out"
+    base.mkdir(parents=True, exist_ok=True)
+    square = base / "square.jpg"
+    tall = base / "tall.jpg"
+    Image.new("RGB", refine.DETAIL_SIZE, (200, 200, 200)).save(square, "JPEG")
+    Image.new("RGB", refine.DETAIL_3X4_SIZE, (200, 200, 200)).save(tall, "JPEG")
+    return square, tall
+
+
 def _refine(tmp_path, monkeypatch, selection, cfg, fake, progress=None, reuse=False):
     prompts = tmp_path / "prompts"
     prompts.mkdir()
@@ -57,6 +69,7 @@ def _refine(tmp_path, monkeypatch, selection, cfg, fake, progress=None, reuse=Fa
         "{{background}}<!-- wash:end -->",
         encoding="utf-8")
     monkeypatch.setattr(refine.seedream, "generate", fake)
+    monkeypatch.setattr(refine.seedream, "generate_detail_pair", fake)
     return refine_product(
         tmp_path, selection, tmp_path / "work", cfg, {},
         run_fn=lambda *_args, **_kwargs: None, variants=("iron",),
@@ -78,7 +91,7 @@ def test_parallel_limit_caps_running_jobs(tmp_path, monkeypatch):
         try:
             arrived.wait(timeout=2.0)
             time.sleep(0.05)
-            return _product(work_dir, tag)
+            return _detail_pair(work_dir, tag) if tag.startswith("detail") else _product(work_dir, tag)
         finally:
             with lock:
                 state["active"] -= 1
@@ -110,7 +123,7 @@ def test_results_keep_declaration_order_when_completion_shuffles(tmp_path, monke
             completion.append(tag)
         if tag in failed:
             raise RuntimeError(f"boom-{tag}")
-        return _product(work_dir, tag)
+        return _detail_pair(work_dir, tag) if tag.startswith("detail") else _product(work_dir, tag)
 
     result = _refine(
         tmp_path, monkeypatch,
@@ -122,7 +135,8 @@ def test_results_keep_declaration_order_when_completion_shuffles(tmp_path, monke
     assert [(item["file"], item["variant"]) for item in result.failures] == [
         ("main.jpg", "iron"), ("d1.jpg", "iron")]
     assert [asset.path.name for asset in result.assets] == [
-        f"细节图-2-{IRON}.jpg", f"水洗标-1-{IRON}.jpg"]
+        f"细节图-2-{IRON}.jpg", f"细节图-2-{IRON}-3x4.jpg",
+        f"水洗标-1-{IRON}.jpg"]
 
 
 def test_one_job_failure_does_not_affect_others(tmp_path, monkeypatch):
@@ -131,7 +145,7 @@ def test_one_job_failure_does_not_affect_others(tmp_path, monkeypatch):
     def fake(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000, rotate=0.0):
         if tag == "detail-1-iron":
             raise RuntimeError("boom")
-        return _product(work_dir, tag)
+        return _detail_pair(work_dir, tag) if tag.startswith("detail") else _product(work_dir, tag)
 
     result = _refine(
         tmp_path, monkeypatch,
@@ -143,7 +157,9 @@ def test_one_job_failure_does_not_affect_others(tmp_path, monkeypatch):
     names = [asset.path.name for asset in result.assets]
     assert f"主图-{IRON}.png" in names
     assert f"细节图-2-{IRON}.jpg" in names
+    assert f"细节图-2-{IRON}-3x4.jpg" in names
     assert f"细节图-1-{IRON}.jpg" not in names
+    assert f"细节图-1-{IRON}-3x4.jpg" not in names
 
 
 def test_occupied_failures_are_retried_serially(tmp_path, monkeypatch):
@@ -165,7 +181,7 @@ def test_occupied_failures_are_retried_serially(tmp_path, monkeypatch):
             if attempt == 1:
                 time.sleep(0.05)  # 让两个首次尝试在池内重叠
                 raise RuntimeError("Seedream 失败（occupied）")
-            return _product(work_dir, tag)
+            return _detail_pair(work_dir, tag) if tag.startswith("detail") else _product(work_dir, tag)
         finally:
             if attempt > 1:
                 with lock:
@@ -184,6 +200,7 @@ def test_occupied_failures_are_retried_serially(tmp_path, monkeypatch):
     names = [asset.path.name for asset in result.assets]
     assert f"主图-{IRON}.png" in names
     assert f"细节图-1-{IRON}.jpg" in names
+    assert f"细节图-1-{IRON}-3x4.jpg" in names
     assert attempts == {"main-single-iron": 2, "detail-1-iron": 2}
     assert retry_state["peak"] == 1  # 重试阶段串行
     assert max(done for done, _total, _current in progress_calls) == 2

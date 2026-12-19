@@ -631,6 +631,8 @@ class Orchestrator:
     def _process(self, tid: str, now: float) -> None:
         task = self.store.get_task(tid)
         product_dir = Path(task.dir)
+        # 老款可能沿用了已缓存选图而跳过 intake，这里幂等补齐 02_图片处理 目录结构
+        intake.ensure_layout(product_dir)
         if task.version == 0:
             self.store.new_version(tid, task.fingerprint, "")
             task = self.store.get_task(tid)
@@ -693,6 +695,7 @@ class Orchestrator:
         refined_dir = vdir / "refined"
         if names is None and not resume:
             shutil.rmtree(refined_dir, ignore_errors=True)  # 整款重跑：清空上次产物
+            _fresh_dir(Path(vdir) / "detail3x4")
         elif names is not None:
             self._delete_refined_products(vdir, selection, names)
 
@@ -752,6 +755,9 @@ class Orchestrator:
         for name in sorted(size_chart.size_sources(selection)):
             path = source / Path(name).name
             digest.update(f"{path.name}\n{_file_sha256(path)}\n".encode("utf-8"))
+        # 字体设置变化时不能复用旧尺码图成品
+        chosen_font = str(getattr(getattr(self.cfg, "fonts", None), "size_chart", "") or "")
+        digest.update(f"size_font:{chosen_font.strip()}\n".encode("utf-8"))
         return digest.hexdigest()
 
     def _run_size(self, tid: str, product_dir: Path, selection: Selection, vdir: Path,
@@ -812,7 +818,7 @@ class Orchestrator:
 
     def _delete_refined_products(self, vdir: Path, selection: Selection,
                                  names: list[str]) -> None:
-        """只重跑未通过的图：删掉它们在 refined/ 与 layout/ 的旧产物。"""
+        """只重跑未通过的图：删掉它们在 refined/、layout/ 与 detail3x4/ 的旧产物。"""
         details = [Path(d).name for d in selection.details]
         washes = _purpose_names(selection, "wash_label")
         groups = selection.colors if selection.multi_color and selection.colors \
@@ -828,17 +834,17 @@ class Orchestrator:
                     patterns.append(f"主图-{color}-*.png")
                     patterns.append(f"规格图-{color}-*.jpg")
                     if color == primary:
-                        patterns.append("白底图-*.jpg")
+                        patterns.append("白底图-*.png")
                         patterns.append("主图-组合-*.png")
                 else:
-                    patterns += ["主图-*.png", "白底图-*.jpg", "规格图-*.jpg"]
+                    patterns += ["主图-*.png", "白底图-*.png", "规格图-*.jpg"]
             if name in details:
                 index = details.index(name) + 1
                 patterns.append(f"细节图-{index}-*.*")
             if name in washes:
                 index = washes.index(name) + 1
                 patterns.append(f"水洗标-{index}-*.*")
-            for sub in ("refined", "layout"):
+            for sub in ("refined", "layout", "detail3x4"):
                 folder = Path(vdir) / sub
                 for pattern in patterns:
                     for path in folder.glob(pattern):
@@ -858,6 +864,9 @@ class Orchestrator:
                 elif asset.kind == "detail" and original is not None:
                     results.append((asset.original,
                                     self.deps.verify_detail_fn(asset.path, original)))
+                elif asset.kind == "detail3x4":
+                    results.append((asset.original or asset.path.name,
+                                    verify.verify_detail_3x4(asset.path)))
                 elif asset.kind == "wash":
                     # 水洗标是干净的 1:1 成品，只做基础尺寸/画幅检查
                     results.append((asset.original or asset.path.name,
@@ -927,7 +936,7 @@ class Orchestrator:
         """把当前版本的产物复制到 04_存档/驳回/<批次>/<tag>/；失败只记日志，不阻断主流程。"""
         dest = Path(task.dir) / "04_存档" / "驳回" / batch_of(task.version) / tag
         try:
-            for sub in ("refined", "layout", "preview", "size"):
+            for sub in ("refined", "layout", "detail3x4", "preview", "size"):
                 src_dir = Path(vdir) / sub
                 if not src_dir.is_dir():
                     continue
@@ -1796,8 +1805,16 @@ class Orchestrator:
         dest.mkdir(parents=True, exist_ok=True)
         if result.assets:
             copied = []
+            tall_dest = vdir / "detail3x4"
+            tall_dest.mkdir(parents=True, exist_ok=True)
             for asset in result.assets:
-                target = dest / asset.path.name
+                if asset.kind == "detail3x4":
+                    # 3:4 由模型同次生成：按 1:1 细节图同名落 detail3x4/，不做裁切
+                    tall_name = (f"细节图-{asset.index}-{variant_label(asset.variant)}.jpg"
+                                 if asset.index else asset.path.name.replace("-3x4", ""))
+                    target = tall_dest / tall_name
+                else:
+                    target = dest / asset.path.name
                 if asset.path.resolve() != target.resolve():
                     shutil.copy2(asset.path, target)
                 copied.append(replace(asset, path=target))
@@ -1815,10 +1832,15 @@ class Orchestrator:
                                        "reason": "主图精修产物缺失"})
             for index, name in enumerate(selection.details, start=1):
                 for variant in self.cfg.variants:
-                    if not (dest / f"细节图-{index}-{variant_label(variant)}.jpg").exists() \
-                            and (Path(name).name, variant) not in failed:
+                    flat_name = f"细节图-{index}-{variant_label(variant)}.jpg"
+                    if (Path(name).name, variant) in failed:
+                        continue
+                    if not (dest / flat_name).exists():
                         issues.append({"file": Path(name).name, "variant": variant,
                                        "reason": "精修产物缺失"})
+                    if not (tall_dest / flat_name).exists():
+                        issues.append({"file": Path(name).name, "variant": variant,
+                                       "reason": "细节图3:4产物缺失"})
             for index, name in enumerate(_purpose_names(selection, "wash_label"), start=1):
                 for variant in self.cfg.variants:
                     if not (dest / f"水洗标-{index}-{variant_label(variant)}.jpg").exists() \

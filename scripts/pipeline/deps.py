@@ -249,6 +249,15 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
                 for src in prior.iterdir():
                     if src.is_file():
                         shutil.copy2(src, seeded / src.name)
+                # 3:4 成品暂存在 vdir/detail3x4/，续跑/局部重跑时还原成精修层缓存名
+                tall_prior = prior.parent / "detail3x4"
+                if tall_prior.is_dir():
+                    for src in tall_prior.iterdir():
+                        if not src.is_file():
+                            continue
+                        cached = seeded / f"{src.stem}-3x4{src.suffix}"
+                        if not cached.exists():
+                            shutil.copy2(src, cached)
         rule = select_rules.get(selection.category, {})
         return refine.refine_product(input_root(product_dir, cfg.input_dir), selection, work,
                                      cfg.doubao, rule, run_fn=limited,
@@ -277,9 +286,13 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
         blocker = size_chart.render_blocker(table)
         if blocker:
             raise size_chart.SizeChartError(blocker)
-        outputs = size_chart.render(table, size_rules, out_dir)
+        # 控制台可选自定义尺码图字体；空或文件缺失时沿用 rules/size.yaml 默认
+        chosen_font = str(getattr(getattr(cfg, "fonts", None), "size_chart", "") or "").strip()
+        resolved_font = layout.resolve_font(chosen_font) if chosen_font else None
+        active_rules = size_chart.with_font(size_rules, resolved_font)
+        outputs = size_chart.render(table, active_rules, out_dir)
         (out_dir / "尺码表数据.json").write_text(
-            json.dumps(size_chart.describe(table, size_rules), ensure_ascii=False, indent=2),
+            json.dumps(size_chart.describe(table, active_rules), ensure_ascii=False, indent=2),
             encoding="utf-8")
         return outputs
 

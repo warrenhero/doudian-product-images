@@ -5,6 +5,7 @@
 工作区 config.yaml 的 watermark 段读取。
 """
 
+import io
 import os
 import re
 import sys
@@ -130,6 +131,86 @@ def common_fonts() -> list[dict[str, str]]:
             for value, label in _COMMON_FONTS if resolve_font(value) is not None]
 
 
+# 自定义字体：由控制台上传到工作区 fonts 目录，下拉里以绝对路径保存
+_CUSTOM_FONT_SUFFIXES = {".ttf", ".ttc", ".otf"}
+_MAX_FONT_BYTES = 30 * 1024 * 1024
+_FONT_NAME_RE = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff._ -]+")
+
+
+def custom_fonts(fonts_dir: Path) -> list[dict[str, str]]:
+    """列出工作区 fonts 目录里已添加的自定义字体。"""
+    folder = Path(fonts_dir)
+    if not folder.is_dir():
+        return []
+    items: list[dict[str, str]] = []
+    try:
+        paths = sorted(folder.iterdir(), key=lambda p: p.name.casefold())
+    except OSError:
+        return []
+    for path in paths:
+        if (path.is_file() and path.suffix.lower() in _CUSTOM_FONT_SUFFIXES
+                and not path.name.startswith(".")):
+            items.append({"value": str(path.resolve()), "label": path.name})
+    return items
+
+
+def font_options(fonts_dir: Path) -> list[dict[str, str]]:
+    """控制台字体下拉候选：常见系统字体 + 已添加的自定义字体。"""
+    options = common_fonts()
+    seen = {item["value"] for item in options}
+    for item in custom_fonts(fonts_dir):
+        if item["value"] not in seen:
+            options.append(item)
+            seen.add(item["value"])
+    return options
+
+
+def save_font(fonts_dir: Path, filename: str, data: bytes) -> dict[str, str]:
+    """保存上传的字体文件到工作区 fonts 目录并返回 {value,label}。
+
+    校验扩展名、大小与能否被 Pillow/FreeType 正常加载；同名文件保留旧版，
+    新文件自动加 -2/-3 后缀，避免覆盖其他款正在用的字体。
+    """
+    folder = Path(fonts_dir)
+    raw = str(filename or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+    suffix = Path(raw).suffix.lower()
+    if not raw or suffix not in _CUSTOM_FONT_SUFFIXES:
+        raise ValueError("字体文件需为 .ttf / .ttc / .otf")
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise ValueError("字体文件为空")
+    if len(data) > _MAX_FONT_BYTES:
+        raise ValueError("字体文件不能超过 30MB")
+    try:
+        ImageFont.truetype(io.BytesIO(data), 20)
+    except OSError as exc:
+        raise ValueError("无法读取字体文件，请确认字体未损坏且格式受支持") from exc
+    stem = _FONT_NAME_RE.sub("_", Path(raw).stem).strip(" ._-") or "font"
+    if stem.upper() in {"CON", "PRN", "AUX", "NUL"} or stem.upper().startswith(
+            ("COM", "LPT")):
+        stem = f"font_{stem}"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        candidate = folder / f"{stem}{suffix}"
+        index = 2
+        while candidate.exists():
+            if candidate.is_file() and candidate.read_bytes() == bytes(data):
+                return {"value": str(candidate.resolve()), "label": candidate.name}
+            candidate = folder / f"{stem}-{index}{suffix}"
+            index += 1
+        tmp = folder / f".{candidate.name}.{os.getpid()}.tmp"
+        try:
+            tmp.write_bytes(bytes(data))
+            os.replace(tmp, candidate)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError as exc:
+        raise ValueError(f"保存字体文件失败：{exc}") from exc
+    return {"value": str(candidate.resolve()), "label": candidate.name}
+
+
 def _save(img: Image.Image, out: Path, dpi: int) -> Path:
     out = Path(out)
     if out.suffix.lower() in {".jpg", ".jpeg"}:
@@ -151,14 +232,20 @@ def _subject_rgba(png: Path) -> Image.Image:
     """抠图 PNG 裁到主体 bbox，掩膜外 alpha 置 0；掩膜为空时以整图（alpha>0）为主体。"""
     with Image.open(png) as img:
         rgba = img.convert("RGBA")
-    mask = segment.segment_subject(rgba)
+    arr = np.asarray(rgba)
+    if (arr[:, :, 3] < 250).any():
+        # 已是抠图产物：沿用既有不透明主体 alpha，不再按颜色距离二次抠图，
+        # 避免把主体高光、阴影等受保护像素从 alpha 里清掉。
+        mask = arr[:, :, 3] > 0
+    else:
+        mask = segment.segment_subject(rgba)
     if not mask.any():
-        mask = np.asarray(rgba)[:, :, 3] > 0
+        mask = arr[:, :, 3] > 0
     if not mask.any():
         mask = np.ones(rgba.size[::-1], dtype=bool)
     rows = np.flatnonzero(mask.any(axis=1))
     cols = np.flatnonzero(mask.any(axis=0))
-    arr = np.asarray(rgba).copy()
+    arr = arr.copy()
     arr[:, :, 3] = np.where(mask, arr[:, :, 3], 0)
     return Image.fromarray(arr).crop((cols[0], rows[0], cols[-1] + 1, rows[-1] + 1))
 

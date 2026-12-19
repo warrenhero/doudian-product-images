@@ -16,6 +16,8 @@
 一次性 token 鉴权，保证飞书卡片链接无需额外口令即可打开。
 """
 
+import base64
+import binascii
 import dataclasses
 import hmac
 import io
@@ -70,6 +72,7 @@ PUBLIC_STATIC = {"review.css", "review.js"}
 HEARTBEAT_FILE = "heartbeat.json"
 COOKIE_NAME = "product_image_console"
 MAX_BODY = 64 * 1024
+MAX_FONT_BODY = 40 * 1024 * 1024  # 自定义字体上传：30MB 字体经 base64 后约 40MB
 FINALS_SUBDIR = "03_成图"
 CATEGORY_ORDER = ("主图", "主图3x4", "白底图", "细节图", "细节图3x4", "模特尺码图",
                   "模特尺码图3x4", "规格图", "水洗标")
@@ -835,6 +838,23 @@ class ConsoleServer(ReviewRoutesMixin):
         self._reload_config()
         return backup
 
+    def _fonts_dir(self) -> Path:
+        """工作区自定义字体目录：与 config.yaml 同级的 fonts/。"""
+        if self.config_path is not None:
+            return Path(self.config_path).resolve().parent / "fonts"
+        return Path(self.cfg.staging_root).resolve().parent / "fonts"
+
+    def _font_options(self) -> list[dict[str, str]]:
+        return layout.font_options(self._fonts_dir())
+
+    def _size_font(self) -> str:
+        fonts = getattr(self.cfg, "fonts", None)
+        return str(getattr(fonts, "size_chart", "") or "").strip()
+
+    def _fonts_state(self) -> dict:
+        return {"size_chart": self._size_font(),
+                "custom": layout.custom_fonts(self._fonts_dir())}
+
     def settings(self) -> dict:
         watermark = getattr(self.cfg, "watermark", None)
         detail = getattr(self.cfg, "detail", None)
@@ -845,10 +865,11 @@ class ConsoleServer(ReviewRoutesMixin):
             "watermark": (dataclasses.asdict(watermark) if watermark is not None
                           else {"text": "", "font": "msyh.ttc", "size": 68,
                                 "color": "#FFFFFF", "position_y": 0.5}),
-            "watermark_fonts": layout.common_fonts(),
+            "watermark_fonts": self._font_options(),
             "detail": (dataclasses.asdict(detail) if detail is not None
                        else {"background": "#EFEFEF", "padding_top": 10,
                              "padding_bottom": 10}),
+            "fonts": self._fonts_state(),
             "service": {
                 "auto_enabled": self.cfg.service.auto_enabled,
                 "run_window": [t.strftime("%H:%M") for t in self.cfg.service.run_window],
@@ -1058,7 +1079,7 @@ class ConsoleServer(ReviewRoutesMixin):
 
         new = {"text": text, "font": font, "size": size,
                "color": color, "position_y": position_y}
-        fonts = layout.common_fonts()
+        fonts = self._font_options()
         wm = getattr(self.cfg, "watermark", None)
         old = dataclasses.asdict(wm) if wm is not None else {
             "text": "", "font": "msyh.ttc", "size": 68,
@@ -1094,7 +1115,66 @@ class ConsoleServer(ReviewRoutesMixin):
         current = dataclasses.asdict(wm) if wm is not None else new
         return {"ok": True, "changed": True, "restarting": running,
                 "backup": str(backup), "message": message,
-                "watermark": current, "watermark_fonts": fonts}
+                "watermark": current, "watermark_fonts": fonts,
+                "fonts": self._fonts_state()}
+
+    def save_font(self, body: dict) -> dict:
+        """添加自定义字体文件：接收 base64，校验后保存到工作区 fonts/，不重启执行器。"""
+        name = str(body.get("name") or body.get("filename") or "").strip()
+        encoded = body.get("data")
+        if not isinstance(encoded, str) or not encoded.strip():
+            raise ValueError("缺少字体文件内容")
+        text = encoded.strip()
+        if text.lower().startswith("data:") and "," in text:
+            text = text.split(",", 1)[1]
+        if len(text) > MAX_FONT_BODY:
+            raise ValueError("字体文件不能超过 30MB")
+        try:
+            raw = base64.b64decode(text, validate=True)
+        except (binascii.Error, ValueError, TypeError) as exc:
+            raise ValueError("字体文件内容不是有效的 base64 编码") from exc
+        item = layout.save_font(self._fonts_dir(), name, raw)
+        return {"ok": True, "font": item, "message": f"已添加字体：{item['label']}",
+                "watermark_fonts": self._font_options(),
+                "fonts": self._fonts_state()}
+
+    def save_size_font(self, body: dict) -> dict:
+        """保存尺码图字体；空字符串恢复 rules/size.yaml 默认，运行中执行器当前款后重启。"""
+        font = str(body.get("font") or "").strip()
+        if font and not layout.font_available(font):
+            raise ValueError(f"字体不可用：{font}")
+        current = self._size_font()
+        if font == current:
+            return {"ok": True, "changed": False, "restarting": False, "backup": "",
+                    "message": "尺码图字体未变化", "size_chart": current,
+                    "fonts": self._fonts_state()}
+
+        def mutate(data: dict) -> None:
+            fonts = data.get("fonts")
+            fonts = dict(fonts) if isinstance(fonts, dict) else {}
+            fonts["size_chart"] = font
+            data["fonts"] = fonts
+
+        backup = self._save_config(mutate)
+        service_status = self.service.status() if self.service is not None else {}
+        exiting = bool(getattr(self, "_exit_started", False)
+                       or service_status.get("exiting"))
+        running = bool(service_status.get("running")) and not exiting
+        if running:
+            try:
+                self.service.restart()
+            except RuntimeError:
+                if not (getattr(self, "_exit_started", False)
+                        or self.service.status().get("exiting")):
+                    raise
+                running = False
+        if running:
+            message = "已保存；当前款完成后执行器将用新尺码图字体重启生效"
+        else:
+            message = "已保存，下一款生效" if font else "已恢复默认尺码图字体，下一款生效"
+        return {"ok": True, "changed": True, "restarting": running,
+                "backup": str(backup), "message": message,
+                "size_chart": self._size_font(), "fonts": self._fonts_state()}
 
     def save_detail(self, body: dict) -> dict:
         """保存细节图背景色与上下留白；校验失败抛 ValueError，运行中则当前款完成后重启生效。"""
@@ -1176,18 +1256,25 @@ class ConsoleServer(ReviewRoutesMixin):
         return getattr(self.cfg, "update_repo", "") or None
 
     def update_status(self) -> dict:
+        current = app_version.current_version()
         with self._update_lock:
             state = dict(getattr(self, "_update_state", None) or {
                 "phase": "idle", "version": "", "message": "", "error": ""})
             latest = getattr(self, "_update_latest", None)
-            latest = dict(latest) if isinstance(latest, dict) else None
+            if isinstance(latest, dict):
+                latest = dict(latest)
+                latest["current"] = current
+                if not app_version.is_newer(str(latest.get("latest") or ""), current):
+                    latest["available"] = False
+            else:
+                latest = None
         try:
             last = updater.last_result(state_root(self.cfg))
         except Exception:
             last = None
         slug = updater.repo_slug(self._update_repo())
         return {
-            "current_version": app_version.current_version(),
+            "current_version": current,
             "state": state,
             "last_result": last,
             "latest": latest,
@@ -1458,8 +1545,11 @@ def _handler(server: ConsoleServer):
             if length <= 0:
                 self._body = {}
                 return self._body
-            if length > MAX_BODY:
-                raise ValueError("请求体过大")
+            route = getattr(self, "path", "").split("?", 1)[0]
+            limit = MAX_FONT_BODY if route == "/api/settings/fonts" else MAX_BODY
+            if length > limit:
+                raise ValueError("请求体过大" if limit == MAX_BODY
+                                 else "字体文件不能超过 30MB")
             data = json.loads(self.rfile.read(length).decode("utf-8"))
             self._body = data if isinstance(data, dict) else {}
             return self._body
@@ -1755,6 +1845,10 @@ def _handler(server: ConsoleServer):
                     self._json(200, server.review_decision(
                         task_id, str(body.get("action") or "")))
                     return
+                if path.startswith("/api/tasks/") and path.endswith("/review-again"):
+                    task_id = unquote(path[len("/api/tasks/"):-len("/review-again")])
+                    self._json(200, server.review_again(task_id))
+                    return
                 if path == "/api/open":
                     body = self._read_body()
                     server.open_dir(Path(str(body.get("path") or "")))
@@ -1825,6 +1919,12 @@ def _handler(server: ConsoleServer):
                     return
                 if path == "/api/settings/watermark":
                     self._json(200, server.save_watermark(self._read_body()))
+                    return
+                if path == "/api/settings/fonts":
+                    self._json(200, server.save_font(self._read_body()))
+                    return
+                if path == "/api/settings/size-font":
+                    self._json(200, server.save_size_font(self._read_body()))
                     return
                 if path == "/api/settings/detail":
                     self._json(200, server.save_detail(self._read_body()))

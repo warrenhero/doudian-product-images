@@ -39,10 +39,11 @@ def _build(tmp_path: Path, *, auto_archive: bool = True, review_enabled: bool = 
     refined.mkdir(parents=True)
     layout.mkdir(parents=True)
     _img(refined / "主图-成品图.png", alpha=True)
-    _img(refined / "白底图-成品图.jpg")
+    _img(refined / "白底图-成品图.png")
     _img(refined / "规格图-成品图.jpg")
     _img(refined / "细节图-1-成品图.jpg")
     _img(layout / "细节图-1-成品图.jpg")
+    _img(vdir / "detail3x4" / "细节图-1-成品图.jpg")
 
     store = Store(tmp_path / "db.sqlite")
     store.init()

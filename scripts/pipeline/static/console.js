@@ -261,7 +261,7 @@ function renderTasks(items) {
          <button class="btn btn-ghost btn-mini run-now" data-id="${esc(t.task_id)}" data-mode="fresh" title="清空本款中间产物，全部重新生成">重新处理</button>`
       : "";
     const rerun = t.rerunnable
-      ? `<button class="btn btn-primary btn-mini run-now" data-id="${esc(t.task_id)}" data-mode="fresh" data-rerun="1" title="整款从头重新生成">重新运行</button>`
+      ? `<button class="btn btn-primary btn-mini run-now" data-id="${esc(t.task_id)}" data-mode="fresh" data-rerun="1" title="整款从头重新处理">重新处理</button>`
       : "";
     return `<tr>
       <td class="product">${esc(t.product)}</td>
@@ -298,7 +298,7 @@ function renderTasks(items) {
       const mode = btn.dataset.mode === "fresh" ? "fresh" : "resume";
       if (mode === "fresh") {
         const prompt = rerun
-          ? "重新运行会清空本款已有的成品与中间产物并从头生成（旧成品移入 04_存档/重新运行）。确定继续？"
+          ? "重新处理会清空本款已有的成品与中间产物并从头生成（旧成品移入 04_存档/重新运行）。确定继续？"
           : "重新处理会清空本款的全部中间产物与已生成的图，从头生成。确定继续？";
         if (!confirm(prompt)) return;
       }
@@ -309,8 +309,7 @@ function renderTasks(items) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ mode })
         });
-        toast(rerun ? "已请求重新运行"
-                    : (mode === "fresh" ? "已请求重新处理" : "已请求继续处理"));
+        toast(mode === "fresh" ? "已请求重新处理" : "已请求继续处理");
         await refresh();
       } catch (err) {
         toast(err.message, true);
@@ -816,7 +815,7 @@ async function testChatId() {
 /* ---------------- 逐图审核 ---------------- */
 
 // 各分组的折叠状态：刷新列表时保持用户的选择，不把折叠的组又展开
-const reviewCollapsed = { pending: false, archived: false };
+const reviewCollapsed = { pending: false, archived: false, history: false };
 
 const REVIEW_GROUPS = [
   { key: "pending", label: "待审核", note: "需人工通过或打回", test: (it) => !it.auto_archived },
@@ -855,6 +854,37 @@ function renderReviewGroup(key, label, note, items) {
   </section>`;
 }
 
+function renderReviewHistory(items) {
+  const collapsed = reviewCollapsed.history;
+  const rows = items.map((it) => `
+      <article class="review-item">
+        <div class="rv-main">
+          <b>${esc(it.product)}</b>
+          <span>${esc(it.decision_label)} · 第 ${it.round} 轮 · ${esc(it.status_label || "")} · ${relative(it.decided_at)}</span>
+        </div>
+        <div class="rv-actions">
+          ${it.url
+            ? `<button class="btn btn-ghost btn-mini rv-open" data-url="${esc(it.url)}" data-title="${esc(it.product)}">查看</button>`
+            : `<span class="muted">缺少审核链接</span>`}
+          ${it.can_reopen
+            ? `<button class="btn btn-primary btn-mini rv-again" data-id="${esc(it.task_id)}" data-product="${esc(it.product)}">再次审核</button>`
+            : ""}
+        </div>
+      </article>`).join("");
+  return `<section class="review-group" aria-expanded="${!collapsed}">
+    <button class="review-group-head" data-group="history" aria-expanded="${!collapsed}">
+      <svg class="rv-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+           stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M9 6l6 6-6 6"></path>
+      </svg>
+      <b>审核历史</b>
+      <span class="rv-count num">${items.length} 款</span>
+      <span class="rv-note">已审核完成，可查看或再次审核</span>
+    </button>
+    <div class="review-group-body">${rows}</div>
+  </section>`;
+}
+
 async function loadReviews() {
   const list = document.getElementById("review-list");
   const empty = document.getElementById("review-empty");
@@ -863,7 +893,8 @@ async function loadReviews() {
   try {
     const data = await api(`/api/reviews${day ? `?day=${encodeURIComponent(day)}` : ""}`);
     const items = data.items || [];
-    // 日期下拉：最近 24 小时 + 每个还有未决策款的批次（新日期在前）
+    const history = data.history || [];
+    // 日期下拉：最近 24 小时 + 每个还有待审核或审核历史款的批次（新日期在前）
     pick.innerHTML = `<option value="">最近 24 小时</option>` + (data.days || [])
       .map((d) => `<option value="${esc(d.date)}">${esc(d.date)}（${d.count} 款）</option>`)
       .join("");
@@ -877,8 +908,12 @@ async function loadReviews() {
     list.innerHTML = groups
       .map((group) => renderReviewGroup(group.key, group.label, group.note,
                                          items.filter(group.test)))
-      .join("");
-    empty.hidden = items.length > 0;
+      .join("") + (history.length ? renderReviewHistory(history) : "");
+    // 打开逐图审核 iframe 时列表与空状态必须保持隐藏：提交后刷新列表不会把
+    // 「没有待审核的款」叠到 iframe 上方，返回列表时再统一显示。
+    const frameOpen = !document.getElementById("review-frame-wrap").hidden;
+    list.hidden = frameOpen;
+    empty.hidden = frameOpen || items.length + history.length > 0;
     list.querySelectorAll(".review-group-head").forEach((btn) => {
       btn.addEventListener("click", () => {
         const key = btn.dataset.group;
@@ -891,12 +926,34 @@ async function loadReviews() {
     list.querySelectorAll(".rv-open").forEach((btn) => {
       btn.addEventListener("click", () => openReview(btn.dataset.url, btn.dataset.title));
     });
+    list.querySelectorAll(".rv-again").forEach((btn) => {
+      btn.addEventListener("click", () => reviewAgain(btn));
+    });
     list.querySelectorAll(".rv-decide").forEach((btn) => {
       btn.addEventListener("click", () => reviewDecision(btn));
     });
   } catch (err) {
     list.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    list.hidden = !document.getElementById("review-frame-wrap").hidden;
     empty.hidden = true;
+  }
+}
+
+async function reviewAgain(btn) {
+  const product = btn.dataset.product || "";
+  if (!confirm(`确定对「${product}」开启新一轮审核？`)) return;
+  btn.disabled = true;
+  try {
+    const res = await api(`/api/tasks/${encodeURIComponent(btn.dataset.id)}/review-again`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    toast("已开启新一轮审核");
+    openReview(res.url, product);
+  } catch (err) {
+    toast(err.message, true);
+    btn.disabled = false;
   }
 }
 
@@ -1096,7 +1153,9 @@ async function loadSettings() {
     await loadService();
     await loadTunnel();
     await loadHealth();
-    applyWatermark(settings.watermark || {}, settings.watermark_fonts || []);
+    fontOptions = Array.isArray(settings.watermark_fonts) ? settings.watermark_fonts : [];
+    applyWatermark(settings.watermark || {});
+    applySizeFont((settings.fonts || {}).size_chart || "");
     applyDetail(settings.detail || {});
     await loadPrompts(state.promptCategory);
     if (document.getElementById("card-doubao")?.classList.contains("open")) {
@@ -1355,7 +1414,59 @@ function adoptSuggestion() {
   toast("已填入表单，请检查后点「保存提示词」");
 }
 
-/* ---------------- 细节图 ---------------- */
+/* ---------------- 水印与字体 ---------------- */
+
+let fontOptions = [];
+let detailSettings = { background: "#EFEFEF", padding_top: 10, padding_bottom: 10 };
+let watermarkSettings = { text: "", font: "msyh.ttc" };
+let sizeFontValue = "";
+
+function fontLabel(value) {
+  const found = fontOptions.find((item) => item.value === value);
+  return found ? found.label : (value || "默认（系统字体）");
+}
+
+function renderDetailCardSummary() {
+  const detail = detailSettings || {};
+  const wmText = String((watermarkSettings || {}).text || "").trim();
+  const bg = /^#[0-9a-fA-F]{6}$/.test(detail.background || "")
+    ? detail.background.toUpperCase() : "#EFEFEF";
+  const top = Number.isFinite(Number(detail.padding_top)) ? Number(detail.padding_top) : 10;
+  const bottom = Number.isFinite(Number(detail.padding_bottom)) ? Number(detail.padding_bottom) : 10;
+  setChips("sum-detail", [
+    { text: wmText ? `水印：${wmText}` : "水印未启用", tone: wmText ? "ok" : "warn" },
+    { text: `尺码图字体：${fontLabel(sizeFontValue)}`, tone: "ok" },
+    { text: `背景 ${bg} · 留白 ${top}/${bottom}px`, tone: "ok" }
+  ]);
+  const pill = document.getElementById("dt-state");
+  pill.textContent = "已保存";
+  pill.className = "pill ok";
+}
+
+function renderWmFontSelect(font) {
+  const value = String(font || "msyh.ttc");
+  const select = document.getElementById("wm-font");
+  const known = fontOptions.some((item) => item.value === value);
+  select.innerHTML = fontOptions.map((item) =>
+    `<option value="${esc(item.value)}">${esc(item.label)}</option>`).join("") +
+    (known ? "" : `<option value="__custom__">自定义字体…</option>`);
+  select.value = known ? value : "__custom__";
+  const custom = document.getElementById("wm-font-custom");
+  custom.hidden = known;
+  custom.value = known ? "" : value;
+}
+
+function renderSizeFontSelect(font) {
+  sizeFontValue = String(font || "");
+  const select = document.getElementById("size-font");
+  const known = fontOptions.some((item) => item.value === sizeFontValue);
+  select.innerHTML = `<option value="">默认（系统字体）</option>` +
+    fontOptions.map((item) =>
+      `<option value="${esc(item.value)}">${esc(item.label)}</option>`).join("") +
+    (sizeFontValue && !known
+      ? `<option value="${esc(sizeFontValue)}">${esc(sizeFontValue)}</option>` : "");
+  select.value = sizeFontValue;
+}
 
 function applyDetail(dt) {
   dt = dt || {};
@@ -1363,18 +1474,36 @@ function applyDetail(dt) {
     ? dt.background.toLowerCase() : "#efefef";
   const top = Number.isFinite(Number(dt.padding_top)) ? Number(dt.padding_top) : 10;
   const bottom = Number.isFinite(Number(dt.padding_bottom)) ? Number(dt.padding_bottom) : 10;
+  detailSettings = { background: bg.toUpperCase(), padding_top: top, padding_bottom: bottom };
 
   document.getElementById("dt-bg").value = bg;
   document.getElementById("dt-pad-top").value = top;
   document.getElementById("dt-pad-bottom").value = bottom;
+  renderDetailCardSummary();
+}
 
-  setChips("sum-detail", [{
-    text: `背景 ${bg.toUpperCase()} · 上留白 ${top}px · 下留白 ${bottom}px`,
-    tone: "ok"
-  }]);
-  const pill = document.getElementById("dt-state");
-  pill.textContent = "已保存";
-  pill.className = "pill ok";
+function applyWatermark(wm) {
+  wm = wm || {};
+  const text = wm.text || "";
+  const font = wm.font || "msyh.ttc";
+  const size = Number.isFinite(Number(wm.size)) ? Number(wm.size) : 68;
+  const color = /^#[0-9a-fA-F]{6}$/.test(wm.color || "") ? wm.color.toLowerCase() : "#ffffff";
+  const percent = Math.max(0, Math.min(100, Math.round(
+    (Number.isFinite(Number(wm.position_y)) ? Number(wm.position_y) : 0.5) * 100)));
+  watermarkSettings = { ...wm, text, font, size, color, position_y: percent / 100 };
+
+  document.getElementById("wm-text").value = text;
+  document.getElementById("wm-size").value = size;
+  document.getElementById("wm-color").value = color;
+  document.getElementById("wm-position").value = percent;
+  document.getElementById("wm-position-value").textContent = percent + "%";
+  renderWmFontSelect(font);
+  renderDetailCardSummary();
+}
+
+function applySizeFont(font) {
+  renderSizeFontSelect(font);
+  renderDetailCardSummary();
 }
 
 async function saveDetail() {
@@ -1400,43 +1529,6 @@ async function saveDetail() {
   }
 }
 
-/* ---------------- 水印 ---------------- */
-
-function applyWatermark(wm, fonts) {
-  wm = wm || {};
-  const text = wm.text || "";
-  const font = wm.font || "msyh.ttc";
-  const size = Number.isFinite(Number(wm.size)) ? Number(wm.size) : 68;
-  const color = /^#[0-9a-fA-F]{6}$/.test(wm.color || "") ? wm.color.toLowerCase() : "#ffffff";
-  const percent = Math.max(0, Math.min(100, Math.round(
-    (Number.isFinite(Number(wm.position_y)) ? Number(wm.position_y) : 0.5) * 100)));
-
-  document.getElementById("wm-text").value = text;
-  document.getElementById("wm-size").value = size;
-  document.getElementById("wm-color").value = color;
-  document.getElementById("wm-position").value = percent;
-  document.getElementById("wm-position-value").textContent = percent + "%";
-
-  const list = Array.isArray(fonts) ? fonts : [];
-  const known = list.some((item) => item.value === font);
-  const select = document.getElementById("wm-font");
-  select.innerHTML = list.map((item) =>
-    `<option value="${esc(item.value)}">${esc(item.label)}</option>`).join("") +
-    (known ? "" : `<option value="__custom__">自定义字体…</option>`);
-  select.value = known ? font : "__custom__";
-  const custom = document.getElementById("wm-font-custom");
-  custom.hidden = known;
-  custom.value = known ? "" : font;
-
-  setChips("sum-watermark", [{
-    text: text ? "已启用：" + text : "未启用（不加水印）",
-    tone: text ? "ok" : "warn"
-  }]);
-  const pill = document.getElementById("wm-state");
-  pill.textContent = text ? "已保存" : "未启用";
-  pill.className = "pill " + (text ? "ok" : "warn");
-}
-
 async function saveWatermark() {
   const select = document.getElementById("wm-font");
   const font = select.value === "__custom__"
@@ -1457,8 +1549,63 @@ async function saveWatermark() {
       })
     });
     settingsDirty = false;
-    applyWatermark(out.watermark || {}, out.watermark_fonts || []);
+    if (Array.isArray(out.watermark_fonts)) fontOptions = out.watermark_fonts;
+    applyWatermark(out.watermark || {});
     toast(out.message || "水印设置已保存");
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function saveSizeFont() {
+  const btn = document.getElementById("size-font-save");
+  btn.disabled = true;
+  try {
+    const out = await api("/api/settings/size-font", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ font: document.getElementById("size-font").value })
+    });
+    settingsDirty = false;
+    applySizeFont(out.size_chart || "");
+    toast(out.message || "尺码图字体已保存");
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function readFileAsDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("读取字体文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadFont(file, target) {
+  if (!file) return;
+  const btn = document.getElementById(target === "wm-font" ? "wm-font-upload" : "size-font-upload");
+  btn.disabled = true;
+  try {
+    const data = await readFileAsDataURL(file);
+    const out = await api("/api/settings/fonts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: file.name, data })
+    });
+    if (Array.isArray(out.watermark_fonts)) fontOptions = out.watermark_fonts;
+    if (target === "wm-font") {
+      renderWmFontSelect((out.font || {}).value || "");
+    } else {
+      renderSizeFontSelect((out.font || {}).value || "");
+    }
+    settingsDirty = true;
+    toast(`${out.message || "已添加字体"}，${target === "wm-font" ? "请点击保存水印设置" : "请点击保存尺码图字体"}`);
   } catch (err) {
     toast(err.message, true);
   } finally {
@@ -1590,7 +1737,7 @@ function updateReleaseUrl(info) {
 function renderUpdateBanner(info) {
   const banner = document.getElementById("update-banner");
   if (!banner) return;
-  if (!(info && info.available && info.latest)) {
+  if (updateInstallFlow || !(info && info.available && info.latest)) {
     banner.hidden = true;
     return;
   }
@@ -1708,6 +1855,7 @@ async function loadUpdateStatus() {
     updateLatestInfo = null;
     const notes = document.getElementById("update-notes");
     if (notes) notes.hidden = true;
+    renderUpdateBanner(null);
     summaryUpdate(current);
   }
 
@@ -1737,8 +1885,13 @@ async function loadUpdateStatus() {
       setUpdateMessage(st.message || `更新失败：${st.error || "未知错误"}`, true);
       return;
     }
+    // 轮询跨过控制台重启，新实例已是空闲状态：刷新页面加载新版本资源
     updateInstallFlow = null;
-    renderUpdateButtons(phase);
+    updateStatusDown = false;
+    stopUpdatePoll();
+    setUpdateMessage("更新完成，正在刷新页面…");
+    location.reload();
+    return;
   }
 
   if (updateStatusDown) {
@@ -2077,6 +2230,7 @@ document.getElementById("dt-save").addEventListener("click", saveDetail);
   document.getElementById(id).addEventListener("change", () => { settingsDirty = true; });
 });
 document.getElementById("wm-save").addEventListener("click", saveWatermark);
+document.getElementById("size-font-save").addEventListener("click", saveSizeFont);
 ["wm-text", "wm-size", "wm-color", "wm-font-custom"].forEach((id) => {
   document.getElementById(id).addEventListener("input", () => { settingsDirty = true; });
   document.getElementById(id).addEventListener("change", () => { settingsDirty = true; });
@@ -2088,6 +2242,21 @@ document.getElementById("wm-font").addEventListener("change", (event) => {
   if (isCustom) custom.focus();
   settingsDirty = true;
 });
+document.getElementById("wm-font-upload").addEventListener("click", () => {
+  document.getElementById("wm-font-file").click();
+});
+document.getElementById("wm-font-file").addEventListener("change", (event) => {
+  const file = event.target.files && event.target.files[0];
+  uploadFont(file, "wm-font").finally(() => { event.target.value = ""; });
+});
+document.getElementById("size-font-upload").addEventListener("click", () => {
+  document.getElementById("size-font-file").click();
+});
+document.getElementById("size-font-file").addEventListener("change", (event) => {
+  const file = event.target.files && event.target.files[0];
+  uploadFont(file, "size-font").finally(() => { event.target.value = ""; });
+});
+document.getElementById("size-font").addEventListener("change", () => { settingsDirty = true; });
 document.getElementById("wm-position").addEventListener("input", (event) => {
   document.getElementById("wm-position-value").textContent = event.target.value + "%";
   settingsDirty = true;

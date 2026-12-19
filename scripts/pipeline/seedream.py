@@ -50,11 +50,53 @@ _MAIN_GUIDANCE = """## 主图专项要求（最高优先级）
 - 呈现质量：产品清晰、完整、居中，真实面料质感，不塑料感、不过度平滑；配色高级克制，光影通透自然、不灰不脏不闷。
 - 场景与风格：场景与整体画风贴合目标市场审美；在保持上文背景要求（如纯白平涂）的前提下，不擅自更换背景或添加原图没有的道具、布景。"""
 
-# 最终画布由流水线脚本裁切，这里只告诉模型按什么构图留余量，不要求它输出该像素尺寸
+# 画幅：细节图由模型同次输出 1:1 与 3:4 两张，其余图仍由流水线落规格
 _CANVAS = {
     "main": "最终画布 1200×1200（1:1 方形）：主体竖直居中，上下左右留出均匀余量，不要贴边。",
-    "detail": "最终画布 1200×1200（1:1 方形）：完整保留参考图取景，主体完整不裁切，四周保留背景余量。",
+    "detail": (
+        "同时输出两张最终画布：1:1 方形 1200×1200，以及 3:4 竖版 900×1200。"
+        "两张都必须完整保留参考图的视觉主体与展示部位（不裁切袖口、领口、下摆、纽扣或纹理），"
+        "主体占比与视角自然；3:4 围绕同一视觉主体独立完成竖版构图，"
+        "可上下自然延展同色背景与留白，画面均衡美观。"
+    ),
     "wash": "最终画布 1200×1200（1:1 方形）：标签居中，四周留出均匀留白。",
+}
+
+_OUTPUT_MODE = {
+    "main": "- 只调用一次 Seedream 图生图，直接产出 1 张成品；不要反复生成、择优或换参数重试。",
+    "detail": (
+        "- 只调用一次 Seedream 图生图，在同一次任务中直接产出两张成品："
+        "1 张 1:1 方形（1200×1200）与 1 张 3:4 竖版（900×1200）；"
+        "两张都必须输出，不要只出一张，也不要输出其他比例。\n"
+        "- 两张成品一次完成，不要反复生成、择优或换参数重试。"
+    ),
+    "wash": "- 只调用一次 Seedream 图生图，直接产出 1 张成品；不要反复生成、择优或换参数重试。",
+}
+
+_CANVAS_RULE = {
+    "main": (
+        "构图按这个画布留足余量即可，不要自己加边、拉伸、裁切或改比例——"
+        "最终裁切与构图由流水线脚本完成。"
+    ),
+    "detail": (
+        "两张成品都由模型按对应画幅直接生成：1:1 直接构图到 1200×1200，"
+        "3:4 直接构图到 900×1200；不依赖流水线再裁切 3:4，"
+        "也不要从 1:1 画面截取、缩小或拉伸得到 3:4。"
+    ),
+    "wash": (
+        "构图按这个画布留足余量即可，不要自己加边、拉伸、裁切或改比例——"
+        "最终留白与尺寸由流水线脚本完成。"
+    ),
+}
+
+_COMPOSITION = {
+    "main": "4. 构图与主体占比和参考图一致，不缩放、不换角度；画幅按上一节留足余量，不自行裁切或加边。",
+    "detail": (
+        "4. 构图与主体占比：1:1 完整保留参考图的取景与主体占比；"
+        "3:4 独立组织竖版画面，保持视觉主体完整、比例自然、居中美观，"
+        "不裁切主体或关键展示部位，不拉伸变形，不自行裁切或加边。"
+    ),
+    "wash": "4. 构图与主体占比和参考图一致，不缩放、不换角度；画幅按上一节留足余量，不自行裁切或加边。",
 }
 
 
@@ -118,7 +160,10 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
         return (_wash_template(template)
                 .replace("{{part}}", part)
                 .replace("{{color}}", color or "")
+                .replace("{{output_mode}}", _OUTPUT_MODE["wash"])
                 .replace("{{canvas}}", canvas)
+                .replace("{{canvas_rule}}", _CANVAS_RULE["wash"])
+                .replace("{{composition}}", _COMPOSITION["wash"])
                 .replace("{{background}}", background_text(kind, has_background)))
     iron_text = (
         "先看款式和版型再动图：允许适度美化，但要保留款式识别度。明显的褶皱、压痕必须熨平；"
@@ -153,8 +198,13 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
             "纽扣等）的数量、位置、朝向与遮挡关系，一个部位只出现一次；"
             "不得复制、镜像、拼接或新增部件（例如把一只袖子生成两只）；"
             "构图、视角与主体大小与参考图一致，不放大、不缩小。\n"
-            "- 取景保真：完整保留参考图的取景范围、四边和全部可见部件，"
+            "- 取景保真：1:1 完整保留参考图的取景范围、四边和全部可见部件，"
             "绝不放大、裁切或改变主体占比；参考图四周的纯色背景留白保持原样。\n"
+            "- 双画幅构图（同次输出两张）：1:1（1200×1200）保持参考图取景；"
+            "3:4（900×1200）完整保留视觉主体，围绕同一主体独立组织竖版画面，"
+            "可上下自然延展同色背景与留白，主体居中、构图完整美观；"
+            "3:4 不得裁切主体或关键展示部位，不得拉伸变形，"
+            "不得从 1:1 图裁切、截取或简单缩小得到，也不得只输出其中一张。\n"
         )
         background = ("背景、画面边缘和不重要的角落做平整、柔化处理，"
                       "不留杂乱褶皱、阴影、线头与杂物，整体干净整洁。")
@@ -178,11 +228,27 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
             detail_text = (fidelity +
                 f"- 背景与边角平整：{background}衣物本身的褶皱保持参考图原样，不额外熨平。"
             )
+    output_mode = _OUTPUT_MODE.get(kind, "")
+    canvas_rule = _CANVAS_RULE.get(kind, _CANVAS_RULE["main"])
+    composition = _COMPOSITION.get(kind, _COMPOSITION["main"])
+    if kind == "detail":
+        fallback = ""
+        if "{{output_mode}}" not in template:
+            fallback += f"\n{output_mode}"
+        if "{{canvas_rule}}" not in template:
+            fallback += f"\n{canvas_rule}"
+        if "{{composition}}" not in template:
+            fallback += f"\n{composition}"
+        if fallback:
+            detail_text += fallback + "\n"
     main_text = _MAIN_GUIDANCE if kind == "main" else ""
     rendered = (_without_wash(template)
                 .replace("{{part}}", part)
                 .replace("{{color}}", color or "该颜色")
+                .replace("{{output_mode}}", output_mode)
                 .replace("{{canvas}}", canvas)
+                .replace("{{canvas_rule}}", canvas_rule)
+                .replace("{{composition}}", composition)
                 .replace("{{background}}", background_text(kind, has_background,
                                                              detail_bg))
                 .replace("{{beautify}}", beautify_text)
@@ -210,13 +276,10 @@ def _rotate_reference(img: Image.Image, degrees: float) -> Image.Image:
     return rotated.crop((left, top, left + side, top + side))
 
 
-def generate(original: Path, work_dir: Path, prompt: str, cfg: DoubaoConfig,
-             run_fn: RunFn, tag: str, max_edge: int = 4000,
-             rotate: float = 0.0) -> Path:
-    """生成一张成品并返回路径；失败抛 RuntimeError。
-
-    rotate 非 0 时先把参考图旋转并裁成方形再交给模型（材质特写校正折痕走向）。
-    """
+def _run_seedream(original: Path, work_dir: Path, prompt: str, cfg: DoubaoConfig,
+                  run_fn: RunFn, tag: str, max_edge: int = 4000,
+                  rotate: float = 0.0) -> RunResult:
+    """建工作目录、放参考图并调用一次豆包，返回原始结果。"""
     work = Path(work_dir) / "seedream" / tag
     in_dir, out_dir = work / "in", work / "out"
     for path in (in_dir, out_dir):
@@ -234,16 +297,97 @@ def generate(original: Path, work_dir: Path, prompt: str, cfg: DoubaoConfig,
         raise DailyLimitReached("今天的出图次数已达上限")
     if not result.ok:
         raise RuntimeError(f"Seedream 失败（{result.error}）")
+    return result
+
+
+def generate(original: Path, work_dir: Path, prompt: str, cfg: DoubaoConfig,
+             run_fn: RunFn, tag: str, max_edge: int = 4000,
+             rotate: float = 0.0) -> Path:
+    """生成一张成品并返回路径；失败抛 RuntimeError。
+
+    rotate 非 0 时先把参考图旋转并裁成方形再交给模型（材质特写校正折痕走向）。
+    """
+    result = _run_seedream(original, work_dir, prompt, cfg, run_fn, tag,
+                           max_edge=max_edge, rotate=rotate)
     # out/ 里可能同时有预览图、蒙版或参考图副本：先排除名字像参考图的，再按体积取最大
     return _pick_product(result.products)
 
 
+def generate_detail_pair(original: Path, work_dir: Path, prompt: str,
+                         cfg: DoubaoConfig, run_fn: RunFn, tag: str,
+                         max_edge: int = 4000,
+                         rotate: float = 0.0) -> tuple[Path, Path]:
+    """一次 Seedream 调用产出细节图 1:1 与 3:4 两张成品，返回 (方形, 竖版)。
+
+    按图片宽高比分组挑选（不裁切、不缩放）；缺少任一比例或同时出现多张时
+    取该比例中体积最大的一张。比例 1% 内的容差只用于分组，像素数由 refine 校验。
+    """
+    result = _run_seedream(original, work_dir, prompt, cfg, run_fn, tag,
+                           max_edge=max_edge, rotate=rotate)
+    pairs = _classify_products(result.products)
+    missing = [label for label, found in pairs.items() if not found]
+    if missing:
+        seen = "、".join(f"{p.name}({_size_text(p)})" for p in result.products) or "无"
+        raise RuntimeError(
+            f"Seedream 未同时产出 1:1 与 3:4 两张细节图成品（缺少 {'、'.join(missing)}，"
+            f"收到：{seen}）"
+        )
+    return (_largest(pairs["1:1"]), _largest(pairs["3:4"]))
+
+
 _REFERENCE_HINTS = ("参考", "reference", "ref_", "input", "原图")
+_RATIO_TOLERANCE = 0.01
+
+
+def _is_reference(path: Path) -> bool:
+    return any(hint in path.stem.lower() for hint in _REFERENCE_HINTS)
+
+
+def _size_text(path: Path) -> str:
+    try:
+        with Image.open(path) as img:
+            return f"{img.width}×{img.height}"
+    except Exception:
+        return "无法读取"
+
+
+def _ratio_of(path: Path) -> float | None:
+    try:
+        with Image.open(path) as img:
+            width, height = img.size
+            return width / height if width > 0 and height > 0 else None
+    except Exception:
+        return None
+
+
+def _ratio_bucket(ratio: float | None) -> str | None:
+    if ratio is None:
+        return None
+    if abs(ratio - 1.0) <= _RATIO_TOLERANCE:
+        return "1:1"
+    if abs(ratio - 0.75) <= _RATIO_TOLERANCE:
+        return "3:4"
+    return None
+
+
+def _classify_products(products: list[Path]) -> dict[str, list[Path]]:
+    """排除参考图副本后按宽高比分成 1:1 / 3:4 两组。"""
+    pairs: dict[str, list[Path]] = {"1:1": [], "3:4": []}
+    for path in products:
+        if _is_reference(path):
+            continue
+        bucket = _ratio_bucket(_ratio_of(path))
+        if bucket is not None:
+            pairs[bucket].append(path)
+    return pairs
+
+
+def _largest(products: list[Path]) -> Path:
+    return max(products, key=lambda p: p.stat().st_size)
 
 
 def _pick_product(products: list[Path]) -> Path:
     """成品挑选：排除参考图/输入图副本后取体积最大那张；全被排除时退回全体最大。"""
-    candidates = [p for p in products
-                  if not any(hint in p.stem.lower() for hint in _REFERENCE_HINTS)]
+    candidates = [p for p in products if not _is_reference(p)]
     pool = candidates or products
     return max(pool, key=lambda p: p.stat().st_size)

@@ -23,7 +23,7 @@ def test_single_color_main_key_covers_main_white_and_spec():
     assert targets["main"] == [
         "主图/01_主图.png",
         "主图3x4/01_主图.png",
-        "白底图/白底图.jpg",
+        "白底图/白底图.png",
         "规格图/规格图.jpg",
     ]
 
@@ -54,7 +54,7 @@ def test_multi_color_one_key_per_color_and_combo_on_primary():
     assert "main" not in targets
     assert "主图/01_组合图.png" in targets["main:红色"]
     assert "主图3x4/01_组合图.png" in targets["main:红色"]
-    assert "白底图/白底图_红色.jpg" in targets["main:红色"]
+    assert "白底图/白底图_红色.png" in targets["main:红色"]
     assert "规格图/红色.jpg" in targets["main:红色"]
     assert "主图/02_红色.png" in targets["main:红色"]
 
@@ -95,7 +95,7 @@ def test_move_rejected_finals_moves_selected_keeps_unselected_and_overwrites(tmp
         _write(finals / rel, rel)
 
     # 缺失文件：白底图不存在时跳过而不是报错
-    (finals / "白底图/白底图.jpg").unlink()
+    (finals / "白底图/白底图.png").unlink()
     # 目标已存在：应被覆盖
     dest_root = tmp_path / "不合格"
     _write(dest_root / "主图/01_主图.png", "旧内容")
@@ -103,7 +103,7 @@ def test_move_rejected_finals_moves_selected_keeps_unselected_and_overwrites(tmp
     moved = staging.move_rejected_finals(
         product_dir, targets, ["main", "detail:1"], dest_root)
 
-    expected = [rel for rel in targets["main"] if rel != "白底图/白底图.jpg"]
+    expected = [rel for rel in targets["main"] if rel != "白底图/白底图.png"]
     expected += targets["detail:1"]
     assert moved == expected
 
@@ -123,7 +123,7 @@ def test_final_targets_behaviour_unchanged():
     assert targets == [
         ("refined", "主图-保真版.png", "主图/01_主图.png"),
         ("refined_3x4", "主图-保真版.png", "主图3x4/01_主图.png"),
-        ("refined", "白底图-保真版.jpg", "白底图/白底图.jpg"),
+        ("refined", "白底图-保真版.png", "白底图/白底图.png"),
         ("refined", "规格图-保真版.jpg", "规格图/规格图.jpg"),
         ("layout", "细节图-1-保真版.jpg", "细节图/01_细节图.jpg"),
         ("detail3x4", "细节图-1-保真版.jpg", "细节图3x4/01_细节图.jpg"),

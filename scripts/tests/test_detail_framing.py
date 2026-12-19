@@ -84,16 +84,21 @@ def test_detail_job_sends_square_letterboxed_reference_and_anchors_color(
         with Image.open(original) as img:
             seen["size"] = img.size
             seen["corner"] = img.convert("RGB").getpixel((2, 2))
-        out = Image.new("RGB", (120, 120), (239, 239, 239))
+        out = Image.new("RGB", (100, 100), (239, 239, 239))
         # 模型输出的主体偏暗偏蓝，颜色锚定应把它拉回参考图的浅蓝
-        ImageDraw.Draw(out).rectangle((20, 40, 100, 110), fill=(110, 135, 175))
-        path = tmp_path / "seedream" / tag / "out" / "product.jpg"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        out.save(path, "JPEG", quality=95)
-        return path
+        ImageDraw.Draw(out).rectangle((15, 30, 85, 95), fill=(110, 135, 175))
+        tall = Image.new("RGB", (75, 100), (239, 239, 239))
+        ImageDraw.Draw(tall).rectangle((10, 35, 65, 95), fill=(110, 135, 175))
+        base = tmp_path / "seedream" / tag / "out"
+        base.mkdir(parents=True, exist_ok=True)
+        square, upright = base / "square.jpg", base / "tall.jpg"
+        out.save(square, "JPEG", quality=95)
+        tall.save(upright, "JPEG", quality=95)
+        return square, upright
 
     monkeypatch.setattr(refine, "DETAIL_SIZE", (100, 100))
-    monkeypatch.setattr(refine.seedream, "generate", fake_generate)
+    monkeypatch.setattr(refine, "DETAIL_3X4_SIZE", (75, 100))
+    monkeypatch.setattr(refine.seedream, "generate_detail_pair", fake_generate)
     cfg = SimpleNamespace(work_max_edge=2000, parallel_tasks=1)
     selection = Selection(main="", details=["d.jpg"], has_background={"d.jpg": True})
 
@@ -118,13 +123,16 @@ def test_detail_job_rejects_severely_cropped_model_output(tmp_path, monkeypatch)
     def fake_generate(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000,
                       rotate=0.0):
         # 模型无视方形参考图，返回满幅放大的衣身图（没有任何背景边）
-        path = tmp_path / "seedream" / tag / "out" / "product.jpg"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        Image.new("RGB", (120, 120), (140, 165, 200)).save(path, "JPEG", quality=95)
-        return path
+        base = tmp_path / "seedream" / tag / "out"
+        base.mkdir(parents=True, exist_ok=True)
+        square, upright = base / "square.jpg", base / "tall.jpg"
+        Image.new("RGB", (100, 100), (140, 165, 200)).save(square, "JPEG", quality=95)
+        Image.new("RGB", (75, 100), (140, 165, 200)).save(upright, "JPEG", quality=95)
+        return square, upright
 
     monkeypatch.setattr(refine, "DETAIL_SIZE", (100, 100))
-    monkeypatch.setattr(refine.seedream, "generate", fake_generate)
+    monkeypatch.setattr(refine, "DETAIL_3X4_SIZE", (75, 100))
+    monkeypatch.setattr(refine.seedream, "generate_detail_pair", fake_generate)
     cfg = SimpleNamespace(work_max_edge=2000, parallel_tasks=1)
     selection = Selection(main="", details=["d.jpg"], has_background={"d.jpg": True})
 
@@ -136,3 +144,54 @@ def test_detail_job_rejects_severely_cropped_model_output(tmp_path, monkeypatch)
 
     assert result.failures
     assert "取景" in result.failures[0]["reason"] or "裁切" in result.failures[0]["reason"]
+
+
+def test_detail_job_does_not_anchor_with_padded_reference(tmp_path, monkeypatch):
+    """带背景细节图用未补边原图做颜色锚定参考，不能把补边色误当纯背景再混入桌面。"""
+    src = Image.new("RGB", (300, 200), (198, 198, 198))
+    # 衣身占住右侧两角：原图四角不统一，主体掩膜不可信；补边参考图四角却都是 #EFEFEF
+    ImageDraw.Draw(src).rectangle((200, 0, 299, 199), fill=(150, 170, 200))
+    src.save(tmp_path / "d.jpg", "JPEG", quality=95)
+    seen: dict[str, object] = {}
+
+    def fake_generate(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000,
+                      rotate=0.0):
+        out = Image.new("RGB", (200, 200), (239, 239, 239))
+        ImageDraw.Draw(out).rectangle((40, 40, 160, 160), fill=(180, 195, 225))
+        tall = Image.new("RGB", (150, 200), (239, 239, 239))
+        ImageDraw.Draw(tall).rectangle((30, 40, 120, 160), fill=(180, 195, 225))
+        base = tmp_path / "seedream" / tag / "out"
+        base.mkdir(parents=True, exist_ok=True)
+        square, upright = base / "square.jpg", base / "tall.jpg"
+        out.save(square, "JPEG", quality=95)
+        tall.save(upright, "JPEG", quality=95)
+        return square, upright
+
+    real_anchor = refine._anchor_color
+
+    def spy_anchor(product, reference, *, subject_only=True, tone=None):
+        seen["reference"] = Path(reference)
+        seen["subject_only"] = subject_only
+        seen["calls"] = seen.get("calls", 0) + 1
+        return real_anchor(product, reference, subject_only=subject_only, tone=tone)
+
+    monkeypatch.setattr(refine, "DETAIL_SIZE", (200, 200))
+    monkeypatch.setattr(refine, "DETAIL_3X4_SIZE", (150, 200))
+    monkeypatch.setattr(refine.seedream, "generate_detail_pair", fake_generate)
+    monkeypatch.setattr(refine, "_anchor_color", spy_anchor)
+    cfg = SimpleNamespace(work_max_edge=2000, parallel_tasks=1)
+    selection = Selection(main="", details=["d.jpg"], has_background={"d.jpg": True})
+
+    result = refine.refine_product(
+        tmp_path, selection, tmp_path / "work", cfg, {},
+        run_fn=lambda *_a, **_k: None, variants=("iron",),
+        prompts_root=_prompts(tmp_path), detail_bg="#EFEFEF",
+    )
+
+    assert result.failures == []
+    assert seen["reference"].resolve() == (tmp_path / "d.jpg").resolve()
+    assert seen["subject_only"] is True
+    # 原图掩膜不可信 -> 跳过锚定，成品高光/颜色保持模型输出而不是被桌面分位数拉偏
+    with Image.open(result.detail_jpgs[0]) as img:
+        r, g, b = img.convert("RGB").getpixel((100, 100))
+    assert abs(r - 180) <= 6 and abs(g - 195) <= 6 and abs(b - 225) <= 6, (r, g, b)

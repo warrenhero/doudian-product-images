@@ -238,3 +238,163 @@ def test_review_decision_rejects_task_that_was_never_blocked(tmp_path):
         assert store.list_events("ok") == []
     finally:
         store.close()
+
+
+def _add_archived(db, tmp_path, task_id: str, *, updated_at: float,
+                  review_round: int = 1, decision: str | None = None,
+                  decided_at: float | None = None) -> None:
+    from PIL import Image
+
+    product = tmp_path / task_id
+    finals = product / "03_成图" / "主图"
+    finals.mkdir(parents=True)
+    Image.new("RGB", (8, 8), "white").save(finals / "01_主图.png")
+    (product / ".status").write_text("archived", encoding="utf-8")
+    store = Store(db)
+    try:
+        store.upsert_task(Task(task_id, task_id, str(product), state.ARCHIVED, 1,
+                               "fp", updated_at, review_round=review_round))
+        if decision is not None:
+            store.put_decision(task_id, 1, decision, "dashboard",
+                               decided_at if decided_at is not None else time.time(),
+                               review_round=review_round)
+    finally:
+        store.close()
+
+
+def test_reviewed_archived_task_appears_in_history_and_is_reviewable_again(tmp_path):
+    """已审核完成的款不再从面板消失：进入审核历史，并支持再次审核。"""
+    server, db = _make(tmp_path)
+    server.clock = lambda: _at(2026, 12, 12, 12)
+    _add_archived(
+        db, tmp_path, "done",
+        updated_at=_at(2026, 12, 9, 9),  # 成品归档较早，但审核发生在今天
+        decision="approve_selected",
+        decided_at=datetime(2026, 12, 12, 10).timestamp(),
+    )
+
+    data = server.reviews()
+
+    assert data["items"] == []
+    assert [item["task_id"] for item in data["history"]] == ["done"]
+    item = data["history"][0]
+    assert item["product"] == "done"
+    assert item["decision_label"] == "已通过"
+    assert item["round"] == 1
+    assert item["url"].startswith("/r/")
+    assert data["days"] == [{"date": "2026-12-12", "count": 1}]
+
+    again = server.review_again("done")
+
+    assert again["round"] == 2
+    store = Store(db)
+    try:
+        task = store.get_task("done")
+        assert task.review_round == 2
+        assert store.get_decision("done", 1, review_round=2) is None
+        token = again["url"].rsplit("/r/", 1)[1]
+        resolved, payload, error = resolve_token(store, token)
+    finally:
+        store.close()
+    assert error == ""
+    assert resolved is not None and resolved.task_id == "done"
+    assert payload["round"] == 2
+
+    # 重复点击「再次审核」应复用已开启的新轮次，不无限累加轮次
+    repeat = server.review_again("done")
+    assert repeat["round"] == 2 and repeat["url"] == again["url"]
+
+
+def test_archived_task_without_decision_stays_pending_not_history(tmp_path):
+    server, db = _make(tmp_path)
+    now = time.time() - time.timezone
+    _add_archived(db, tmp_path, "todo", updated_at=now, decision=None)
+
+    data = server.reviews()
+
+    assert [item["task_id"] for item in data["items"]] == ["todo"]
+    assert data["history"] == []
+
+
+def test_review_again_requires_archived_completed_task(tmp_path):
+    server, db = _make(tmp_path)
+    now = time.time() - time.timezone
+    _add(db, "pending", state.AWAITING_REVIEW, now)
+
+    try:
+        server.review_again("pending")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("未完成的款不应进入再次审核")
+
+
+def test_console_js_renders_review_history_with_again_action():
+    """审核面板前端：渲染审核历史分组，并提供查看/再次审核入口。"""
+    from pathlib import Path
+
+    js = (Path(__file__).resolve().parents[1] / "pipeline" / "static" /
+          "console.js").read_text(encoding="utf-8")
+    assert "renderReviewHistory" in js
+    assert "审核历史" in js
+    assert "rv-again" in js
+    assert "/review-again" in js
+
+
+def test_reject_submission_stays_in_history_while_task_is_requeued(tmp_path):
+    """提交打回后任务转排队/重做，审核记录仍保留在历史里（返回列表不再消失）。"""
+    server, db = _make(tmp_path)
+    server.clock = lambda: _at(2026, 12, 12, 12)
+    _add(db, "requeued", state.QUEUED, _at(2026, 12, 12, 11), review_round=3)
+    store = Store(db)
+    try:
+        store.put_decision("requeued", 1, "reject_items", "dashboard",
+                           datetime(2026, 12, 12, 10).timestamp(), review_round=3)
+    finally:
+        store.close()
+
+    data = server.reviews()
+
+    assert data["items"] == []
+    assert [item["task_id"] for item in data["history"]] == ["requeued"]
+    item = data["history"][0]
+    assert item["decision_label"] == "已打回"
+    assert item["status_label"] == "排队中"
+    assert item["round"] == 3
+    assert item["can_reopen"] is False
+    assert item["url"].startswith("/r/")
+    assert data["days"] == [{"date": "2026-12-12", "count": 1}]
+
+
+def test_history_keeps_old_round_while_new_round_is_pending(tmp_path):
+    """打回重做后进入下一轮审核：旧轮次记录仍在历史中，新轮次出现在待审核。"""
+    server, db = _make(tmp_path)
+    server.clock = lambda: _at(2026, 12, 12, 12)
+    _add(db, "redo", state.AWAITING_REVIEW, _at(2026, 12, 12, 11), review_round=4)
+    store = Store(db)
+    try:
+        store.put_decision("redo", 1, "reject_items", "dashboard",
+                           datetime(2026, 12, 12, 10).timestamp(), review_round=3)
+    finally:
+        store.close()
+
+    data = server.reviews()
+
+    assert [item["task_id"] for item in data["items"]] == ["redo"]
+    history = data["history"]
+    assert [(item["task_id"], item["round"], item["can_reopen"]) for item in history] == [
+        ("redo", 3, False)]
+    # 同一款在日期下拉中只按款计数一次
+    assert data["days"] == [{"date": "2026-12-12", "count": 1}]
+
+
+def test_console_js_keeps_iframe_panel_and_history_status_consistent():
+    """提交后在 iframe 打开状态刷新列表，不能把空状态同时露在 iframe 上方。"""
+    from pathlib import Path
+
+    js = (Path(__file__).resolve().parents[1] / "pipeline" / "static" /
+          "console.js").read_text(encoding="utf-8")
+    assert "const frameOpen = !document.getElementById(\"review-frame-wrap\").hidden;" in js
+    assert "list.hidden = frameOpen;" in js
+    assert "empty.hidden = frameOpen || items.length + history.length > 0;" in js
+    assert "it.can_reopen" in js

@@ -24,12 +24,8 @@ def _fill_holes(mask: np.ndarray) -> np.ndarray:
     return out
 
 
-def soft_key(rgb: np.ndarray, floor: float = _FLOOR) -> tuple[np.ndarray, np.ndarray]:
-    """返回（去白后的 RGB、alpha）；rgb 为 float32 0-255，形状 HxWx3。"""
-    lo = rgb.min(axis=2)
-    spread = rgb.max(axis=2) - rgb.min(axis=2)
-    alpha = np.clip((255.0 - lo) / (255.0 - floor), 0.0, 1.0)
-
+def _solid_subject(lo: np.ndarray, spread: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    """主体二值掩膜：暖色/带色/暗色主体经闭运算与填洞后得到不透明保护区域。"""
     # 主体靠「暖色/带色 + 暗色」判定；模型画的投影是浅中性灰，不能按暗度算主体。
     # 深色中性部件（拉链、扣子、内衬）同样属于衣物，必须算进主体，否则会被当投影抠掉。
     warm = (((spread > 22) | (lo < _DARK_FLOOR)) & (alpha > 0.35)).astype(np.uint8)
@@ -49,8 +45,29 @@ def soft_key(rgb: np.ndarray, floor: float = _FLOOR) -> tuple[np.ndarray, np.nda
         if cv2.countNonZero(fallback) > cv2.countNonZero(warm):
             warm = fallback
     solid = cv2.morphologyEx(warm, cv2.MORPH_CLOSE, np.ones((31, 31), np.uint8))
-    solid = _fill_holes(solid)
-    if cv2.countNonZero(solid) == 0:
+    return _fill_holes(solid).astype(bool)
+
+
+def subject_protect_mask(rgb: np.ndarray, floor: float = _FLOOR) -> np.ndarray:
+    """返回不带透明度的主体保护掩膜（bool，无半透明值）：识别出的主体区域 True。"""
+    rgb = np.asarray(rgb, dtype=np.float32)
+    lo = rgb.min(axis=2)
+    spread = rgb.max(axis=2) - lo
+    alpha = np.clip((255.0 - lo) / (255.0 - floor), 0.0, 1.0)
+    return _solid_subject(lo, spread, alpha)
+
+
+def soft_key(rgb: np.ndarray, floor: float = _FLOOR) -> tuple[np.ndarray, np.ndarray]:
+    """返回（去白后的 RGB、alpha）；rgb 为 float32 0-255，形状 HxWx3。"""
+    rgb = np.asarray(rgb, dtype=np.float32)
+    lo = rgb.min(axis=2)
+    spread = rgb.max(axis=2) - lo
+    alpha = np.clip((255.0 - lo) / (255.0 - floor), 0.0, 1.0)
+
+    # 识别主体后锁定不透明保护掩膜：后续去底清阴影、反解白底均不得改主体颜色。
+    solid_mask = _solid_subject(lo, spread, alpha)
+    solid = solid_mask.astype(np.uint8)
+    if not solid_mask.any():
         # 找不到任何主体线索时按软 alpha 原样返回，宁可留白底也不要清空整图
         alpha = np.where(alpha < 0.04, 0.0, alpha).astype(np.float32)
         a = alpha[:, :, None]
@@ -77,6 +94,10 @@ def soft_key(rgb: np.ndarray, floor: float = _FLOOR) -> tuple[np.ndarray, np.nda
     a = alpha[:, :, None]
     clean = np.clip((rgb - (1 - a) * 255.0) / np.maximum(a, 1e-3), 0, 255)
     clean = np.where(a > 0.02, clean, 255.0)
+
+    # 保护掩膜内为主体：恢复原始 RGB 并强制完全不透明，禁止任何去底/阴影处理改色
+    clean[solid_mask] = rgb[solid_mask]
+    alpha[solid_mask] = 1.0
     return clean.astype(np.float32), alpha.astype(np.float32)
 
 

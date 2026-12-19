@@ -233,6 +233,12 @@ def _main_3x4_path(vdir: Path, stem: str) -> Path | None:
     return dst
 
 
+def _detail_3x4_path(vdir: Path, stem: str) -> Path | None:
+    """返回 Seedream 同次生成的细节图 3:4 成品；不存在时为 None（不做裁切派生）。"""
+    path = vdir / "detail3x4" / f"{stem}.jpg"
+    return path if path.is_file() else None
+
+
 def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict:
     """看板数据：原图、成品图精修、细节图排版，以及已有选择。"""
     token = payload["token"]
@@ -275,13 +281,16 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
         items = []
         for variant in cfg.variants:
             label = variant_label(variant)
+            stem = f"细节图-{index}-{label}"
             items.append({
                 "variant": variant,
                 "label": label,
                 "refined": _image(token, "refined",
-                                  vdir / "refined" / f"细节图-{index}-{label}.jpg"),
+                                  vdir / "refined" / f"{stem}.jpg"),
                 "layout": _image(token, "layout",
-                                 vdir / "layout" / f"细节图-{index}-{label}.jpg"),
+                                 vdir / "layout" / f"{stem}.jpg"),
+                "layout3x4": _image(token, "detail3x4",
+                                    _detail_3x4_path(vdir, stem)),
             })
         cards.append({
             "key": key,
@@ -342,7 +351,7 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
     derived: list[dict] = []
     for variant in cfg.variants:
         label = variant_label(variant)
-        ref = _image(token, "refined", vdir / "refined" / f"白底图-{label}.jpg")
+        ref = _image(token, "refined", vdir / "refined" / f"白底图-{label}.png")
         if ref:
             derived.append({"title": "白底图", "variant": variant, "label": label,
                             "image": ref, "follows": primary or "main"})
@@ -385,7 +394,7 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
 
 
 def media_path(cfg: Config, task: Task, kind: str, name: str) -> Path | None:
-    """把媒体请求解析为文件；只允许约定的三类目录且不许带子目录。"""
+    """把媒体请求解析为约定目录里的文件，且不允许带子目录。"""
     base_name = Path(unquote(name)).name
     if base_name != unquote(name) or Path(base_name).suffix.lower() not in IMAGE_SUFFIXES:
         return None
@@ -397,6 +406,8 @@ def media_path(cfg: Config, task: Task, kind: str, name: str) -> Path | None:
         base = version_dir(cfg, task) / "refined" / "main3x4"
     elif kind == "layout":
         base = version_dir(cfg, task) / "layout"
+    elif kind == "detail3x4":
+        base = version_dir(cfg, task) / "detail3x4"
     elif kind == "size":
         base = version_dir(cfg, task) / "size"
     else:

@@ -89,7 +89,7 @@ def _setup(tmp_path: Path, *, status: str = state.ARCHIVED, upload_images: bool 
     finals = product / "03_成图"
     _img(finals / "主图" / "01_主图.png")
     _img(finals / "主图3x4" / "01_主图.png")
-    _img(finals / "白底图" / "白底图.jpg")
+    _img(finals / "白底图" / "白底图.png")
     _img(finals / "规格图" / "规格图.jpg")
     _img(finals / "水洗标" / "01_水洗标.jpg")
     _img(finals / "细节图" / "01_细节图.jpg")

@@ -136,6 +136,13 @@ class DetailConfig:
 
 
 @dataclass(frozen=True)
+class FontsConfig:
+    """字体设置：size_chart 为尺码图字体（空表示沿用 rules/size.yaml 默认）。"""
+
+    size_chart: str = ""
+
+
+@dataclass(frozen=True)
 class Config:
     watch_root: Path
     staging_root: Path
@@ -155,6 +162,7 @@ class Config:
     service: ServiceConfig = ServiceConfig()
     watermark: WatermarkConfig = WatermarkConfig()
     detail: DetailConfig = DetailConfig()
+    fonts: FontsConfig = FontsConfig()
     update_repo: str = ""             # GitHub Releases 仓库 owner/repo；留空用 updater 常量
     prompts_root: Path | None = None  # 留空时用技能自带 assets/prompts（只读默认）
     state_root: Path | None = None    # 运行时状态目录；None 时沿用 staging_root（兼容旧配置）
@@ -215,6 +223,13 @@ def _detail_config(data: dict) -> DetailConfig:
     return DetailConfig(background=background,
                         padding_top=padding("padding_top"),
                         padding_bottom=padding("padding_bottom"))
+
+
+def _fonts_config(data: dict) -> FontsConfig:
+    """读取字体设置；缺失或非法时回落默认（尺码图字体使用规则默认）。"""
+    raw = data.get("fonts") if isinstance(data.get("fonts"), dict) else {}
+    size_chart = str(raw.get("size_chart") or "").strip()
+    return FontsConfig(size_chart=size_chart)
 
 
 _LEGACY_VERIFY_SIZES = {
@@ -340,6 +355,7 @@ def load_config(path: Path) -> Config:
         verify=verify,
         watermark=_watermark_config(data),
         detail=_detail_config(data),
+        fonts=_fonts_config(data),
         update_repo=str(update.get("repo") or "").strip(),
         reference=ReferenceConfig(
             enabled=reference["enabled"],

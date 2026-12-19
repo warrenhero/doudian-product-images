@@ -263,6 +263,27 @@ def _fmt(value: float) -> str:
     return str(int(value)) if float(value).is_integer() else f"{value:g}"
 
 
+FONT_ROLES = ("chinese", "chinese_bold", "latin", "latin_bold")
+
+
+def with_font(rule: dict, font: str | Path | None) -> dict:
+    """返回把尺码图全部文字槽位覆盖为指定字体文件的规则副本。
+
+    font 为空或文件不存在时原样返回 rule（沿用 rules/size.yaml 的默认字体候选）。
+    """
+    if not font:
+        return rule
+    path = Path(font)
+    if not path.is_file():
+        return rule
+    updated = dict(rule)
+    fonts = dict(rule.get("fonts") or {})
+    for role in FONT_ROLES:
+        fonts[role] = [str(path)]
+    updated["fonts"] = fonts
+    return updated
+
+
 def _font(paths, size: int) -> ImageFont.FreeTypeFont:
     """按顺序找第一个可用的字体文件；都没有时报错，不退回点阵字体。"""
     if isinstance(paths, str):

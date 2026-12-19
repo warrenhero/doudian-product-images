@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 MAIN_CANVAS = (1200, 1200)
 TIE_CANVAS = (1200, 1200)
 DETAIL_SIZE = (1200, 1200)
+DETAIL_3X4_SIZE = (900, 1200)
 COMPOSE_HEIGHT = (0.75, 0.80)
 
 # 水洗标成品：1:1 白底画布与四周留白（竖向标签也不能被裁掉）
@@ -297,8 +298,10 @@ def _anchor_color(
 ) -> Image.Image:
     """把 Seedream 成品颜色锚定到参考原图：保持背景，校正主体偏色与明暗。
 
-    参考图可以是路径或图像；与成品同口径取主体掩膜（掩膜不可信时回退整图）。
-    两侧掩膜都可信时只改成品主体像素，否则整图校正。关闭或参考图不可读时原样返回。
+    参考图可以是路径或图像。subject_only=True（主图/带背景细节图）必须两侧
+    主体掩膜都可信才只改成品主体；任一侧不可信时原样返回，宁可跳过锚定也不把
+    背景混入主体分位数（如灰色桌面被当成主体会抬高参考高光）。subject_only=False
+    （无背景材质特写）按整图分位数映射。关闭或参考图不可读时原样返回。
     """
     enabled, strength = _anchor_config(tone)
     if not enabled or strength <= 0:
@@ -313,23 +316,19 @@ def _anchor_color(
     prod_small = rgb_img.copy()
     prod_small.thumbnail((_ANCHOR_EDGE, _ANCHOR_EDGE), Image.Resampling.LANCZOS)
 
-    ref_mask = None
-    prod_mask_full = None
     if subject_only:
-        ref_mask_try = segment.segment_subject(ref_small)
-        prod_mask_try = segment.segment_subject(rgb_img)
-        ref_ok = _reliable_mask(ref_small, ref_mask_try)
-        prod_ok = _reliable_mask(prod_small, prod_mask_try)
-        ref_mask = ref_mask_try if ref_ok else None
-        if prod_ok:
-            prod_mask_full = prod_mask_try
-    if subject_only and prod_mask_full is not None and ref_mask is not None:
+        ref_mask = segment.segment_subject(ref_small)
+        prod_mask_full = segment.segment_subject(rgb_img)
         prod_mask_small = _resize_mask(prod_mask_full, prod_small.size)
+        if not (_reliable_mask(ref_small, ref_mask)
+                and _reliable_mask(prod_small, prod_mask_full)
+                and _reliable_mask(prod_small, prod_mask_small)):
+            return product_img
         ref_stats = _anchor_stats(ref_small, ref_mask)
         prod_stats = _anchor_stats(prod_small, prod_mask_small)
         target_mask = prod_mask_full
     else:
-        ref_stats = _anchor_stats(ref_small, ref_mask if subject_only else None)
+        ref_stats = _anchor_stats(ref_small, None)
         prod_stats = _anchor_stats(prod_small, None)
         target_mask = None
     if ref_stats is None or prod_stats is None:
@@ -791,9 +790,9 @@ def _refine_main(
     return full
 
 
-def _fit_detail(img: Image.Image) -> Image.Image:
-    """等比缩放到覆盖 1200×1200 后裁方形；非方形源图按主体位置取窗口，避免裁掉展示部位。"""
-    target_w, target_h = DETAIL_SIZE
+def _fit_detail_to(img: Image.Image, target: tuple[int, int]) -> Image.Image:
+    """等比缩放到覆盖目标画布后按主体位置取窗口，避免裁掉展示部位。"""
+    target_w, target_h = target
     scale = max(target_w / img.width, target_h / img.height)
     if scale != 1.0:
         img = img.resize(
@@ -813,6 +812,42 @@ def _fit_detail(img: Image.Image) -> Image.Image:
         left = min(max(center_x - target_w // 2, 0), img.width - target_w)
         top = min(max(center_y - target_h // 2, 0), img.height - target_h)
     return img.crop((left, top, left + target_w, top + target_h))
+
+
+def _fit_detail(img: Image.Image) -> Image.Image:
+    """本地保真分支落 1:1 规格：按主体位置取方形，避免裁掉展示部位。"""
+    return _fit_detail_to(img, DETAIL_SIZE)
+
+
+def _fit_detail_3x4(img: Image.Image) -> Image.Image:
+    """本地保真分支落 3:4 规格：保持完整取景并尽量居中主体。"""
+    return _fit_detail_to(img, DETAIL_3X4_SIZE)
+
+
+def _detail_3x4_target(target: Path) -> Path:
+    """1:1 细节图目标路径对应的 3:4 精修产物路径。"""
+    target = Path(target)
+    return target.with_name(f"{target.stem}-3x4{target.suffix or '.jpg'}")
+
+
+def _require_detail_image(path: Path, expected: tuple[int, int], label: str) -> Image.Image:
+    """只校验模型成品的比例与像素数，不裁切、不缩放、不拉伸。"""
+    try:
+        with Image.open(path) as img:
+            width, height = img.size
+            if (width, height) != expected:
+                ratio = width / height if height else 0.0
+                want_ratio = expected[0] / expected[1] if expected[1] else 0.0
+                raise RuntimeError(
+                    f"细节图 {label} 成品比例/像素不符：{width}×{height}"
+                    f"（比例 {ratio:.3f}，要求 {expected[0]}×{expected[1]}，"
+                    f"比例 {want_ratio:.3f}）"
+                )
+            return img.convert("RGB")
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"细节图 {label} 成品无法读取：{exc}") from exc
 
 
 def _balance_background(
@@ -1009,13 +1044,17 @@ def _paste_fit(base: Image.Image, rgba: Image.Image, max_w: int, max_h: int,
     subject = subject.resize(size, Image.Resampling.LANCZOS)
     x = center[0] - subject.width // 2
     y = center[1] - subject.height // 2
-    base.paste(subject, (x, y), subject)
+    if base.mode == "RGBA":
+        base.alpha_composite(subject, (x, y))
+    else:
+        base.paste(subject, (x, y), subject)
 
 
-def _white_jpg(rgba: Image.Image, out: Path, side: int = 1200) -> Path:
-    base = Image.new("RGB", (side, side), (255, 255, 255))
+def _white_png(rgba: Image.Image, out: Path, side: int = 1200) -> Path:
+    """白底图保留透明背景 PNG，主体居中落 1:1 画布，不铺白底。"""
+    base = Image.new("RGBA", (side, side), (255, 255, 255, 0))
     _paste_fit(base, rgba, side, round(side * 0.65), (side // 2, side // 2))
-    base.save(out, "JPEG", quality=95, dpi=(72, 72))
+    base.save(out, "PNG", dpi=(72, 72))
     return out
 
 
@@ -1079,11 +1118,12 @@ class _Job:
     name: str
     stem: str
     target: Path
-    run: Callable[[], RefinedAsset]
+    run: Callable[[], RefinedAsset | list[RefinedAsset]]
     color: str = ""
     index: int = 0
     has_background: bool = True
-    asset: RefinedAsset | None = None
+    extra_target: Path | None = None
+    assets: list[RefinedAsset] = field(default_factory=list)
     failure: dict | None = None
 
 
@@ -1120,8 +1160,8 @@ def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
                 run_fn: RunFn, template: str, feedback: str, variant: str,
                 has_background: bool, index: int, target: Path,
                 detail_bg: str = "#EFEFEF",
-                tone: dict | None = None) -> RefinedAsset:
-    """细节图作业：方形预取景参考图 → Seedream → 裁 1:1 → 颜色锚定与取景校验。"""
+                tone: dict | None = None) -> list[RefinedAsset]:
+    """细节图作业：预取景参考图 → 一次 Seedream 同出 1:1 与 3:4 → 校验比例/像素 → 锚定落盘。"""
     prompt = seedream.build_prompt(
         template, part="细节图", kind="detail",
         has_background=has_background, iron=variant == "iron",
@@ -1137,11 +1177,16 @@ def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
         reference, padding_ratio = _prepare_detail_reference(
             original / name, work_dir, tag,
             has_background=has_background, detail_bg=detail_bg)
-    product = seedream.generate(
+    square_product, tall_product = seedream.generate_detail_pair(
         reference, work_dir, prompt, cfg, run_fn, tag, rotate=rotate)
-    with Image.open(product) as img:
-        detail = _fit_detail(img.convert("RGB"))
-    detail = _anchor_color(detail, reference, subject_only=has_background, tone=tone)
+    # 两张成品由模型按画幅直接生成：代码只校验比例与像素数，不做裁切、缩放或拉伸
+    detail = _require_detail_image(square_product, DETAIL_SIZE, "1:1")
+    tall = _require_detail_image(tall_product, DETAIL_3X4_SIZE, "3:4")
+    # 带背景细节图用未补边的原图做颜色锚定参考：补边参考图四角是合成背景色，
+    # 会把原图里的灰色桌面/阴影误判成主体并污染参考分位数（抬高成品高光）。
+    anchor_ref = original / name if has_background else reference
+    detail = _anchor_color(detail, anchor_ref, subject_only=has_background, tone=tone)
+    tall = _anchor_color(tall, anchor_ref, subject_only=has_background, tone=tone)
     if has_background and padding_ratio > 0:
         bg_ratio = _background_ratio(detail, _detail_bg_rgb(detail_bg))
         min_ratio = max(0.03, padding_ratio * _BACKGROUND_MIN_RATIO)
@@ -1151,8 +1196,12 @@ def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
                 f"参考留白 {padding_ratio:.0%}）"
             )
     detail.save(target, "JPEG", quality=95, dpi=(300, 300))
-    return RefinedAsset("detail", variant, target, name, "", index,
-                        has_background=has_background)
+    tall_target = _detail_3x4_target(target)
+    tall.save(tall_target, "JPEG", quality=95, dpi=(300, 300))
+    return [RefinedAsset("detail", variant, target, name, "", index,
+                         has_background=has_background),
+            RefinedAsset("detail3x4", variant, tall_target, name, "", index,
+                         has_background=has_background)]
 
 
 def _job_wash(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
@@ -1230,22 +1279,41 @@ def _refine_variants(
             if progress is not None:
                 progress(done, total, "")
 
+    def _reuse_assets(job: _Job) -> list[RefinedAsset]:
+        """复用磁盘成品：细节图必须 1:1 与 3:4 两张都完整可用。"""
+        if not (job.target.exists() and _usable_image(job.target)):
+            return []
+        if job.kind == "detail":
+            extra = job.extra_target
+            if extra is None or not (extra.exists() and _usable_image(extra)):
+                return []
+            return [
+                RefinedAsset("detail", job.variant, job.target, job.name, "",
+                             job.index, has_background=job.has_background),
+                RefinedAsset("detail3x4", job.variant, extra, job.name, "",
+                             job.index, has_background=job.has_background),
+            ]
+        return [RefinedAsset(job.kind, job.variant, job.target, job.name,
+                             job.color, job.index,
+                             has_background=job.has_background)]
+
     def execute(job: _Job, count: bool = True) -> None:
         """执行单个作业：可复用直接登记成品；异常只记该图失败。"""
-        if reuse and job.target.exists() and _usable_image(job.target):
-            job.asset = RefinedAsset(job.kind, job.variant, job.target,
-                                     job.name, job.color, job.index,
-                                     has_background=job.has_background)
-            if count:
-                finish()
-            return
-        job.asset = None
+        if reuse:
+            reused = _reuse_assets(job)
+            if reused:
+                job.assets = reused
+                if count:
+                    finish()
+                return
+        job.assets = []
         job.failure = None
         if limit_hit.is_set():
             return  # 额度已用完：不再发起调用，也不记失败（留 None，整款稍后中止）
         report(job.stem)
         try:
-            job.asset = job.run()
+            result = job.run()
+            job.assets = result if isinstance(result, list) else [result]
         except DailyLimitReached:
             # 出图上限是整款的事：不记成这张图失败，直接中止本款，未开始的图也不再调用豆包
             limit_hit.set()
@@ -1290,7 +1358,8 @@ def _refine_variants(
                           template, feedback, variant, has_background, index, target,
                           detail_bg=detail_bg, tone=tone)
             detail_jobs.append(_Job("detail", "细节图", variant, name, stem, target,
-                                    run, index=index, has_background=has_background))
+                                    run, index=index, has_background=has_background,
+                                    extra_target=_detail_3x4_target(target)))
 
     # 水洗标作业：每张原图调用 Seedream 美化，再等比 contain 到白底
     wash_jobs: list[_Job] = []
@@ -1323,10 +1392,10 @@ def _refine_variants(
 
     # 按作业声明顺序收集，assets/failures 顺序不受完成先后影响
     def collect(job: _Job) -> None:
-        if job.asset is not None:
-            assets.append(job.asset)
-            if job.kind == "main":
-                main_paths[(job.variant, job.color)] = job.asset.path
+        for asset in job.assets:
+            assets.append(asset)
+            if asset.kind == "main":
+                main_paths[(job.variant, job.color)] = asset.path
         if job.failure is not None:
             failures.append(job.failure)
 
@@ -1350,10 +1419,10 @@ def _refine_variants(
         source = main_paths.get((variant, primary))
         if source is None:
             continue
-        target = refined / f"白底图-{variant_label(variant)}.jpg"
+        target = refined / f"白底图-{variant_label(variant)}.png"
         try:
             with Image.open(source) as img:
-                _white_jpg(img.convert("RGBA"), target)
+                _white_png(img.convert("RGBA"), target)
             assets.append(RefinedAsset("white", variant, target, str(source), primary))
         except Exception as exc:
             failures.append({"file": str(source), "variant": variant,
@@ -1407,10 +1476,18 @@ def _refine_variants(
             target = refined / f"细节图-{index}-{variant_label(variant)}.jpg"
             try:
                 with imaging.open_upright(original / name) as img:
-                    detail = _fit_detail(img.convert("RGB"))
+                    rgb = img.convert("RGB")
+                    detail = _fit_detail(rgb.copy())
+                    tall = _fit_detail_3x4(rgb.copy())
                 detail.save(target, "JPEG", quality=95, dpi=(300, 300))
-                assets.append(RefinedAsset("detail", variant, target, name, "", index,
-                                           has_background=has_background))
+                tall_target = _detail_3x4_target(target)
+                tall.save(tall_target, "JPEG", quality=95, dpi=(300, 300))
+                assets.extend([
+                    RefinedAsset("detail", variant, target, name, "", index,
+                                 has_background=has_background),
+                    RefinedAsset("detail3x4", variant, tall_target, name, "", index,
+                                 has_background=has_background),
+                ])
             except Exception as exc:
                 failures.append({"file": name, "variant": variant,
                                  "reason": f"细节图生成失败：{exc}"})
@@ -1444,13 +1521,17 @@ def _refine_variants(
         if selection.multi_color and len(groups) > 1:
             add_existing("combo", variant,
                          refined / f"主图-组合-{variant_label(variant)}.png")
-        add_existing("white", variant, refined / f"白底图-{variant_label(variant)}.jpg",
+        add_existing("white", variant, refined / f"白底图-{variant_label(variant)}.png",
                      "", primary)
     for index, name in enumerate(selection.details, start=1):
         has_background = bool(selection.has_background.get(Path(name).name, True))
         for variant in variants:
+            label = variant_label(variant)
             add_existing("detail", variant,
-                         refined / f"细节图-{index}-{variant_label(variant)}.jpg",
+                         refined / f"细节图-{index}-{label}.jpg",
+                         name, "", index, has_background=has_background)
+            add_existing("detail3x4", variant,
+                         refined / f"细节图-{index}-{label}-3x4.jpg",
                          name, "", index, has_background=has_background)
     for index, name in enumerate(wash_names, start=1):
         for variant in variants:

@@ -45,3 +45,7 @@ verify:
   texture_delta_max: 0.15
   iou_min: {knit: 0.80}
   width_range: {knit: [0.62, 0.77], woven: [0.62, 0.77], tie: [0.18, 0.20]}
+
+# 字体设置：size_chart 为尺码图字体（留空沿用 rules/size.yaml 默认）
+fonts:
+  size_chart: ""

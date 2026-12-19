@@ -174,3 +174,17 @@ def test_run_task_now_fresh_rejects_staging_only_archived_task(tmp_path):
         server.run_task_now(tid, mode="fresh")
 
     assert _task(db, tid).status == state.ARCHIVED
+
+
+def test_queue_rerun_button_uses_requested_label():
+    """已完成款队列行在「目录」左侧显示「重新处理」按钮。"""
+    import re
+    from pathlib import Path
+
+    js = (Path(__file__).resolve().parents[1] / "pipeline" / "static" /
+          "console.js").read_text(encoding="utf-8")
+    button = re.search(r'data-rerun="1"[^>]*>([^<]+)</button>', js)
+    assert button is not None, "缺少已完成款的重新处理按钮"
+    assert button.group(1) == "重新处理"
+    assert ">重新运行</button>" not in js
+    assert "已请求重新运行" not in js

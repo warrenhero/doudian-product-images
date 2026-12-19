@@ -206,6 +206,15 @@ class Store:
         ).fetchone()
         return None if row is None else Decision(*row)
 
+    def list_decisions(self, task_id: str) -> list[Decision]:
+        """按决策时间升序列出某任务的所有审核记录（审核历史用）。"""
+        rows = self._conn.execute(
+            "SELECT task_id, version, review_round, action, actor, decided_at FROM decisions"
+            " WHERE task_id=? ORDER BY decided_at, review_round",
+            (task_id,),
+        ).fetchall()
+        return [Decision(*row) for row in rows]
+
     def put_selection(self, kind: str, task_id: str, version: int, payload: dict,
                       now: float, *, review_round: int = 0) -> None:
         """保存选图/审核选择结果；同一 (kind, task_id, version, round) 只保留最新一份。"""

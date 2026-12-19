@@ -79,7 +79,7 @@ def test_real_espcn_model_quadruples():
 
 
 def test_refine_does_not_upscale_seedream_products(tmp_path, monkeypatch):
-    """Seedream 产物不再走超分；1:1 主图与细节图直接落 1200×1200。"""
+    """Seedream 产物不再走超分；主图、1:1 与 3:4 细节图直接按成品规格落盘。"""
     edges = []
     monkeypatch.setattr(upscale, "upscale",
                         lambda img, edge: edges.append(edge) or img)
@@ -93,9 +93,17 @@ def test_refine_does_not_upscale_seedream_products(tmp_path, monkeypatch):
     def run_fn(work, _prompt, _cfg):
         out = Path(work) / "out"
         out.mkdir(parents=True, exist_ok=True)
-        product = out / "result.png"
-        Image.new("RGB", (180, 140), (230, 230, 230)).save(product)
-        return RunResult(ok=True, products=[product], error=None, elapsed_s=0.0,
+        if Path(work).name.startswith("detail-"):
+            square = out / "1x1.png"
+            tall = out / "3x4.png"
+            Image.new("RGB", (1200, 1200), (235, 235, 235)).save(square)
+            Image.new("RGB", (900, 1200), (235, 235, 235)).save(tall)
+            products = [square, tall]
+        else:
+            product = out / "result.png"
+            Image.new("RGB", (180, 140), (230, 230, 230)).save(product)
+            products = [product]
+        return RunResult(ok=True, products=products, error=None, elapsed_s=0.0,
                          attempts=1)
 
     result = refine.refine_product(
@@ -110,3 +118,6 @@ def test_refine_does_not_upscale_seedream_products(tmp_path, monkeypatch):
         assert img.size == (1200, 1200)
     with Image.open(result.detail_jpgs[0]) as img:
         assert img.size == (1200, 1200)
+    tall = next(a.path for a in result.assets if a.kind == "detail3x4")
+    with Image.open(tall) as img:
+        assert img.size == (900, 1200)
