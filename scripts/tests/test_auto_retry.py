@@ -246,6 +246,24 @@ def test_retry_scope_only_reruns_failed_images(tmp_path):
     assert "构图" in feedback
 
 
+def test_rerun_scope_normalizes_3x4_visual_failure_name(tmp_path):
+    """3:4 视觉自检失败带 (3:4) 后缀，局部重跑仍应回到对应原图。"""
+    orch, store, _texts = _orch(tmp_path)
+    now = NIGHT
+    _task(store, "t1", status=state.QUEUED, at=now)
+    store.append_event("t1", "blocked", json.dumps({
+        "version": 1, "issues": [
+            {"file": "detail-1.jpg（3:4）", "reason": "视觉自检：颜色与 1:1 不统一"},
+        ]}, ensure_ascii=False), now)
+    selection = Selection("main.jpg", ["detail-1.jpg", "detail-2.jpg"],
+                          category="shirt")
+
+    names, feedback = orch._rerun_scope("t1", 1, selection)
+
+    assert names == ["detail-1.jpg"]
+    assert feedback == "detail-1.jpg（3:4）：视觉自检：颜色与 1:1 不统一"
+
+
 def test_rerun_scope_drops_legacy_pixel_mismatch_feedback(tmp_path):
     """旧版像素数精确校验的失败原因不能回灌给 Seedream，避免模型为凑像素反复自检重跑。"""
     orch, store, _texts = _orch(tmp_path)

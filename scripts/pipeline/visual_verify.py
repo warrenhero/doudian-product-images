@@ -16,15 +16,26 @@ from pipeline import imaging
 
 _IMAGE_EDGE = 1280
 _FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
+# 3:4 细节图视觉自检项在原图文件名后加后缀，避免与 1:1 结果重名
+SUFFIX_3X4 = "（3:4）"
 
 
 def build_prompt(template: str, category: str, pairs: list[dict]) -> str:
-    """替换 {{category}} 与 {{pairs}}；pairs 每项含 file/kind/original/generated。"""
+    """替换 {{category}} 与 {{pairs}}；pairs 每项含 file/kind/original/generated。
+
+    optional reference（参考 1:1 成品）存在时一并列出，供 3:4 对照颜色与细节。
+    """
     lines = []
     for index, item in enumerate(pairs, start=1):
-        lines.append(
-            f"{index}. 原图文件名：{item['file']}｜类型：{item['kind']}｜"
-            f"原图：{item['original']}｜成品：{item['generated']}")
+        if item.get("reference"):
+            lines.append(
+                f"{index}. 原图文件名：{item['file']}｜类型：{item['kind']}｜"
+                f"原图：{item['original']}｜1:1成品：{item['reference']}｜"
+                f"成品：{item['generated']}")
+        else:
+            lines.append(
+                f"{index}. 原图文件名：{item['file']}｜类型：{item['kind']}｜"
+                f"原图：{item['original']}｜成品：{item['generated']}")
     return (template
             .replace("{{category}}", category or "未指定")
             .replace("{{pairs}}", "\n".join(lines)))
@@ -81,15 +92,20 @@ def parse_results(raw: str, expected_files: list[str]) -> dict[str, list[str]]:
 
 
 def prepare_pair(original: Path, generated: Path, dest_dir: Path, index: int,
-                 edge: int = _IMAGE_EDGE) -> tuple[str, str]:
-    """把原图与成品转成模型可读的对比 JPEG（长边缩到 edge，透明底铺白）。"""
+                 edge: int = _IMAGE_EDGE,
+                 reference: Path | None = None) -> tuple[str, str, str | None]:
+    """把原图、可选参考 1:1 成品与成品转成模型可读的对比 JPEG（长边缩到 edge）。"""
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
-    names = []
-    for tag, path in (("orig", original), ("gen", generated)):
+    items: list[tuple[str, Path]] = [("orig", original)]
+    if reference is not None:
+        items.append(("ref", reference))
+    items.append(("gen", generated))
+    rels: dict[str, str] = {}
+    for tag, path in items:
         name = f"{index:02d}_{tag}.jpg"
         with imaging.open_upright(Path(path)) as img:
-            if tag == "gen" and img.mode in ("RGBA", "LA", "P"):
+            if tag != "orig" and img.mode in ("RGBA", "LA", "P"):
                 rgba = img.convert("RGBA")
                 canvas = Image.new("RGB", rgba.size, (255, 255, 255))
                 canvas.paste(rgba, (0, 0), rgba)
@@ -99,5 +115,5 @@ def prepare_pair(original: Path, generated: Path, dest_dir: Path, index: int,
             if max(rgb.size) > edge:
                 rgb.thumbnail((edge, edge), Image.Resampling.LANCZOS)
             rgb.save(dest / name, "JPEG", quality=90)
-        names.append(f"in/{name}")
-    return names[0], names[1]
+        rels[tag] = f"in/{name}"
+    return rels["orig"], rels["gen"], rels.get("ref")

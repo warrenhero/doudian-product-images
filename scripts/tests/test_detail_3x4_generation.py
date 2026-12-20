@@ -10,7 +10,9 @@ from pipeline import refine, seedream, staging, verify
 from pipeline.doubao import RunResult
 from pipeline.orchestrator import Orchestrator
 from pipeline.refine import RefineResult, RefinedAsset, refine_product
+from pipeline.rules import load_rule
 from pipeline.select import Selection
+from pipeline.verify import MetricResult, Verdict
 
 
 def _jpeg(path: Path, size: tuple[int, int], color=(180, 190, 200)) -> Path:
@@ -190,22 +192,65 @@ def test_seedream_default_pixels_resized_to_1200_and_900x1200(tmp_path):
     assert detail_3x4.size == (900, 1200)
 
 
-def test_verify_detail_3x4_only_checks_ratio_and_pixels(tmp_path):
-    good = _jpeg(tmp_path / "good.jpg", (900, 1200))
-    verdict = verify.verify_detail_3x4(good)
+def test_verify_detail_3x4_runs_full_detail_checks(tmp_path):
+    rules = load_rule("verify", Path(__file__).resolve().parents[2] / "assets" / "rules")
+    original = _jpeg(tmp_path / "orig.jpg", (900, 1200), color=(230, 230, 230))
+    good = _jpeg(tmp_path / "good.jpg", (900, 1200), color=(230, 230, 230))
+    verdict = verify.verify_detail_3x4(good, original, rules)
     assert verdict.passed is True
-    assert [m.name for m in verdict.results] == ["ratio", "size"]
+    assert [m.name for m in verdict.results] == [
+        "ratio", "size", "exposure", "highlight", "corner",
+        "ab", "delta_e", "texture", "parts",
+    ]
 
-    square = _jpeg(tmp_path / "square.jpg", (1200, 1200))
-    failed = verify.verify_detail_3x4(square)
+    square = _jpeg(tmp_path / "square.jpg", (1200, 1200), color=(230, 230, 230))
+    failed = verify.verify_detail_3x4(square, original, rules)
     assert failed.passed is False
     assert "ratio" in failed.failed and "size" in failed.failed
 
     # 比例在 1% 容差内但像素数不对，仍判不合格
-    near = _jpeg(tmp_path / "near.jpg", (901, 1200))
-    near_verdict = verify.verify_detail_3x4(near)
+    near = _jpeg(tmp_path / "near.jpg", (901, 1200), color=(230, 230, 230))
+    near_verdict = verify.verify_detail_3x4(near, original, rules)
     assert near_verdict.passed is False
     assert near_verdict.failed == ["size"]
+
+    # 3:4 也按细节图阻断项校验：原图明亮而成品近黑必须拦下
+    black = _jpeg(tmp_path / "black.jpg", (900, 1200), color=(10, 10, 10))
+    black_verdict = verify.verify_detail_3x4(black, original, rules)
+    assert black_verdict.passed is False
+    assert "exposure" in black_verdict.failed
+
+
+def test_orchestrator_verifies_detail_3x4_with_original_and_rules(tmp_path, monkeypatch):
+    product = tmp_path / "产品A"
+    source = product / "01_原始资料"
+    source.mkdir(parents=True)
+    (source / "细节1.jpg").write_bytes(b"x")
+    tall_out = tmp_path / "细节图-1-成品图-3x4.jpg"
+    tall_out.write_bytes(b"x")
+    selection = Selection(main="", details=["细节1.jpg"], category="top")
+    refined = RefineResult(assets=[
+        RefinedAsset(kind="detail3x4", variant="iron", path=tall_out,
+                     original="细节1.jpg", index=1),
+    ])
+    called = {}
+    expected = Verdict(False, [MetricResult("exposure", None, False, "近黑")],
+                       ["exposure"], [])
+
+    def fake_verify(path, original, rules):
+        called["args"] = (Path(path), Path(original), rules)
+        return expected
+
+    monkeypatch.setattr(verify, "verify_detail_3x4", fake_verify)
+    orch = object.__new__(Orchestrator)
+    orch.cfg = SimpleNamespace(input_dir="01_原始资料", verify={"detail_size": [1200, 1200]})
+    orch.deps = SimpleNamespace()
+
+    results = orch._verify(product, selection, refined, tmp_path / "v1", 1)
+
+    assert called["args"] == (tall_out, source / "细节1.jpg",
+                              {"detail_size": [1200, 1200]})
+    assert results == [("细节1.jpg（3:4）", expected)]
 
 
 def test_archive_finals_copies_generated_3x4_without_crop(tmp_path, monkeypatch):

@@ -1,6 +1,7 @@
 """豆包视觉自检：解析、合入验收结论、编排器关联失败与依赖调用。"""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 from PIL import Image
@@ -93,6 +94,56 @@ def test_orchestrator_verify_merges_visual_failures(tmp_path):
     assert _reason(by_name["细节1.jpg"]) == "视觉自检：面料平纹变斜纹"
 
 
+def test_visual_check_prompt_requires_3x4_consistent_with_1to1():
+    text = (Path(__file__).resolve().parents[2] / "assets" / "prompts"
+            / "visual_check.md").read_text(encoding="utf-8")
+    assert "细节图3:4" in text
+    assert "1:1" in text
+    assert "统一" in text
+    assert "颜色" in text and "细节" in text
+
+
+def test_visual_check_prompt_rejects_large_blank_detail_areas():
+    text = (Path(__file__).resolve().parents[2] / "assets" / "prompts"
+            / "visual_check.md").read_text(encoding="utf-8")
+    assert "大片空白" in text
+    assert "纯色条带" in text
+    assert "补齐" in text
+
+
+def test_orchestrator_verify_attaches_3x4_visual_failure_separately(tmp_path, monkeypatch):
+    product = tmp_path / "产品A"
+    source = product / "01_原始资料"
+    source.mkdir(parents=True)
+    (source / "细节1.jpg").write_bytes(b"x")
+    detail_out, tall_out = tmp_path / "d.jpg", tmp_path / "d-3x4.jpg"
+    detail_out.write_bytes(b"x")
+    tall_out.write_bytes(b"x")
+    selection = Selection(main="", details=["细节1.jpg"], category="top")
+    refined = RefineResult(assets=[
+        RefinedAsset(kind="detail", variant="iron", path=detail_out, original="细节1.jpg"),
+        RefinedAsset(kind="detail3x4", variant="iron", path=tall_out,
+                     original="细节1.jpg", index=1),
+    ])
+
+    class FakeDeps:
+        verify_detail_fn = staticmethod(lambda *a, **k: Verdict(True, [], [], []))
+        visual_verify_fn = staticmethod(
+            lambda *a, **k: {"细节1.jpg（3:4）": "颜色与 1:1 不统一"})
+
+    monkeypatch.setattr(verify, "verify_detail_3x4", lambda *a, **k: Verdict(True, [], [], []))
+    orch = object.__new__(Orchestrator)
+    orch.cfg = SimpleNamespace(input_dir="01_原始资料", verify={})
+    orch.deps = FakeDeps()
+
+    by_name = dict(orch._verify(product, selection, refined, tmp_path / "v1", 1))
+
+    assert by_name["细节1.jpg"].passed is True
+    assert by_name["细节1.jpg（3:4）"].passed is False
+    assert by_name["细节1.jpg（3:4）"].failed == ["visual"]
+    assert _reason(by_name["细节1.jpg（3:4）"]) == "视觉自检：颜色与 1:1 不统一"
+
+
 def _cfg(tmp_path, visual_check=True):
     doubao = DoubaoConfig(cli="doubao.cmd", timeout_seconds=60, occupied_retries=0,
                           occupied_retry_delay=0, kill_gui=False, kill_image="",
@@ -138,6 +189,50 @@ def test_deps_visual_verify_calls_doubao_and_returns_failures(tmp_path, monkeypa
     assert "细节1.jpg" in captured["prompt"]
     assert (captured["cwd"] / "in" / "01_orig.jpg").is_file()
     assert (captured["cwd"] / "in" / "01_gen.jpg").is_file()
+
+
+def test_deps_visual_verify_includes_detail_3x4_with_1to1_reference(tmp_path, monkeypatch):
+    product = tmp_path / "watch" / "2026-12-19" / "p1"
+    source = product / "01_原始资料"
+    source.mkdir(parents=True)
+    Image.new("RGB", (64, 64), (230, 230, 230)).save(source / "细节1.jpg")
+    one = tmp_path / "gen_detail.jpg"
+    tall = tmp_path / "gen_detail_3x4.jpg"
+    Image.new("RGB", (64, 64), (200, 210, 200)).save(one)
+    Image.new("RGB", (48, 64), (205, 210, 200)).save(tall)
+    refined = RefineResult(assets=[
+        RefinedAsset(kind="detail", variant="iron", path=one, original="细节1.jpg", index=1),
+        RefinedAsset(kind="detail3x4", variant="iron", path=tall,
+                     original="细节1.jpg", index=1),
+    ])
+    selection = Selection(main="", details=["细节1.jpg"], category="top")
+    cfg = _cfg(tmp_path)
+    limit = DailyLimit(tmp_path / "daily.json", limit=5, day_fn=lambda now: "20261219")
+    deps = build_deps(cfg, limit=limit)
+    captured = {}
+
+    def fake_exec(cmd, cwd, timeout, on_occupied, stdin_text=None, limit=None):
+        captured["prompt"] = stdin_text
+        captured["cwd"] = cwd
+        return 0, json.dumps({"results": [
+            {"file": "细节1.jpg", "passed": True, "issues": []},
+            {"file": "细节1.jpg（3:4）", "passed": False,
+             "issues": ["3:4 成品偏黄，颜色与 1:1 不统一"]},
+        ]}, ensure_ascii=False)
+
+    monkeypatch.setattr(deps_mod, "_exec_doubao", fake_exec)
+
+    failures = deps.visual_verify_fn(product, selection, refined,
+                                     tmp_path / "vdir" / "visual_check", 1)
+
+    assert failures == {"细节1.jpg（3:4）": "3:4 成品偏黄，颜色与 1:1 不统一"}
+    prompt = captured["prompt"]
+    assert "细节1.jpg（3:4）" in prompt
+    assert "类型：细节图3:4" in prompt
+    assert "1:1成品：" in prompt
+    assert (captured["cwd"] / "in" / "02_orig.jpg").is_file()
+    assert (captured["cwd"] / "in" / "02_ref.jpg").is_file()
+    assert (captured["cwd"] / "in" / "02_gen.jpg").is_file()
 
 
 def test_deps_visual_verify_can_be_disabled(tmp_path, monkeypatch):

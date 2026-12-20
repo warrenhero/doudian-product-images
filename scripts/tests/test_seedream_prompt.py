@@ -121,8 +121,21 @@ def test_detail_prompt_enforces_material_and_part_fidelity():
         for text in ("材质保真", "不得把一种织纹改成另一种",
                      "不得重绘、替换或强化面料纹理", "部件与构图保真",
                      "不得复制、镜像、拼接或新增部件", "袖子",
-                     "取景保真", "完整保留参考图的取景范围"):
+                     "扩画幅补齐", "不得只填充纯色背景"):
             assert text in prompt, (iron, text)
+
+
+def test_detail_prompt_fills_expanded_frame_with_subject_not_blank():
+    """参考图已裁剪，扩画幅区域必须用主体细节补齐，不能再引导延展纯色背景/留白。"""
+    for has_background in (True, False):
+        prompt = _build("detail", "细节图", background=has_background)
+        assert "可上下自然延展同色背景与留白" not in prompt
+        assert "参考图四周的纯色背景留白保持原样" not in prompt
+        assert "不得只填充纯色背景" in prompt
+        assert "空白条带" in prompt
+    material = _build("detail", "细节图", background=False)
+    assert "3:4 上下扩出的画幅" in material
+    assert "按现有面料纹理" in material
 
 
 def test_main_prompt_preserves_seams_and_stitching():

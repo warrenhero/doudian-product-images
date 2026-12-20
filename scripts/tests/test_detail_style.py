@@ -3,6 +3,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import yaml
 from PIL import Image, ImageDraw
 
@@ -157,6 +158,44 @@ def test_render_detail_keeps_non_uniform_fabric_colors(tmp_path):
         after = img.convert("RGB").getpixel((200, 620))
     assert _close(after, before, tol=6), (before, after)
     assert not _close(after, (239, 239, 239), tol=20)
+
+
+def test_render_detail_samples_background_outside_subject_mask(tmp_path):
+    """背景取色以主体掩膜外的实际背景为准，不能只看四角/边缘色。"""
+    src = Image.new("RGB", (1200, 1200), (210, 210, 210))
+    draw = ImageDraw.Draw(src)
+    # 四角和外圈偏暗，主体周围的大面积背景是 (210,210,210)
+    draw.rectangle((0, 0, 1199, 47), fill=(180, 180, 180))
+    draw.rectangle((0, 1152, 1199, 1199), fill=(180, 180, 180))
+    draw.rectangle((0, 0, 47, 1199), fill=(180, 180, 180))
+    draw.rectangle((1152, 0, 1199, 1199), fill=(180, 180, 180))
+    draw.rectangle((400, 300, 800, 900), fill=(180, 60, 60))
+    path = tmp_path / "detail.png"
+    src.save(path)
+
+    out = layout.render_detail(path, tmp_path / "out.png", "#EFEFEF",
+                               WATERMARK, RULE, padding=(0, 0))
+
+    with Image.open(out) as img:
+        rgb = img.convert("RGB")
+        # 以主体外主要背景 (210) 为基准：210 + (239-210) = 239
+        assert _close(rgb.getpixel((200, 600)), (239, 239, 239), tol=2)
+        assert rgb.getpixel((200, 600))[0] < 250
+        assert rgb.getpixel((600, 600))[0] > 150 and rgb.getpixel((600, 600))[1] < 120
+
+
+def test_background_outside_subject_excludes_subject_edge_halo():
+    """主体边缘过渡色不能混入背景色统计。"""
+    rgb = np.full((30, 30, 3), 200, dtype=np.uint8)
+    mask = np.zeros((30, 30), dtype=bool)
+    mask[5:25, 5:25] = True
+    rgb[2:28, 2:28] = 40  # 掩膜外 3px 抗锯齿/光晕过渡带
+    rgb[5:25, 5:25] = 120
+
+    current = layout._background_outside_subject(rgb, mask)
+
+    assert current is not None
+    assert _close(current, (200, 200, 200), tol=1)
 
 
 def test_render_all_skips_background_unify_for_material_detail(tmp_path):

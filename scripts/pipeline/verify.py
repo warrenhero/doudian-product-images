@@ -276,25 +276,45 @@ DETAIL_3X4_RATIO = 0.75
 _RATIO_TOLERANCE = 0.01
 
 
-def verify_detail_3x4(path: Path) -> Verdict:
-    """细节图 3:4 成品：只检验画面比例与像素数，不做任何裁切或缩放。"""
+def _size_detail_3x4(product: Path, img: Image.Image) -> MetricResult:
+    """细节图 3:4 必须为 JPG 且等于 900×1200。"""
+    if product.suffix.lower() not in {".jpg", ".jpeg"}:
+        return MetricResult(
+            "size", None, False, f"细节图3:4必须是 JPG，实际 {product.suffix}"
+        )
+    ok = bool(img.size == DETAIL_3X4_SIZE)
+    return MetricResult(
+        "size", float(img.size[0] * img.size[1]), ok,
+        f"{img.size[0]}x{img.size[1]} vs {DETAIL_3X4_SIZE[0]}x{DETAIL_3X4_SIZE[1]}",
+    )
+
+
+def verify_detail_3x4(product: Path, original: Path, rules: dict) -> Verdict:
+    """细节图 3:4 验收：比例/尺寸 + 与 1:1 细节图相同的阻断项。
+
+    3:4 由 Seedream 独立构图生成，除画幅比例与像素规格外，还要按原图校验
+    曝光、高光、四角、色偏、色差、纹理与部件计数。
+    """
+    product = Path(product)
+    original = Path(original)
     try:
-        with Image.open(path) as img:
-            width, height = img.size
+        with Image.open(product) as img:
+            product_img = img.copy()
     except (OSError, ValueError) as exc:
         return Verdict(False, [MetricResult("size", None, False, str(exc))],
                        ["size"], [])
+    with Image.open(original) as img:
+        original_img = img.copy()
+    width, height = product_img.size
     ratio = width / height if height else 0.0
     ratio_ok = bool(abs(ratio - DETAIL_3X4_RATIO) <= _RATIO_TOLERANCE)
-    pixel_ok = bool((width, height) == DETAIL_3X4_SIZE)
     results = [
         MetricResult("ratio", ratio, ratio_ok,
                      f"比例 {ratio:.3f}（要求 {DETAIL_3X4_RATIO:.2f}，偏差 ≤1%）"),
-        MetricResult("size", float(width * height), pixel_ok,
-                     f"{width}x{height} vs {DETAIL_3X4_SIZE[0]}x{DETAIL_3X4_SIZE[1]}"),
+        _size_detail_3x4(product, product_img),
+        *_detail_metric_results(product_img, original_img, rules),
     ]
-    failed = [item.name for item in results if not item.passed]
-    return Verdict(not failed, results, failed, [])
+    return _verdict(results)
 
 
 def _halo_result(img: Image.Image) -> MetricResult:
@@ -601,24 +621,16 @@ def verify_main(
     return _verdict(results)
 
 
-def verify_detail(product: Path, original: Path, rules: dict) -> Verdict:
-    """细节图验收：尺寸、四角亮度、中性色偏、ΔE、纹理、部件计数。"""
-    product = Path(product)
-    original = Path(original)
-
-    with Image.open(product) as img:
-        product_img = img.copy()
-    with Image.open(original) as img:
-        original_img = img.copy()
-
+def _detail_metric_results(
+    product_img: Image.Image, original_img: Image.Image, rules: dict
+) -> list[MetricResult]:
+    """细节图共有阻断项：曝光、高光、四角、色偏、ΔE、纹理、部件计数。"""
     original_mask = segment.segment_subject(original_img)
     product_mask = segment.segment_subject(product_img)
     texture_product_mask, texture_original_mask = _detail_texture_masks(
         product_img, product_mask, original_img, original_mask
     )
-
-    results = [
-        _size_detail(product, product_img, rules),
+    return [
         _exposure_result(product_img, original_img),
         _highlight_result(product_img, original_img),
         _corner_result(product_img, rules),
@@ -632,6 +644,22 @@ def verify_detail(product: Path, original: Path, rules: dict) -> Verdict:
             rules,
         ),
         _parts_result(product_mask, original_mask),
+    ]
+
+
+def verify_detail(product: Path, original: Path, rules: dict) -> Verdict:
+    """细节图验收：尺寸、四角亮度、中性色偏、ΔE、纹理、部件计数。"""
+    product = Path(product)
+    original = Path(original)
+
+    with Image.open(product) as img:
+        product_img = img.copy()
+    with Image.open(original) as img:
+        original_img = img.copy()
+
+    results = [
+        _size_detail(product, product_img, rules),
+        *_detail_metric_results(product_img, original_img, rules),
     ]
     return _verdict(results)
 

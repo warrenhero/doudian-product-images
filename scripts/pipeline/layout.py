@@ -12,6 +12,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
 
@@ -55,6 +56,8 @@ _CORNER_RATIO = 0.08
 # 统一背景前的均匀性判定：四角中位色与边缘环偏差超过该值视为满幅/紧裁面料，不改色
 _BACKGROUND_UNIFORM_TOLERANCE = 16.0
 _BORDER_RATIO = 0.02
+# 主体掩膜外取背景色时排除的边缘过渡带（像素）
+_BACKGROUND_HALO = 3
 
 
 def pick_background(dominant: tuple[int, int, int], category: str, rule: dict) -> str:
@@ -344,11 +347,11 @@ def _corner_color(rgb: np.ndarray) -> np.ndarray:
     return np.median(corners, axis=0).astype(np.float32)
 
 
-def _uniform_background_color(rgb: np.ndarray) -> np.ndarray | None:
-    """四角与边缘环颜色足够均匀时返回背景中位色；否则返回 None。
+def _uniform_border(rgb: np.ndarray) -> bool:
+    """四角与边缘环颜色足够均匀时返回 True；否则视为满幅/紧裁面料。
 
-    精修细节图常是紧裁图或满幅面料，四角/边缘就是衣服本身；此时不能把
-    「主体外」误当纯色背景整体平移，否则会把整件衣服漂白或做出斑块。
+    这是是否执行背景统一的守卫条件；实际背景色在主体掩膜之外统计，
+    避免四角/边缘的阴影或局部偏色直接决定整幅背景的平移量。
     """
     height, width = rgb.shape[:2]
     bh = max(1, int(height * _CORNER_RATIO))
@@ -358,7 +361,7 @@ def _uniform_background_color(rgb: np.ndarray) -> np.ndarray | None:
         np.median(part.reshape(-1, 3), axis=0) for part in corners
     ], dtype=np.float32)
     if float(np.ptp(medians, axis=0).max()) > _BACKGROUND_UNIFORM_TOLERANCE:
-        return None
+        return False
     reference = np.median(np.concatenate(
         [part.reshape(-1, 3) for part in corners], axis=0), axis=0
     ).astype(np.float32)
@@ -368,23 +371,42 @@ def _uniform_background_color(rgb: np.ndarray) -> np.ndarray | None:
         rgb[:, :ring].reshape(-1, 3), rgb[:, -ring:].reshape(-1, 3),
     ], axis=0).astype(np.float32)
     deviation = np.abs(border - reference).max(axis=1)
-    if float(np.percentile(deviation, 90)) > _BACKGROUND_UNIFORM_TOLERANCE:
+    return float(np.percentile(deviation, 90)) <= _BACKGROUND_UNIFORM_TOLERANCE
+
+
+def _background_outside_subject(
+    rgb: np.ndarray, mask: np.ndarray
+) -> np.ndarray | None:
+    """主体掩膜外背景像素的逐通道中位色；排除紧邻主体的抗锯齿/光晕过渡带。
+
+    背景候选不足（主体占满画面）时返回 None。
+    """
+    if _BACKGROUND_HALO > 0:
+        kernel = np.ones((_BACKGROUND_HALO * 2 + 1,) * 2, np.uint8)
+        protected = cv2.dilate(mask.astype(np.uint8), kernel) > 0
+    else:
+        protected = mask.astype(bool)
+    background = ~protected
+    if int(background.sum()) < max(64, int(mask.size * 0.02)):
         return None
-    return reference
+    return np.median(rgb[background], axis=0).astype(np.float32)
 
 
 def _unify_background(img: Image.Image, target: tuple[int, int, int]) -> Image.Image:
     """把主体外的背景按当前底色整体平移到目标色，保留主体与阴影层次。
 
+    当前底色取主体掩膜外背景像素的中位色（排除主体边缘过渡带）：
     无主体（满幅面料特写）或边缘颜色不均匀（紧裁衣身/面料）时原样返回，
     不误改面料像素。
     """
     rgb = np.asarray(img.convert("RGB"))
-    current = _uniform_background_color(rgb)
-    if current is None:
+    if not _uniform_border(rgb):
         return img.convert("RGB")
     mask = segment.segment_subject(img)
     if not mask.any():
+        return img.convert("RGB")
+    current = _background_outside_subject(rgb, mask)
+    if current is None:
         return img.convert("RGB")
     delta = np.array(target, dtype=np.float32) - current
     arr = rgb.astype(np.float32)

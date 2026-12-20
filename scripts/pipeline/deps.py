@@ -312,22 +312,36 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
         if not bool((cfg.verify or {}).get("visual_check", True)):
             return {}
         source = input_root(product_dir, cfg.input_dir)
-        entries: list[tuple[str, str, Path, Path]] = []
+        entries: list[tuple[str, str, Path, Path, Path | None]] = []
         seen: set[str] = set()
 
-        def add(name: str, kind: str, original: Path, generated: Path) -> None:
+        def add(name: str, kind: str, original: Path, generated: Path,
+                reference: Path | None = None) -> None:
             key = Path(name).name
             if key in seen or not original.is_file() or not Path(generated).is_file():
                 return
+            ref = Path(reference) if reference is not None else None
+            if ref is not None and not ref.is_file():
+                ref = None
             seen.add(key)
-            entries.append((key, kind, original, Path(generated)))
+            entries.append((key, kind, original, Path(generated), ref))
 
         if refined.assets:
+            detail_1x1 = {
+                (asset.variant, Path(asset.original).name): asset.path
+                for asset in refined.assets
+                if asset.kind == "detail" and asset.original
+            }
             for asset in refined.assets:
                 if asset.kind == "main" and asset.original:
                     add(asset.original, "主图", source / asset.original, asset.path)
                 elif asset.kind == "detail" and asset.original:
                     add(asset.original, "细节图", source / asset.original, asset.path)
+                elif asset.kind == "detail3x4" and asset.original:
+                    base = Path(asset.original).name
+                    add(f"{base}{visual_verify.SUFFIX_3X4}", "细节图3:4",
+                        source / asset.original, asset.path,
+                        reference=detail_1x1.get((asset.variant, base)))
         else:
             if refined.main_png is not None and selection.main:
                 add(selection.main, "主图", source / Path(selection.main).name,
@@ -342,11 +356,14 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
         work = _fresh_dir(Path(work_dir))
         (work / "in").mkdir(parents=True, exist_ok=True)
         pair_defs = []
-        for index, (file, kind, original, generated) in enumerate(entries, start=1):
-            orig_rel, gen_rel = visual_verify.prepare_pair(
-                original, generated, work / "in", index)
-            pair_defs.append({"file": file, "kind": kind,
-                              "original": orig_rel, "generated": gen_rel})
+        for index, (file, kind, original, generated, reference) in enumerate(entries, start=1):
+            orig_rel, gen_rel, ref_rel = visual_verify.prepare_pair(
+                original, generated, work / "in", index, reference=reference)
+            item = {"file": file, "kind": kind,
+                    "original": orig_rel, "generated": gen_rel}
+            if ref_rel:
+                item["reference"] = ref_rel
+            pair_defs.append(item)
         batch = batch_of(version)
         try:
             template = prompt_store.read(prompts_root, "visual_check.md")

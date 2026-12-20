@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Callable
 
 from pipeline import (audit, classify, doubao_sessions, feishu, intake, layout,
-                      progress as progress_file, refine, size_chart, staging, state, verify)
+                      progress as progress_file, refine, size_chart, staging, state,
+                      verify, visual_verify)
 from pipeline import prompts as prompt_store
 from pipeline.callbacks import CardAction, available, handle_action
 from pipeline.config import Config
@@ -167,6 +168,14 @@ def _purpose_names(selection: Selection, purpose: str) -> list[str]:
     """分类结果里指定用途的原图名，按文件名排序（与原始资料顺序一致）。"""
     return sorted(Path(name).name for name, value in selection.purposes.items()
                   if value == purpose)
+
+
+def _issue_base_name(name: str) -> str:
+    """验收问题里的展示名还原成原图文件名（去掉 3:4 细节图自检标识后缀）。"""
+    base = Path(str(name or "")).name
+    if base.endswith(visual_verify.SUFFIX_3X4):
+        return base[:-len(visual_verify.SUFFIX_3X4)]
+    return base
 
 
 def _size_status(vdir: Path, generated: bool, error: str) -> str:
@@ -805,17 +814,21 @@ class Orchestrator:
                  *(Path(c.main).name for c in selection.colors),
                  *_purpose_names(selection, "wash_label")}
         pending = self._pending_issues(tid, version)
-        product_issues = [i for i in pending if i["file"] in valid]
+        product_issues: list[tuple[str, dict]] = []
+        for item in pending:
+            base = _issue_base_name(item.get("file", ""))
+            if base in valid:
+                product_issues.append((base, item))
         size_issues = [i for i in pending if i["file"] == "size"
                        and "size" not in valid
                        and bool(size_chart.size_sources(selection))]
         if not product_issues and not size_issues:
             return None, None
-        names = [i["file"] for i in product_issues]
+        names = list(dict.fromkeys(base for base, _ in product_issues))
         # 旧版像素数精确校验已由 refine 改为比例校验+代码缩放；历史失败原因里的
         # “成品比例/像素不符”不能再塞回 Seedream 提示词，否则模型会为凑像素反复自检重跑。
         feedback_items = []
-        for item in product_issues:
+        for _base, item in product_issues:
             reason = str(item.get("reason") or "")
             if reason.startswith("细节图生成失败：") and "成品比例/像素不符" in reason:
                 continue
@@ -871,9 +884,11 @@ class Orchestrator:
                 elif asset.kind == "detail" and original is not None:
                     results.append((asset.original,
                                     self.deps.verify_detail_fn(asset.path, original)))
-                elif asset.kind == "detail3x4":
-                    results.append((asset.original or asset.path.name,
-                                    verify.verify_detail_3x4(asset.path)))
+                elif asset.kind == "detail3x4" and original is not None:
+                    results.append((f"{asset.original or asset.path.name}"
+                                    f"{visual_verify.SUFFIX_3X4}",
+                                    verify.verify_detail_3x4(
+                                        asset.path, original, self.cfg.verify)))
                 elif asset.kind == "wash":
                     # 水洗标是干净的 1:1 成品，只做基础尺寸/画幅检查
                     results.append((asset.original or asset.path.name,

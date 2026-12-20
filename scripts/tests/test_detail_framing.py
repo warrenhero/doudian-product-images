@@ -1,4 +1,4 @@
-"""细节图预取景：带背景参考图补成方形、无背景裁方形，以及严重裁切保护。"""
+"""细节图预取景：非方形原图裁成方形参考图、不补空白，以及扩画幅补齐提示。"""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,47 +18,57 @@ def _landscape_original(path: Path) -> Path:
     return path
 
 
-def test_prepare_detail_reference_letterboxes_background_to_square(tmp_path):
+def test_prepare_detail_reference_crops_background_square_without_padding(tmp_path):
     src = _landscape_original(tmp_path / "src.jpg")
-    ref, padding = refine._prepare_detail_reference(
-        src, tmp_path / "work", "detail-1-iron",
-        has_background=True, detail_bg="#EFEFEF",
-    )
+    ref = refine._prepare_detail_reference(src, tmp_path / "work", "detail-1-iron")
 
+    assert ref != src
     with Image.open(ref) as img:
-        assert img.size == (300, 300)
+        assert img.size == (200, 200)
         rgb = img.convert("RGB")
-        # 上下各补 50px 目标背景色，原图内容完整居中
-        assert all(abs(c - 239) <= 3 for c in rgb.getpixel((150, 10)))
-        assert abs(padding - (1 - 300 * 200 / (300 * 300))) < 1e-6
-        r, g, b = rgb.getpixel((150, 150))
+        # 不补 #EFEFEF 空白带：四角仍是原图灰背景，画面中心是蓝色衣身
+        corner = rgb.getpixel((0, 0))
+        assert all(abs(c - 225) <= 4 for c in corner), corner
+        r, g, b = rgb.getpixel((100, 100))
         assert b > r + 30, (r, g, b)
 
 
 def test_prepare_detail_reference_crops_square_for_no_background(tmp_path):
     src = _landscape_original(tmp_path / "src.jpg")
-    ref, padding = refine._prepare_detail_reference(
-        src, tmp_path / "work", "detail-2-iron",
-        has_background=False, detail_bg="#EFEFEF",
-    )
+    ref = refine._prepare_detail_reference(src, tmp_path / "work", "detail-2-iron")
 
     with Image.open(ref) as img:
         assert img.size == (200, 200)
-        assert padding == 0.0
         rgb = img.convert("RGB")
         # 不补背景色：四角仍是原图内容（浅灰背景），不是 #EFEFEF 留白
         corner = rgb.getpixel((0, 0))
-        assert abs(corner[0] - 239) > 3 or abs(corner[1] - 225) <= 5
+        assert all(abs(c - 225) <= 4 for c in corner), corner
+
+
+def test_square_crop_falls_back_to_center_when_corners_not_uniform(tmp_path):
+    """原图四角背景不一致（主体掩膜不可信）时居中裁剪，不跟着小块印花跑偏。"""
+    src = Image.new("RGB", (300, 200), (225, 225, 225))
+    draw = ImageDraw.Draw(src)
+    draw.rectangle((0, 0, 30, 30), fill=(185, 185, 185))  # 打乱四角均匀性
+    draw.rectangle((245, 80, 265, 120), fill=(60, 110, 190))  # 靠右的小块蓝色细节
+    src.save(tmp_path / "src.jpg", "JPEG", quality=95)
+
+    out = refine._prepare_detail_reference(
+        tmp_path / "src.jpg", tmp_path / "work", "detail-3-iron")
+
+    with Image.open(out) as img:
+        rgb = img.convert("RGB")
+        assert img.size == (200, 200)
+        # 居中窗口为原图 x=50..250，不含右侧蓝色小块
+        r, g, b = rgb.getpixel((170, 100))
+        assert b < 240 and r > 180, (r, g, b)
 
 
 def test_prepare_detail_reference_keeps_square_original(tmp_path):
     src = tmp_path / "square.jpg"
     Image.new("RGB", (200, 200), (180, 180, 180)).save(src)
-    ref, padding = refine._prepare_detail_reference(
-        src, tmp_path / "work", "detail-1-iron",
-        has_background=True, detail_bg="#EFEFEF",
-    )
-    assert ref == src and padding == 0.0
+    ref = refine._prepare_detail_reference(src, tmp_path / "work", "detail-1-iron")
+    assert ref == src
 
 
 def _prompts(tmp_path: Path) -> Path:
@@ -72,7 +82,7 @@ def _prompts(tmp_path: Path) -> Path:
     return prompts
 
 
-def test_detail_job_sends_square_letterboxed_reference_and_anchors_color(
+def test_detail_job_sends_cropped_square_reference_and_anchors_color(
     tmp_path, monkeypatch
 ):
     src = _landscape_original(tmp_path / "d.jpg")
@@ -81,6 +91,7 @@ def test_detail_job_sends_square_letterboxed_reference_and_anchors_color(
     def fake_generate(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000,
                       rotate=0.0):
         seen["path"] = Path(original)
+        seen["prompt"] = prompt
         with Image.open(original) as img:
             seen["size"] = img.size
             seen["corner"] = img.convert("RGB").getpixel((2, 2))
@@ -110,19 +121,21 @@ def test_detail_job_sends_square_letterboxed_reference_and_anchors_color(
 
     assert result.failures == []
     assert seen["path"] != src
-    assert seen["size"] == (300, 300)
-    assert all(abs(c - 239) <= 3 for c in seen["corner"])
+    assert seen["size"] == (200, 200)
+    assert all(abs(c - 225) <= 4 for c in seen["corner"])
+    assert "不得只填充纯色背景" in str(seen["prompt"])
+    assert "可上下自然延展同色背景与留白" not in str(seen["prompt"])
     with Image.open(result.detail_jpgs[0]) as img:
         r, g, b = img.convert("RGB").getpixel((50, 75))
     assert b > r + 30 and r > 130, (r, g, b)
 
 
-def test_detail_job_rejects_severely_cropped_model_output(tmp_path, monkeypatch):
+def test_detail_job_allows_full_frame_subject_after_crop(tmp_path, monkeypatch):
+    """参考图已裁成方形，模型输出满幅衣身/面料不再按“背景占比不足”误判。"""
     src = _landscape_original(tmp_path / "d.jpg")
 
     def fake_generate(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000,
                       rotate=0.0):
-        # 模型无视方形参考图，返回满幅放大的衣身图（没有任何背景边）
         base = tmp_path / "seedream" / tag / "out"
         base.mkdir(parents=True, exist_ok=True)
         square, upright = base / "square.jpg", base / "tall.jpg"
@@ -142,14 +155,15 @@ def test_detail_job_rejects_severely_cropped_model_output(tmp_path, monkeypatch)
         prompts_root=_prompts(tmp_path), detail_bg="#EFEFEF",
     )
 
-    assert result.failures
-    assert "取景" in result.failures[0]["reason"] or "裁切" in result.failures[0]["reason"]
+    assert result.failures == []
+    assert len(result.detail_jpgs) == 1
+    assert any(a.kind == "detail3x4" for a in result.assets)
 
 
-def test_detail_job_does_not_anchor_with_padded_reference(tmp_path, monkeypatch):
-    """带背景细节图用未补边原图做颜色锚定参考，不能把补边色误当纯背景再混入桌面。"""
+def test_detail_job_anchors_with_original_not_cropped_reference(tmp_path, monkeypatch):
+    """带背景细节图用未裁剪原图做颜色锚定参考，四角不统一时仍按原图判定主体掩膜。"""
     src = Image.new("RGB", (300, 200), (198, 198, 198))
-    # 衣身占住右侧两角：原图四角不统一，主体掩膜不可信；补边参考图四角却都是 #EFEFEF
+    # 衣身占住右侧两角：原图四角不统一，主体掩膜不可信
     ImageDraw.Draw(src).rectangle((200, 0, 299, 199), fill=(150, 170, 200))
     src.save(tmp_path / "d.jpg", "JPEG", quality=95)
     seen: dict[str, object] = {}

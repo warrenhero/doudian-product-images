@@ -14,7 +14,7 @@ from typing import Callable
 
 import cv2
 import numpy as np
-from PIL import Image, ImageColor, ImageOps
+from PIL import Image, ImageOps
 
 from pipeline import imaging, metrics, seedream, segment, softkey
 from pipeline import prompts as prompt_store
@@ -58,9 +58,6 @@ _ANCHOR_MAX_SHIFT = 64.0
 _ANCHOR_QUANTILES = (5, 50, 95)
 # 细节图送入 Seedream 前的方形参考图长边上限（与模型 1–2K 输出匹配，控制内存）
 _DETAIL_REF_EDGE = 2000
-# 细节图取景校验：成品中目标背景色像素占比下限（相对参考图补边留白比例）
-_BACKGROUND_TOLERANCE = 32.0
-_BACKGROUND_MIN_RATIO = 0.35
 
 RunFn = Callable[..., RunResult]
 
@@ -198,17 +195,6 @@ def _uniform_corners(img: Image.Image, tolerance: float = 28.0) -> bool:
 def _reliable_mask(img: Image.Image, mask: np.ndarray) -> bool:
     """主体掩膜可信度：四角背景均匀、面积合理且不贴三边以上。"""
     return _uniform_corners(img) and _reliable_subject_mask(mask)
-
-
-def _detail_bg_rgb(detail_bg: str) -> tuple[int, int, int]:
-    """解析细节图背景色；非法值回落 #EFEFEF。"""
-    try:
-        rgb = ImageColor.getrgb(str(detail_bg or "").strip())
-        if len(rgb) == 3:
-            return int(rgb[0]), int(rgb[1]), int(rgb[2])
-    except (ValueError, AttributeError):
-        pass
-    return 239, 239, 239
 
 
 def _reliable_subject_mask(mask: np.ndarray) -> bool:
@@ -359,71 +345,46 @@ def _anchor_color(
 
 
 def _square_crop_box(img: Image.Image) -> tuple[int, int, int, int]:
-    """按主体 bbox 水平中心取 1:1 裁切窗口；无主体时居中。"""
+    """取 1:1 裁切窗口：主体掩膜可信时跟随主体 bbox 中心，否则居中。"""
     side = min(img.size)
     left = (img.width - side) // 2
     top = (img.height - side) // 2
     mask = segment.segment_subject(img)
-    if mask.any():
+    if mask.any() and _reliable_mask(img, mask):
+        rows = np.flatnonzero(mask.any(axis=1))
         cols = np.flatnonzero(mask.any(axis=0))
         center_x = (int(cols[0]) + int(cols[-1])) // 2
+        center_y = (int(rows[0]) + int(rows[-1])) // 2
         left = min(max(center_x - side // 2, 0), img.width - side)
+        top = min(max(center_y - side // 2, 0), img.height - side)
     return left, top, left + side, top + side
 
 
-def _prepare_detail_reference(
-    original: Path,
-    work_dir: Path,
-    tag: str,
-    *,
-    has_background: bool,
-    detail_bg: str,
-) -> tuple[Path, float]:
-    """生成与 1:1 成品同取景的参考图，返回（路径, 补边面积占比）。
+def _prepare_detail_reference(original: Path, work_dir: Path, tag: str) -> Path:
+    """生成 1:1 重点取景参考图：非方形原图裁成方形，不补空白。
 
-    带背景的非方形图：放大到同一正方形画布、四周补目标背景色，保留完整构图；
-    无背景材质图：按主体位置裁 1:1。原图已是方形或缺失时原样返回。
+    按可信主体掩膜中心取景，掩膜不可信时居中裁剪；原图已是方形或缺失时原样返回。
     """
     original = Path(original)
     if not original.is_file():
-        return original, 0.0
+        return original
     try:
         with Image.open(original) as raw:
             raw.draft("RGB", (_DETAIL_REF_EDGE, _DETAIL_REF_EDGE))
             img = ImageOps.exif_transpose(raw)
             rgb = img.convert("RGB")
     except (OSError, ValueError):
-        return original, 0.0
+        return original
     if rgb.width == rgb.height:
         rgb.close()
-        return original, 0.0
+        return original
+    rgb = rgb.crop(_square_crop_box(rgb))
     rgb.thumbnail((_DETAIL_REF_EDGE, _DETAIL_REF_EDGE), Image.Resampling.LANCZOS)
-    padding_ratio = 0.0
-    if has_background:
-        width, height = rgb.size
-        side = max(width, height)
-        canvas = Image.new("RGB", (side, side), _detail_bg_rgb(detail_bg))
-        canvas.paste(rgb, ((side - width) // 2, (side - height) // 2))
-        rgb.close()
-        rgb = canvas
-        padding_ratio = 1.0 - (width * height) / float(side * side)
-    else:
-        rgb = rgb.crop(_square_crop_box(rgb))
     target = Path(work_dir) / "refs" / f"{tag}-ref.jpg"
     target.parent.mkdir(parents=True, exist_ok=True)
     rgb.save(target, "JPEG", quality=95)
     rgb.close()
-    return target, padding_ratio
-
-
-def _background_ratio(img: Image.Image, color: tuple[int, int, int]) -> float:
-    """成品中接近目标背景色的像素占比（缩略图统计）。"""
-    small = img.convert("RGB")
-    small.thumbnail((_ANCHOR_EDGE, _ANCHOR_EDGE), Image.Resampling.LANCZOS)
-    arr = np.asarray(small, dtype=np.float32)
-    target = np.array(color, dtype=np.float32)
-    dist = np.sqrt(((arr - target) ** 2).sum(axis=2))
-    return float((dist <= _BACKGROUND_TOLERANCE).mean())
+    return target
 
 
 def _mask_bbox(mask: np.ndarray) -> tuple[int, int, int, int] | None:
@@ -1180,29 +1141,18 @@ def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
     rotate = 45.0 if variant == "iron" and not has_background else 0.0
     tag = f"detail-{index}-{variant}"
     if rotate:
-        reference, padding_ratio = original / name, 0.0
+        reference = original / name
     else:
-        reference, padding_ratio = _prepare_detail_reference(
-            original / name, work_dir, tag,
-            has_background=has_background, detail_bg=detail_bg)
+        reference = _prepare_detail_reference(original / name, work_dir, tag)
     square_product, tall_product = seedream.generate_detail_pair(
         reference, work_dir, prompt, cfg, run_fn, tag, rotate=rotate)
     # 模型只负责按画幅构图：代码校验比例后等比缩放到目标像素，不裁切主体，也不因像素数重跑模型
     detail = _require_detail_image(square_product, DETAIL_SIZE, "1:1")
     tall = _require_detail_image(tall_product, DETAIL_3X4_SIZE, "3:4")
-    # 带背景细节图用未补边的原图做颜色锚定参考：补边参考图四角是合成背景色，
-    # 会把原图里的灰色桌面/阴影误判成主体并污染参考分位数（抬高成品高光）。
+    # 带背景细节图用原图做颜色锚定参考：参考图已裁去多余边缘，仍以原图主体分位数为准
     anchor_ref = original / name if has_background else reference
     detail = _anchor_color(detail, anchor_ref, subject_only=has_background, tone=tone)
     tall = _anchor_color(tall, anchor_ref, subject_only=has_background, tone=tone)
-    if has_background and padding_ratio > 0:
-        bg_ratio = _background_ratio(detail, _detail_bg_rgb(detail_bg))
-        min_ratio = max(0.03, padding_ratio * _BACKGROUND_MIN_RATIO)
-        if bg_ratio < min_ratio:
-            raise RuntimeError(
-                f"画面取景被过度放大或裁切（背景占比 {bg_ratio:.0%}，"
-                f"参考留白 {padding_ratio:.0%}）"
-            )
     detail.save(target, "JPEG", quality=95, dpi=(300, 300))
     tall_target = _detail_3x4_target(target)
     tall.save(tall_target, "JPEG", quality=95, dpi=(300, 300))
