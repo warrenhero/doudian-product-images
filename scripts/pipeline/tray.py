@@ -152,6 +152,19 @@ def acquire_single_instance() -> bool:
         return False
 
 
+def _log_failure(cfg, text: str) -> None:
+    """托盘用 pythonw 无窗口运行，失败原因写入状态目录 tray.log 便于排查。"""
+    try:
+        from .state_paths import TRAY_LOG, state_file
+
+        path = state_file(cfg, TRAY_LOG)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+    except Exception:
+        pass
+
+
 def ensure_running(cfg, config_path: Path, python: str | None = None) -> bool:
     """确保独立托盘进程在运行；已在运行或非 Windows 时返回 False/True 不重复拉起。"""
     if not IS_WIN:
@@ -169,7 +182,8 @@ def ensure_running(cfg, config_path: Path, python: str | None = None) -> bool:
             cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
         return True
-    except OSError:
+    except OSError as exc:
+        _log_failure(cfg, f"拉起托盘进程失败：{type(exc).__name__}: {exc}")
         return False
 
 
@@ -252,7 +266,9 @@ def run_app(cfg, config_path: Path) -> int:
         return 0
     try:
         import pystray
-    except Exception:
+    except Exception as exc:
+        _log_failure(cfg, f"托盘启动失败：无法导入 pystray（{type(exc).__name__}: {exc}）；"
+                          "请在控制台点「一键安装」或运行 安装.bat 补齐依赖")
         return 0
 
     from . import console_launcher
@@ -332,14 +348,15 @@ def run_app(cfg, config_path: Path) -> int:
     )
     try:
         icon = pystray.Icon("product-image-console", build_image(), TITLE, menu)
-    except Exception:
+    except Exception as exc:
+        _log_failure(cfg, f"托盘启动失败：{type(exc).__name__}: {exc}")
         return 0
     threading.Thread(target=_watch_console, args=(icon, stop_event, cfg),
                      name="product-image-tray-watch", daemon=True).start()
     try:
         icon.run()
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_failure(cfg, f"托盘运行异常：{type(exc).__name__}: {exc}")
     finally:
         stop_event.set()
     return 0

@@ -5,7 +5,6 @@
 
 import json
 import subprocess
-import sys
 from pathlib import Path
 from typing import Callable
 
@@ -92,12 +91,10 @@ def _button(label: str, action: str, task_id: str, version: int, style: str,
     }
 
 
-def _card(title: str, template: str, text: str, actions: list[dict], img_key: str | None) -> dict:
-    elements: list[dict] = []
-    if img_key:
-        elements.append({"tag": "img", "img_key": img_key,
-                         "alt": {"tag": "plain_text", "content": "对照图"}})
-    elements.append({"tag": "div", "text": {"tag": "lark_md", "content": text}})
+def _card(title: str, template: str, text: str, actions: list[dict]) -> dict:
+    elements: list[dict] = [
+        {"tag": "div", "text": {"tag": "lark_md", "content": text}},
+    ]
     if actions:
         elements.append({"tag": "action", "actions": actions})
     return {
@@ -108,45 +105,41 @@ def _card(title: str, template: str, text: str, actions: list[dict], img_key: st
 
 
 def build_review_card(product: str, version: int, stats: dict, summary: str,
-                      task_id: str, *, img_key: str | None = None, review_round: int,
-                      review_url: str | None = None,
+                      *, review_url: str | None = None,
                       console_url: str | None = None,
-                      archived: bool = False, callbacks: bool = False) -> dict:
-    """送审卡：逐图审核链接；callbacks=True 时才附带卡片按钮。
+                      archived: bool = False) -> dict:
+    """送审卡：只作通知，逐图审核统一走控制台链接（不附预览图、不挂按钮）。
 
     archived=True 表示成品已自动归档到 03_成图，卡片文案改为「已归档·请复核」。
     """
     lines = [f"原图 {stats.get('orig', '-')} 张 → 精修 {stats.get('refined', '-')} 张"
              f" → 细节图 {stats.get('douyin', '-')} 张"]
-    if stats.get("size"):
+    if stats.get("size") and stats["size"] not in ("已生成", "未提供"):
         lines.append(f"尺码表：{stats['size']}")
     if summary:
         lines.append(summary)
     if archived:
         lines.append("成品已自动归档到 03_成图；请复核，标为不合格的图会移出成图并重做。")
+    else:
+        lines.append("已完成，请审核。")
     if review_url:
         lines.append(f"[逐图审核：选择每张图的最终版本]({review_url})")
         if not archived:
             lines.append("请逐图选择后提交；确认整版合格后再归档。")
     if console_url:
         lines.append(f"[统一控制台：排队、进度与失败原因]({console_url})")
-    if not callbacks:
-        lines.append("审核只走控制台逐图审核页；卡片仅作通知。")
-    actions = [
-        _button("整版合格", "approve", task_id, version, "primary", review_round),
-        _button("不合格", "reject", task_id, version, "danger", review_round),
-    ] if callbacks else []
+    lines.append("审核只走控制台逐图审核页；卡片仅作通知。")
     title = (f"商品图已归档 · 请复核 · {product} · {version_label(version)}" if archived
              else f"商品图待审 · {product} · {version_label(version)}")
-    return _card(title, "blue" if archived else "green", "\n".join(lines),
-                 actions, img_key)
+    return _card(title, "blue" if archived else "green", "\n".join(lines), [])
 
 
 def build_blocked_card(product: str, version: int, failures: list[str], task_id: str,
-                       *, img_key: str | None = None, review_round: int,
+                       *, review_round: int,
                        console_url: str | None = None, callbacks: bool = False) -> dict:
     """待处理卡：自动重跑用尽仍未通过；callbacks=False 时只引导去控制台。"""
-    lines = ["以下图经自动重跑仍未通过验收："] + [f"· {item}" for item in failures]
+    lines = [f"以下图经自动重跑仍未通过验收（共 {len(failures)} 张）："]
+    lines += [f"· {str(item).replace(chr(10), ' ')}" for item in failures]
     if console_url:
         lines.append(f"[统一控制台：继续重跑 / 人工接手 / 暂不处理]({console_url})")
     else:
@@ -157,62 +150,36 @@ def build_blocked_card(product: str, version: int, failures: list[str], task_id:
         _button("暂不处理", "skip", task_id, version, "default", review_round),
     ] if callbacks else []
     return _card(f"商品图待处理 · {product} · {version_label(version)}", "orange",
-                 "\n".join(lines), actions, img_key)
+                 "\n".join(lines), actions)
 
 
-def build_reject_form(product: str, version: int, images: list[str], task_id: str,
-                      *, review_round: int) -> dict:
-    """不合格后的表单卡：勾选需重做的图 + 修改意见，提交动作仍为 reject。"""
-    options = [{"text": {"tag": "plain_text", "content": name}, "value": name}
-               for name in images]
-    form = {
-        "tag": "form",
-        "name": "reject_form",
-        "elements": [
-            {"tag": "multi_select_static", "name": "checker",
-             "placeholder": {"tag": "plain_text", "content": "勾选需重做的图"},
-             "options": options},
-            {"tag": "input", "name": "input", "input_type": "multiline_text",
-             "placeholder": {"tag": "plain_text", "content": "修改意见（可选）"}},
-            {"tag": "button", "name": "submit", "form_action_type": "submit",
-             "type": "primary", "text": {"tag": "plain_text", "content": "提交"},
-             "value": {"task_id": task_id, "version": version, "round": review_round,
-                       "action": "reject"}},
-        ],
-    }
-    return {
-        "config": {"wide_screen_mode": True},
-        "header": {"template": "red",
-                   "title": {"tag": "plain_text",
-                             "content": f"不合格 · {product} · {version_label(version)}"}},
-        "elements": [
-            {"tag": "div", "text": {"tag": "lark_md",
-                                    "content": "选择需重做的图并填写修改意见后提交"}},
-            form,
-        ],
-    }
+def _as_rejected(output: str) -> bool:
+    """lark-cli 拒绝 `--as`：旧版不认识该参数，或受限构建不允许指定身份。"""
+    text = output.lower()
+    return "--as" in text and any(
+        hint in text for hint in ("unknown flag", "not permitted", "not supported"))
 
 
-def upload_image(path: Path, run_fn: SubprocessFn | None = None,
-                 *, lark_cli: str = "lark-cli", identity: str = "") -> str:
-    """上传图片取得 img_key（供卡片内嵌）。lark-cli 拒绝绝对路径，故在文件所在目录执行。"""
-    run = run_fn or _run_in(path.parent)
-    cmd = [lark_cli, "im", "images", "create", *_as_args(identity),
-           "--data", '{"image_type":"message"}', "--file", path.name]
-    code, output = run(cmd)
-    key = _parse_key(output, "image_key") if code == 0 else None
-    if key is None:
-        raise RuntimeError(f"图片上传失败 {path.name}: {output}")
-    return key
+def _send(cmd_fn, run: SubprocessFn, identity: str) -> tuple[str | None, str]:
+    """执行发送；`--as` 被 lark-cli 拒绝时去掉该参数用默认身份重试一次。"""
+    code, output = run(cmd_fn(identity))
+    message_id = _parse_key(output, "message_id") if code == 0 else None
+    if message_id is None and identity and _as_rejected(output):
+        code, output = run(cmd_fn(""))
+        message_id = _parse_key(output, "message_id") if code == 0 else None
+    return message_id, output
 
 
 def send_card(chat_id: str, card: dict, run_fn: SubprocessFn | None = None,
               *, lark_cli: str = "lark-cli", identity: str = "") -> str:
     """发送交互卡片，返回 message_id。"""
-    cmd = [lark_cli, "im", "+messages-send", *_as_args(identity), "--chat-id", chat_id,
-           "--msg-type", "interactive", "--content", json.dumps(card, ensure_ascii=False)]
-    code, output = (run_fn or _run_in(None))(cmd)
-    message_id = _parse_key(output, "message_id") if code == 0 else None
+    content = json.dumps(card, ensure_ascii=False)
+
+    def cmd(as_identity: str) -> list[str]:
+        return [lark_cli, "im", "+messages-send", *_as_args(as_identity),
+                "--chat-id", chat_id, "--msg-type", "interactive", "--content", content]
+
+    message_id, output = _send(cmd, run_fn or _run_in(None), identity)
     if message_id is None:
         raise RuntimeError(f"飞书卡片发送失败: {output}")
     return message_id
@@ -221,27 +188,11 @@ def send_card(chat_id: str, card: dict, run_fn: SubprocessFn | None = None,
 def send_text(chat_id: str, text: str, run_fn: SubprocessFn | None = None,
               *, lark_cli: str = "lark-cli", identity: str = "") -> str:
     """发送文本消息，返回 message_id。"""
-    cmd = [lark_cli, "im", "+messages-send", *_as_args(identity), "--chat-id", chat_id,
-           "--text", text]
-    code, output = (run_fn or _run_in(None))(cmd)
-    message_id = _parse_key(output, "message_id") if code == 0 else None
+    def cmd(as_identity: str) -> list[str]:
+        return [lark_cli, "im", "+messages-send", *_as_args(as_identity),
+                "--chat-id", chat_id, "--text", text]
+
+    message_id, output = _send(cmd, run_fn or _run_in(None), identity)
     if message_id is None:
         raise RuntimeError(f"飞书消息发送失败: {output}")
     return message_id
-
-
-def send_images(chat_id: str, paths: list[Path], run_fn: SubprocessFn | None = None,
-                *, lark_cli: str = "lark-cli", identity: str = "") -> list[str]:
-    """按顺序逐张发送图片消息，返回成功的 message_id 列表；单张失败只记 stderr 并跳过。"""
-    message_ids: list[str] = []
-    for path in paths:
-        run = run_fn or _run_in(path.parent)
-        cmd = [lark_cli, "im", "+messages-send", *_as_args(identity), "--chat-id", chat_id,
-               "--image", path.name]
-        code, output = run(cmd)
-        message_id = _parse_key(output, "message_id") if code == 0 else None
-        if message_id is None:
-            sys.stderr.write(f"飞书图片发送失败 {path.name}: {output}\n")
-            continue
-        message_ids.append(message_id)
-    return message_ids

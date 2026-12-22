@@ -40,11 +40,21 @@ _WASH_BG = (
     "不要渐变、亮斑、光晕、反光、脏点、纹理。去掉衣服绒面、手指、线头、桌面等一切杂物，"
     "标签四周留出均匀留白。"
 )
-_MAIN_GUIDANCE = """## 主图专项要求（最高优先级）
+_STITCH_ZIPPER_RULES = (
+    "- 走线保真：车线/缝线/暗线/明线/压线/绗线/锁边线的位置、走向、针距、粗细、数量与颜色必须与参考图一致；"
+    "暗线、藏线保持隐蔽不外露，不得把暗线改成明线，不得把车线提亮、改成撞色线、加粗、描深"
+    "或新增明线/装饰线，也不得删除、合并或重排原有车线。\n"
+    "- 拉链保真：拉链齿、拉链外侧挡布/门襟布/风琴挡条、拉头、拉片的数量、位置与形状原样保留，"
+    "不得去掉、省略、缩短或合并挡布；拉链头/拉片上的图案、字母、数字、刻纹与压印不得改变，"
+    "不重绘、不磨平、不改字、不替换成素面（仅前文另有明确避让要求的标志除外）。"
+)
+
+_MAIN_GUIDANCE = f"""## 主图专项要求（最高优先级）
 
 - 样式遵循：尽量遵循参考图的原样与整体观感，不凭想象重新设计款式。
 - 可见信息优先：不生成参考图上看不见或不存在的细节，不臆造、不补画结构、纹理、装饰与配件。
 - 结构保真：缝线、绗线、压线、拉链、门襟、口袋、罗纹等结构的位置、走向、粗细、颜色与参考图一致，不加重、不加粗，不新增或删除缝线。
+{_STITCH_ZIPPER_RULES}
 - 版型与比例：版型保持成人款，不画成童装或幼态比例；上衣衣长、袖长、裤长、裙长、外套衣长等长短比例与参考图尽量统一，不擅自拉长或缩短。
 - 轮廓与垂感：衣袖按参考图自然顺直下垂，不要变成弧形、鼓包或向外翘起；衣身保持自然下垂感，不硬撑、不扭曲。遵循原图优先于美化，不得为了左右对称或好看而改变版型、衣袖形状与长短比例。
 - 呈现质量：产品清晰、完整、居中，真实面料质感，不塑料感、不过度平滑；配色高级克制，光影通透自然、不灰不脏不闷。
@@ -104,6 +114,27 @@ _COMPOSITION = {
 
 
 
+_BRAND_AVOID_CROP = """## 品牌标志避让（最高优先级，覆盖前文关于保留纽扣、部件数量与完整参考图的要求）
+
+- 参考图的取景已经移动或放大，避开了带品牌标志的纽扣；被避让部位不得出现任何品牌标志、字母 logo、商标图案或带商标的纽扣，不要补画被裁掉的纽扣、标志、字母或该区域，也不要还原完整参考图。
+- 若被避让的纽扣位置需要纽扣，只使用无任何文字与图案的素面纽扣；不要抠图、涂抹、模糊或变形处理品牌标志。
+- 除被避让的标志外，画面其余部件（包括拉链齿、拉链外侧挡布/门襟布、拉头、拉片及其上的图案、字母、数字、刻纹）必须按参考图原样保留，不省略、不磨平、不改字、不替换成素面；面料纹理、褶皱、缝线与展示部位仍按前文保真要求原样保留。"""
+
+_MULTI_COLOR_MAIN = """## 多色主图一致性（最高优先级，覆盖前文与颜色、构图、褶皱整理相关的通用要求）
+
+- `in/参考图.jpg` 是主推色「{base_color}」成品主图，作为版型、轮廓、构图与细节的唯一基准：成品必须与它在服装版型、衣长/袖长等长短比例、轮廓、袖型与下摆形状、褶皱整理、摆放角度、主体大小与位置、纯白背景上完全一致。
+- `in/颜色参考.jpg` 是「{color}」色原图，只用于确认这件衣服的目标颜色与配色；不要采用它的拍摄角度、摆放方式、褶皱、大小或背景，也不要把它当成第二件衣服画进画面。
+- 只把服装颜色改成「{color}」色（色相、明度、饱和度与颜色参考一致）；版型、结构、缝线、纽扣、口袋、领型等一律不改，不重新设计、不改变姿势与构图。
+- 成品只出现一件衣服：版型与构图以 `in/参考图.jpg` 为准，颜色以 `in/颜色参考.jpg` 为准。"""
+
+_BRAND_AVOID_PROMPT = """## 品牌标志避让（最高优先级，覆盖前文关于保留纽扣、部件数量与完整参考图的要求）
+
+- 参考图中带有品牌标志的纽扣不得出现在成品里：请通过移动或放大构图避开带标志的纽扣，宁可让该纽扣位于画面外，也不要展示或补画品牌标志。
+- 被避让部位不得出现任何品牌标志、字母 logo、商标图案或带商标的纽扣。
+- 不要用抠图、涂抹或模糊处理标志；若被避让的纽扣位置需要纽扣，只保留无文字与图案的素面纽扣。
+- 除被避让的标志外，画面其余部件（包括拉链齿、拉链外侧挡布/门襟布、拉头、拉片及其上的图案、字母、数字、刻纹）必须按参考图原样保留，不省略、不磨平、不改字、不替换成素面；面料纹理、褶皱、缝线与展示部位仍按前文保真要求原样保留。"""
+
+
 def _detail_bg_text(color: str) -> str:
     """细节图背景纯色说明；颜色非法时回落默认 #EFEFEF。"""
     value = str(color or "").strip()
@@ -156,8 +187,15 @@ def _without_wash(template: str) -> str:
 
 def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
                  iron: bool, color: str = "",
-                 detail_bg: str = DEFAULT_DETAIL_BG) -> str:
+                 detail_bg: str = DEFAULT_DETAIL_BG,
+                 brand_avoid: str = "",
+                 color_ref: bool = False, base_color: str = "") -> str:
+    avoid_mode = brand_avoid if (kind == "detail" and
+                                 brand_avoid in ("crop", "prompt")) else ""
     canvas = _CANVAS.get(kind, "")
+    if kind == "detail" and avoid_mode:
+        # 品牌标志避让时不要求保留带标志的纽扣，其余部位仍保留
+        canvas = canvas.replace("、纽扣", "")
     if kind == "wash":
         # 水洗标走专用分支：只做摆正、去反光与干净背景，文字必须原样保留
         return (_wash_template(template)
@@ -201,6 +239,7 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
             "纽扣等）的数量、位置、朝向与遮挡关系，一个部位只出现一次；"
             "不得复制、镜像、拼接或新增部件（例如把一只袖子生成两只）；"
             "不得为了保留多余背景或空白而缩小主体，主体应饱满铺展画面。\n"
+            + _STITCH_ZIPPER_RULES + "\n"
             "- 扩画幅补齐：参考图已裁去多余空白，1:1 在不截断关键展示部位的前提下自然构图；"
             "3:4 竖版扩大的画幅区域，必须用同一件衣物/面料的连续细节补齐"
             "（延续原有织纹走向、褶皱、缝线、罗纹、拉链或纽扣等已有结构），"
@@ -209,6 +248,10 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
             "3:4 独立组织竖版画面，主体居中、完整、饱满，"
             "不得从 1:1 图裁切、截取或简单缩小得到，也不得只输出其中一张。\n"
         )
+        if avoid_mode:
+            fidelity = (fidelity
+                        .replace("拉链、纽扣等", "拉链等")
+                        .replace("拉链或纽扣等已有结构", "拉链等已有结构"))
         background = ("背景、画面边缘和不重要的角落做平整、柔化处理，"
                       "不留杂乱褶皱、阴影、线头与杂物，整体干净整洁。")
         if iron and not has_background:
@@ -246,9 +289,11 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
         if fallback:
             detail_text += fallback + "\n"
     main_text = _MAIN_GUIDANCE if kind == "main" else ""
+    # 多色主图时 in/参考图.jpg 实际是主推色成品，占位符颜色也要写主推色，目标色见后文一致性段
+    color_text = (base_color or color or "主推色") if color_ref else (color or "该颜色")
     rendered = (_without_wash(template)
                 .replace("{{part}}", part)
-                .replace("{{color}}", color or "该颜色")
+                .replace("{{color}}", color_text)
                 .replace("{{output_mode}}", output_mode)
                 .replace("{{canvas}}", canvas)
                 .replace("{{canvas_rule}}", canvas_rule)
@@ -261,6 +306,15 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
                 .replace("{{main}}", main_text))
     if main_text and "{{main}}" not in template:
         rendered = f"{rendered.rstrip()}\n\n{main_text}\n"
+    if kind == "main" and color_ref:
+        rendered = (f"{rendered.rstrip()}\n\n"
+                    + _MULTI_COLOR_MAIN.format(base_color=base_color or "主推色",
+                                               color=color or "目标色")
+                    + "\n")
+    if avoid_mode:
+        override = (_BRAND_AVOID_CROP if avoid_mode == "crop"
+                    else _BRAND_AVOID_PROMPT)
+        rendered = f"{rendered.rstrip()}\n\n{override}\n"
     return rendered
 
 
@@ -280,9 +334,28 @@ def _rotate_reference(img: Image.Image, degrees: float) -> Image.Image:
     return rotated.crop((left, top, left + side, top + side))
 
 
+def _save_reference(source: Path, dest: Path, max_edge: int,
+                    rotate: float = 0.0) -> Path:
+    """把参考图转正、铺白（透明 PNG 不能变黑）并缩到 max_edge 存成 JPEG。"""
+    with imaging.open_upright(Path(source)) as img:
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            canvas = Image.new("RGB", rgba.size, (255, 255, 255))
+            canvas.paste(rgba, (0, 0), rgba)
+            rgb = canvas
+        else:
+            rgb = img.convert("RGB")
+        if rotate:
+            rgb = _rotate_reference(rgb, float(rotate))
+        rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+        rgb.save(dest, "JPEG", quality=95)
+    return dest
+
+
 def _run_seedream(original: Path, work_dir: Path, prompt: str, cfg: DoubaoConfig,
                   run_fn: RunFn, tag: str, max_edge: int = 4000,
-                  rotate: float = 0.0) -> RunResult:
+                  rotate: float = 0.0,
+                  extra_refs: list[tuple[str, Path]] | None = None) -> RunResult:
     """建工作目录、放参考图并调用一次豆包，返回原始结果。"""
     work = Path(work_dir) / "seedream" / tag
     in_dir, out_dir = work / "in", work / "out"
@@ -290,12 +363,9 @@ def _run_seedream(original: Path, work_dir: Path, prompt: str, cfg: DoubaoConfig
         if path.exists():
             shutil.rmtree(path)
         path.mkdir(parents=True)
-    with imaging.open_upright(original) as img:
-        img = img.convert("RGB")
-        if rotate:
-            img = _rotate_reference(img, float(rotate))
-        img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-        img.save(in_dir / "参考图.jpg", "JPEG", quality=95)
+    _save_reference(original, in_dir / "参考图.jpg", max_edge, rotate)
+    for filename, path in extra_refs or []:
+        _save_reference(Path(path), in_dir / Path(filename).name, max_edge)
     result = run_fn(work, prompt, cfg)
     if result.error == "daily_limit":
         raise DailyLimitReached("今天的出图次数已达上限")
@@ -306,13 +376,17 @@ def _run_seedream(original: Path, work_dir: Path, prompt: str, cfg: DoubaoConfig
 
 def generate(original: Path, work_dir: Path, prompt: str, cfg: DoubaoConfig,
              run_fn: RunFn, tag: str, max_edge: int = 4000,
-             rotate: float = 0.0) -> Path:
+             rotate: float = 0.0,
+             color_reference: Path | None = None) -> Path:
     """生成一张成品并返回路径；失败抛 RuntimeError。
 
     rotate 非 0 时先把参考图旋转并裁成方形再交给模型（材质特写校正折痕走向）。
+    color_reference 非空时额外放入 `in/颜色参考.jpg`（多色主图只取目标颜色）。
     """
+    extra = ([("颜色参考.jpg", Path(color_reference))]
+             if color_reference is not None else None)
     result = _run_seedream(original, work_dir, prompt, cfg, run_fn, tag,
-                           max_edge=max_edge, rotate=rotate)
+                           max_edge=max_edge, rotate=rotate, extra_refs=extra)
     # out/ 里可能同时有预览图、蒙版或参考图副本：先排除名字像参考图的，再按体积取最大
     return _pick_product(result.products)
 

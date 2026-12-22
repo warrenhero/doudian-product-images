@@ -15,8 +15,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from pipeline import (audit, classify, feishu, intake, layout, refine, size_chart,
-                      staging, verify, visual_verify)
+from pipeline import (audit, brands, classify, feishu, imaging, intake, layout,
+                      refine, size_chart, staging, verify, visual_verify)
 from pipeline import prompts as prompt_store
 from pipeline.config import Config
 from pipeline.doubao import (DailyLimit, DailyLimitReached, _default_exec, command,
@@ -96,8 +96,6 @@ class Deps:
     archive_fn(staging_dir, product_dir, backup_dir, category) -> 任意（归档由它完成，不写 .status）
     notify_fn(card) -> message_id（发送卡片）
     run_doubao: 豆包执行函数，真实实现把它交给 refine/select 作为 run_fn；编排器本身不调用
-    upload_fn(path) -> img_key
-    send_images_fn(paths) -> 成功发送的 message_id 列表
     send_text_fn(text) -> message_id
     """
 
@@ -109,14 +107,14 @@ class Deps:
     archive_fn: Callable[[Path, Path, Path, str | None], object]
     notify_fn: Callable[[dict], str]
     run_doubao: Callable[..., object]
-    upload_fn: Callable[[Path], str]
-    send_images_fn: Callable[[list[Path]], list[str]]
     send_text_fn: Callable[[str], str]
     archive_selected_fn: Callable[..., object] | None = None
     archive_finals_fn: Callable[..., object] | None = None
     size_fn: Callable[[Path, Selection, Path], list[Path]] | None = None
     visual_verify_fn: Callable[..., dict[str, str]] | None = None
     """visual_verify_fn(product_dir, selection, refined, work_dir, version) -> {原图文件: 问题描述}"""
+    brand_fn: Callable[..., dict[str, brands.BrandHit]] | None = None
+    """brand_fn(product_dir, selection, version) -> {细节原图文件名: 品牌命中}；未命中为空"""
 
 
 def build_deps(cfg: Config, rules_root: Path | None = None,
@@ -178,6 +176,7 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
             shutil.copy2(thumb, work / "in" / thumb.name)
 
         inputs = [source / item["file"] for item in report.images]
+        image_paths = {item["file"]: Path(item["thumb"]) for item in report.images}
         feedback = ""
         selection: Selection | None = None
         for attempt in range(1, 3):  # 校验失败重试 1 次，仍失败即报错（不猜）
@@ -202,8 +201,10 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
                 continue
             classify.canonicalize_selection(selection, inputs)
             rule = select_rules.get(selection.category) or {"details": [4, 7]}
-            errors = classify.validate_classification(selection, inputs, rule)
+            errors = classify.validate_classification(
+                selection, inputs, rule, image_paths=image_paths)
             if not errors:
+                feedback = ""
                 break
             feedback = "；".join(errors)
             audit.append(product_dir, batch, product_dir.name, "classify_attempt", {
@@ -233,10 +234,91 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
         })
         return selection
 
+    def brand_fn(product_dir: Path, selection: Selection,
+                 version: int) -> dict[str, brands.BrandHit]:
+        """品牌识别：把细节图与商标参考图交给豆包，只返回命中品牌的细节图。
+
+        没有细节图或品牌库为空时直接返回 {}，不消耗豆包额度；输出无法解析时重试一次，
+        仍失败抛 RuntimeError（宁可失败也不静默漏检而展示品牌标志）。
+        """
+        names = list(selection.details or [])
+        if not names:
+            return {}
+        library = brands.load_library(brands.brands_dir_of(cfg))
+        if not library:
+            return {}
+        source = input_root(product_dir, cfg.input_dir)
+        work = _fresh_dir(Path(cfg.staging_root) / "_brands"
+                          / product_key(product_dir) / f"v{version}")
+        in_dir = work / "in"
+        in_dir.mkdir(parents=True, exist_ok=True)
+        images: list[tuple[str, str]] = []
+        for index, name in enumerate(names, start=1):
+            src = source / Path(name).name
+            if not src.is_file():
+                continue
+            rel = f"in/detail-{index:02d}.jpg"
+            try:
+                with imaging.open_upright(src) as img:
+                    rgb = img.convert("RGB")
+                    rgb.thumbnail((1000, 1000))
+                    rgb.save(work / rel, "JPEG", quality=90)
+            except (OSError, ValueError):
+                continue
+            images.append((str(name), rel))
+        if not images:
+            return {}
+        refs: dict[str, str] = {}
+        for brand in library:
+            if brand.image_path is None or not brand.image_path.is_file():
+                continue
+            rel = f"in/brand-{brand.id}.jpg"
+            try:
+                with imaging.open_upright(brand.image_path) as img:
+                    rgb = img.convert("RGB")
+                    rgb.thumbnail((800, 800))
+                    rgb.save(work / rel, "JPEG", quality=92)
+            except (OSError, ValueError):
+                continue
+            refs[brand.id] = rel
+        base_prompt = brands.build_prompt(
+            prompt_store.read(prompts_root, "brand_check.md"),
+            library, images, refs)
+        expected = [name for name, _ in images]
+        feedback = ""
+        hits: dict[str, brands.BrandHit] | None = None
+        for attempt in range(1, 3):
+            prompt = base_prompt
+            if feedback:
+                prompt += (f"\n\n## 上次输出无法解析\n{feedback}\n"
+                           "请只输出要求的 JSON 对象，不要附加解释。\n")
+            code, output = _exec_doubao(
+                command(work, cfg.doubao), work, cfg.doubao.timeout_seconds,
+                remind_occupied, stdin_text=prompt, limit=limit)
+            (work / f"brand-attempt-{attempt}.txt").write_text(
+                output or "", encoding="utf-8")
+            if code != 0:
+                raise RuntimeError(f"品牌识别调用失败（code={code}）")
+            if is_quota_exhausted(output):
+                raise RuntimeError("豆包额度用尽，品牌识别无法完成")
+            parsed = brands.parse_results(output, expected, library)
+            if parsed is not None:
+                hits = parsed
+                break
+            feedback = "输出不是包含 results 数组的 JSON"
+        if hits is None:
+            raise RuntimeError("品牌识别结果无法解析，请稍后重试或检查提示词模板")
+        audit.append(product_dir, batch_of(version), product_dir.name, "brand_check", {
+            "checked": expected,
+            "matched": {name: hit.as_dict() for name, hit in hits.items()},
+        })
+        return hits
+
     def refine_fn(product_dir: Path, selection: Selection, version: int, *,
                   feedback: str | None = None, only: list[str] | None = None,
                   progress: Callable[[int, int, str], None] | None = None,
-                  reuse: bool = False) -> RefineResult:
+                  reuse: bool = False,
+                  brand_avoid: dict[str, brands.BrandHit] | None = None) -> RefineResult:
         work = _fresh_dir(Path(cfg.staging_root) / "_work" / product_key(product_dir) / f"v{version}")
         if only is not None or reuse:
             # 部分重跑或续跑：把本版本已有成品带入工作目录，refine 只重做缺失/指定的图，
@@ -267,7 +349,8 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
                                      progress=progress, reuse=reuse,
                                      detail_bg=getattr(
                                          getattr(cfg, "detail", None),
-                                         "background", "#EFEFEF"))
+                                         "background", "#EFEFEF"),
+                                     brand_avoid=brand_avoid)
 
     def size_fn(product_dir: Path, selection: Selection, out_dir: Path) -> list[Path]:
         """识别手写尺码表并按模板渲染；没有 model_size 原图时直接返回空。"""
@@ -312,11 +395,11 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
         if not bool((cfg.verify or {}).get("visual_check", True)):
             return {}
         source = input_root(product_dir, cfg.input_dir)
-        entries: list[tuple[str, str, Path, Path, Path | None]] = []
+        entries: list[tuple[str, str, Path, Path, Path | None, bool]] = []
         seen: set[str] = set()
 
         def add(name: str, kind: str, original: Path, generated: Path,
-                reference: Path | None = None) -> None:
+                reference: Path | None = None, brand_avoid: bool = False) -> None:
             key = Path(name).name
             if key in seen or not original.is_file() or not Path(generated).is_file():
                 return
@@ -324,7 +407,7 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
             if ref is not None and not ref.is_file():
                 ref = None
             seen.add(key)
-            entries.append((key, kind, original, Path(generated), ref))
+            entries.append((key, kind, original, Path(generated), ref, brand_avoid))
 
         if refined.assets:
             detail_1x1 = {
@@ -332,16 +415,32 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
                 for asset in refined.assets
                 if asset.kind == "detail" and asset.original
             }
+            color_names = [c.name for c in selection.colors] if selection.colors else []
+            primary = selection.primary_color or (color_names[0] if color_names else "")
+            if primary not in color_names:
+                primary = color_names[0] if color_names else ""
+            multi = bool(selection.multi_color and len(color_names) > 1)
+            primary_mains = {
+                asset.variant: asset.path for asset in refined.assets
+                if asset.kind == "main" and asset.color == primary
+            }
             for asset in refined.assets:
+                avoid = bool(getattr(asset, "brand_avoid", False))
                 if asset.kind == "main" and asset.original:
-                    add(asset.original, "主图", source / asset.original, asset.path)
+                    ref = None
+                    if multi and asset.color and asset.color != primary:
+                        ref = primary_mains.get(asset.variant)
+                    add(asset.original, "主图", source / asset.original, asset.path,
+                        reference=ref)
                 elif asset.kind == "detail" and asset.original:
-                    add(asset.original, "细节图", source / asset.original, asset.path)
+                    add(asset.original, "细节图", source / asset.original, asset.path,
+                        brand_avoid=avoid)
                 elif asset.kind == "detail3x4" and asset.original:
                     base = Path(asset.original).name
                     add(f"{base}{visual_verify.SUFFIX_3X4}", "细节图3:4",
                         source / asset.original, asset.path,
-                        reference=detail_1x1.get((asset.variant, base)))
+                        reference=detail_1x1.get((asset.variant, base)),
+                        brand_avoid=avoid)
         else:
             if refined.main_png is not None and selection.main:
                 add(selection.main, "主图", source / Path(selection.main).name,
@@ -356,13 +455,16 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
         work = _fresh_dir(Path(work_dir))
         (work / "in").mkdir(parents=True, exist_ok=True)
         pair_defs = []
-        for index, (file, kind, original, generated, reference) in enumerate(entries, start=1):
+        for index, (file, kind, original, generated, reference, avoid) in enumerate(
+                entries, start=1):
             orig_rel, gen_rel, ref_rel = visual_verify.prepare_pair(
                 original, generated, work / "in", index, reference=reference)
             item = {"file": file, "kind": kind,
                     "original": orig_rel, "generated": gen_rel}
             if ref_rel:
                 item["reference"] = ref_rel
+            if avoid:
+                item["brand_avoid"] = True
             pair_defs.append(item)
         batch = batch_of(version)
         try:
@@ -411,17 +513,12 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
     def notify_fn(card: dict) -> str:
         return feishu.send_card(chat_id, card, lark_cli=lark_cli, identity=identity)
 
-    def upload_fn(path: Path) -> str:
-        return feishu.upload_image(path, lark_cli=lark_cli, identity=identity)
-
-    def send_images_fn(paths: list[Path]) -> list[str]:
-        return feishu.send_images(chat_id, paths, lark_cli=lark_cli, identity=identity)
-
     def send_text_fn(text: str) -> str:
         return feishu.send_text(chat_id, text, lark_cli=lark_cli, identity=identity)
 
     return Deps(
         select_fn=select_fn,
+        brand_fn=brand_fn,
         refine_fn=refine_fn,
         verify_main_fn=verify_main_fn,
         verify_detail_fn=verify_detail_fn,
@@ -433,7 +530,5 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
         size_fn=size_fn,
         notify_fn=notify_fn,
         run_doubao=limited,
-        upload_fn=upload_fn,
-        send_images_fn=send_images_fn,
         send_text_fn=send_text_fn,
     )

@@ -60,7 +60,6 @@ def _build(tmp_path: Path, *, auto_archive: bool = True, review_enabled: bool = 
     )
     cards: list[dict] = []
     texts: list[str] = []
-    uploaded: list[Path] = []
 
     def archive_finals(staging_dir, product_dir, backup_dir, selection, selected):
         return staging.archive_finals(staging_dir, product_dir, backup_dir,
@@ -68,11 +67,9 @@ def _build(tmp_path: Path, *, auto_archive: bool = True, review_enabled: bool = 
 
     deps = SimpleNamespace(
         archive_finals_fn=archive_finals,
-        upload_fn=lambda path: uploaded.append(path) or "img_key",
         notify_fn=lambda card: cards.append(card) or "msg_1",
         send_text_fn=lambda text: texts.append(text) or "ok",
         cards=cards,
-        uploaded=uploaded,
     )
     orch = Orchestrator(cfg, store, deps, rules_fp="x", clock=lambda: 1000.0)
     return orch, store, product, vdir, texts
@@ -96,7 +93,12 @@ def test_review_auto_archives_before_card(tmp_path):
     assert report["status"] == "archived"
     kinds = [e.kind for e in store.list_events("t1")]
     assert "auto_archived" in kinds
-    assert texts and "请复核" in texts[0]
+    assert len(orch.deps.cards) == 1
+    assert orch.deps.cards[0]["header"]["title"]["content"] == \
+        "商品图已归档 · 请复核 · p1 · 0.1.0"
+    body = orch.deps.cards[0]["elements"][0]["text"]["content"]
+    assert "请复核" in body and "已自动归档到 03_成图" in body
+    assert not texts
 
 
 def test_auto_archive_failure_keeps_review(tmp_path):
@@ -112,11 +114,16 @@ def test_auto_archive_failure_keeps_review(tmp_path):
     assert not (product / ".status").exists()
     kinds = [e.kind for e in store.list_events("t1")]
     assert "auto_archive_failed" in kinds
-    assert texts and "请审核" in texts[0]
+    assert len(orch.deps.cards) == 1
+    assert orch.deps.cards[0]["header"]["title"]["content"] == "商品图待审 · p1 · 0.1.0"
+    body = orch.deps.cards[0]["elements"][0]["text"]["content"]
+    assert "已完成，请审核" in body
+    assert "已自动归档" not in body
+    assert not texts
 
 
-def test_review_notice_is_plain_text_with_link(tmp_path):
-    """审核通知只发一条纯文本：款名 + 状态 + 内网审核链接，不带图、不带卡片。"""
+def test_review_notice_is_card_with_link(tmp_path):
+    """审核通知发一张卡片：款名 + 状态 + 内网审核链接，不带图、不带按钮。"""
     orch, store, product, vdir, texts = _build(
         tmp_path, review_enabled=True, review_base_url="http://192.168.1.9:8765")
     selection = _selection()
@@ -125,13 +132,36 @@ def test_review_notice_is_plain_text_with_link(tmp_path):
 
     orch._review(store.get_task("t1"), selection, [], vdir, 1000.0)
 
-    assert len(texts) == 1
-    assert "p1" in texts[0]
-    assert "http://192.168.1.9:8765/r/" in texts[0]
-    # 不再上传预览图、不再发卡片
-    assert orch.deps.uploaded == []
-    assert orch.deps.cards == []
+    assert len(orch.deps.cards) == 1
+    card = orch.deps.cards[0]
+    body = card["elements"][0]["text"]["content"]
+    assert "p1" in card["header"]["title"]["content"]
+    assert "http://192.168.1.9:8765/r/" in body
+    assert all(element["tag"] != "action" for element in card["elements"])
+    assert not texts
     assert not [e for e in store.list_events("t1") if e.kind == "notify_failed"]
+
+
+def test_review_notify_failure_still_moves_to_review(tmp_path):
+    """送审卡片发送失败不能把已完成的款置为 failed，仍进入待审核并记 notify_failed。"""
+    orch, store, product, vdir, _texts = _build(tmp_path, auto_archive=False)
+
+    def notify(card):
+        raise RuntimeError("飞书卡片发送失败: 验证错误")
+
+    orch.deps.notify_fn = notify
+    selection = _selection()
+    store.append_event("t1", "selected", json.dumps(
+        {"version": 1, "selection": selection.__dict__}), 1.0)
+
+    orch._review(store.get_task("t1"), selection, [], vdir, 1000.0)
+
+    assert store.get_task("t1").status == state.AWAITING_REVIEW
+    events = store.list_events("t1")
+    kinds = [e.kind for e in events]
+    assert "notify_failed" in kinds
+    assert kinds[-1] == "reviewed"
+    assert json.loads(events[-1].payload)["message_id"] == ""
 
 
 def test_review_notice_warns_when_size_chart_uncertain(tmp_path):
@@ -148,7 +178,8 @@ def test_review_notice_warns_when_size_chart_uncertain(tmp_path):
     orch._review(store.get_task("t1"), selection, [], vdir, 1000.0,
                  size_outputs=[size_dir / "尺码图_方图.jpg"])
 
-    assert "尺码表：" in texts[0] and "列数对不上" in texts[0]
+    body = orch.deps.cards[0]["elements"][0]["text"]["content"]
+    assert "尺码表：" in body and "列数对不上" in body
 
 
 def test_reject_items_moves_archived_finals_and_requeues(tmp_path):

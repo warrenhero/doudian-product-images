@@ -7,6 +7,7 @@ import importlib.util
 import json
 import re
 import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +17,15 @@ from .proc import find_cli
 from pipeline.proc import no_window
 
 REQUIRED_MODULES = ("PIL", "numpy", "cv2", "yaml")
-MODULE_LABELS = {"PIL": "Pillow", "numpy": "numpy", "cv2": "opencv", "yaml": "PyYAML"}
+MODULE_LABELS = {"PIL": "Pillow", "numpy": "numpy", "cv2": "opencv", "yaml": "PyYAML",
+                 "pystray": "托盘 pystray"}
+
+
+def required_modules(platform: str | None = None) -> tuple[str, ...]:
+    """运行依赖；Windows 额外包含托盘库 pystray，缺它托盘图标不会显示。"""
+    if (platform or sys.platform) == "win32":
+        return REQUIRED_MODULES + ("pystray",)
+    return REQUIRED_MODULES
 
 
 def _has_module(name: str) -> bool:
@@ -130,7 +139,7 @@ def check(cfg, *, now: float | None = None, service_status: dict | None = None) 
     present: list[str] = []
     missing: list[str] = []
     modules: list[dict] = []
-    for name in REQUIRED_MODULES:
+    for name in required_modules():
         label = MODULE_LABELS.get(name, name)
         ok = _has_module(name)
         modules.append({"name": label, "ok": ok})

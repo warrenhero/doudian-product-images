@@ -127,3 +127,39 @@ def test_generate_without_rotate_keeps_original_orientation(tmp_path):
 
     assert seen["size"] == (800, 600)
     assert abs(seen["left_y"] - seen["right_y"]) < 5
+
+
+def test_generate_with_color_reference_writes_shape_and_color_refs(tmp_path):
+    """多色主图：参考图.jpg 来自主推色成品（透明底铺白），颜色参考.jpg 来自目标色原图。"""
+    base = Image.new("RGBA", (120, 120), (0, 0, 0, 0))
+    ImageDraw.Draw(base).rectangle((30, 20, 90, 100), fill=(200, 30, 30, 255))
+    base.save(tmp_path / "base.png")
+    color_src = Image.new("RGB", (100, 80), (30, 60, 200))
+    color_src.save(tmp_path / "blue.jpg")
+
+    seen: dict[str, object] = {}
+
+    def run_fn(work, _prompt, _cfg):
+        in_dir = Path(work) / "in"
+        with Image.open(in_dir / "参考图.jpg") as shape:
+            seen["shape_corner"] = shape.convert("RGB").getpixel((2, 2))
+            seen["shape_center"] = shape.convert("RGB").getpixel((60, 60))
+        with Image.open(in_dir / "颜色参考.jpg") as color:
+            seen["color"] = color.convert("RGB").getpixel((10, 10))
+        out = Path(work) / "out"
+        out.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (800, 800), (210, 215, 220)).save(out / "result.jpg")
+        return RunResult(ok=True, products=sorted(out.iterdir()),
+                         error=None, elapsed_s=0.0, attempts=1)
+
+    product = seedream.generate(
+        tmp_path / "base.png", tmp_path / "work", "prompt", SimpleNamespace(),
+        run_fn, "main-blue-iron", color_reference=tmp_path / "blue.jpg")
+
+    assert product.name == "result.jpg"
+    corner = seen["shape_corner"]
+    center = seen["shape_center"]
+    assert corner[0] > 240 and corner[1] > 240 and corner[2] > 240
+    assert center[0] > 180 and center[2] < 80
+    color = tuple(seen["color"])
+    assert all(abs(a - b) <= 4 for a, b in zip(color, (30, 60, 200)))

@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "id": "annandelman",
+      "name": "annandelman",
+      "aliases": ["Ann Andelman", "ann andelman", "ANN ANDELMAN"],
+      "image": "annandelman.png",
+      "builtin": true
+    },
+    {
+      "id": "miumiu",
+      "name": "MIUMIU",
+      "aliases": ["Miu Miu", "miumiu", "缪缪"],
+      "image": "miumiu.png",
+      "builtin": true
+    },
+    {
+      "id": "prada",
+      "name": "PRADA",
+      "aliases": ["Prada", "普拉达"],
+      "image": "prada.png",
+      "builtin": true
+    },
+    {
+      "id": "ysl",
+      "name": "YSL",
+      "aliases": ["Saint Laurent", "Yves Saint Laurent", "圣罗兰"],
+      "image": "ysl.png",
+      "builtin": true
+    },
+    {
+      "id": "alexanderwang",
+      "name": "alexanderwang",
+      "aliases": ["Alexander Wang", "Alexandewang", "亚历山大·王"],
+      "image": "alexanderwang.png",
+      "builtin": true
+    },
+    {
+      "id": "celine",
+      "name": "celine",
+      "aliases": ["Celine", "Céline", "赛琳"],
+      "image": "celine.png",
+      "builtin": true
+    },
+    {
+      "id": "alo",
+      "name": "alo",
+      "aliases": ["Alo Yoga", "Alo"],
+      "image": "alo.png",
+      "builtin": true
+    },
+    {
+      "id": "dior",
+      "name": "dior",
+      "aliases": ["Dior", "迪奥"],
+      "image": "dior.png",
+      "builtin": true
+    },
+    {
+      "id": "chanel",
+      "name": "香奈儿",
+      "aliases": ["CHANEL", "Chanel", "香奈儿"],
+      "image": "chanel.png",
+      "builtin": true
+    }
+  ]
+}

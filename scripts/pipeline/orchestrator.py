@@ -23,9 +23,8 @@ from pipeline import prompts as prompt_store
 from pipeline.callbacks import CardAction, available, handle_action
 from pipeline.config import Config
 from pipeline.doubao import DailyLimitReached
-from pipeline.feishu import build_blocked_card, build_reject_form
+from pipeline.feishu import build_blocked_card, build_review_card
 from pipeline.refine import RefineResult, variant_label
-from pipeline.review_dashboard import UNLABELED_REASON
 from pipeline.rules import load_rule, rules_fingerprint
 from pipeline.select import Selection, parse_selection, render_prompt
 from pipeline.settle import has_ready_flag, input_root
@@ -695,6 +694,23 @@ class Orchestrator:
                       else "颜色数超过 4" if selection.multi_color else selection.category)
             self._text_safe(f"{task.product} {version_label(version)} 需人工处理（{reason}）")
             return
+        brand_avoid: dict = {}
+        brand_check = getattr(self.deps, "brand_fn", None)
+        if brand_check is not None:
+            detected = brand_check(product_dir, selection, version) or {}
+            brand_avoid = {str(name): hit for name, hit in detected.items()}
+            if brand_avoid:
+                payload = {
+                    name: (hit.as_dict() if hasattr(hit, "as_dict") else hit)
+                    for name, hit in brand_avoid.items()
+                }
+                self._event(tid, "brand_detected", now, {
+                    "version": version, "brands": payload})
+                audit.append(product_dir, batch_of(version), task.product, "brand_check", {
+                    "matched": payload,
+                })
+                self._log(f"{task.product} 细节图识别到品牌标志："
+                          f"{', '.join(payload)}")
         self._move(tid, state.REFINING, now)
         flush(stage=state.REFINING)
 
@@ -708,8 +724,11 @@ class Orchestrator:
         elif names is not None:
             self._delete_refined_products(vdir, selection, names)
 
-        result = self.deps.refine_fn(product_dir, selection, version, feedback=feedback,
-                                     only=names, progress=refine_progress, reuse=resume)
+        refine_kwargs = {"feedback": feedback, "only": names,
+                         "progress": refine_progress, "reuse": resume}
+        if brand_avoid:
+            refine_kwargs["brand_avoid"] = brand_avoid
+        result = self.deps.refine_fn(product_dir, selection, version, **refine_kwargs)
         refined, issues = self._stage_refined(result, vdir, selection)
         audit.append(product_dir, batch_of(version), task.product, "refine", {
             "outputs": _refined_names(refined),
@@ -855,6 +874,7 @@ class Orchestrator:
                     patterns.append(f"规格图-{color}-*.jpg")
                     if color == primary:
                         patterns.append("白底图-*.png")
+                    if selection.multi_color and len(groups) > 1:
                         patterns.append("主图-组合-*.png")
                 else:
                     patterns += ["主图-*.png", "白底图-*.png", "规格图-*.jpg"]
@@ -946,10 +966,18 @@ class Orchestrator:
                                               "blocked", now))
         review_round = self._next_round(tid)
         self._write_round(tid, review_round)  # 发卡前落盘：轮次一旦用于发卡即不复用
-        self._call(self.deps.notify_fn, build_blocked_card(
-            task.product, version, failures, tid,
-            review_round=review_round, console_url=self._console_url(),
-            callbacks=False))  # 卡片回调不可用，不挂按钮
+        try:
+            self._call(self.deps.notify_fn, build_blocked_card(
+                task.product, version, failures, tid,
+                review_round=review_round, console_url=self._console_url(),
+                callbacks=self._feishu_callbacks()))
+        except Exception as exc:
+            # 飞书发送失败只记事件，不能把已跑完三轮的款误置为 failed
+            self._event(tid, "notify_failed", now, {
+                "version": version, "round": review_round,
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+            self._log(f"待处理通知失败 {tid}: {exc!r}")
         self._move(tid, state.AWAITING_REVIEW, now)
         # 必须是本轮最后一条事件：测试与排障以此判断已进入待处理
         self._event(tid, "blocked", now, {"version": version, "failures": failures, "issues": issues})
@@ -1045,29 +1073,25 @@ class Orchestrator:
                 })
 
         try:
-            # 只发通知文本 + 审核链接：不再传预览图，也没有卡片按钮（卡片回调不可用）
-            lines = [f"{task.product} · {version_label(version)} "
-                     + ("已完成并归档，请复核" if archived else "已完成，请审核")]
-            # 尺码表识别有警告/失败时补一行；正常「已生成」或本就没有尺码表时不打扰
-            if stats["size"] not in ("", "已生成", "未提供"):
-                lines.append(f"尺码表：{stats['size']}")
-            if review_url:
-                lines.append(f"逐图审核表：{review_url}")
-            message_id = self._call(self.deps.send_text_fn, "\n".join(lines))
+            card = build_review_card(
+                task.product, version, stats, summarize(verdicts),
+                review_url=review_url, console_url=self._console_url(),
+                archived=archived)
+            message_id = self._call(self.deps.notify_fn, card)
         except Exception as exc:
+            # 飞书发送失败只记事件，不能把已生成完的款误置为 failed；审核仍可从控制台进入
             self._event(tid, "notify_failed", now, {
                 "version": version, "round": review_round,
                 "error": f"{type(exc).__name__}: {exc}",
             })
-            if archived:
-                self._log(f"送审通知失败（成品已归档）{tid}: {exc!r}")
-                return
-            raise
+            self._log(f"送审通知失败{'（成品已归档）' if archived else ''}{tid}: {exc!r}")
+            message_id = ""
 
-        audit.append(product_dir, batch_of(version), task.product, "review", {
-            "message_id": message_id, "round": review_round,
-            "stats": stats,
-        })
+        if message_id:
+            audit.append(product_dir, batch_of(version), task.product, "review", {
+                "message_id": message_id, "round": review_round,
+                "stats": stats,
+            })
         if not archived:
             self._move(tid, state.AWAITING_REVIEW, now)
         self._event(tid, "reviewed", now, {"version": version,
@@ -1191,9 +1215,7 @@ class Orchestrator:
         return {
             "approve": self._on_approve,
             "approve_selected": self._on_approve_selected,
-            "reject": self._on_reject,
             "reject_items": self._on_reject_items,
-            "reject_open": self._on_reject_open,
             "retry": self._on_retry,
             "manual": self._on_manual,
             "skip": self._on_skip,
@@ -1321,55 +1343,6 @@ class Orchestrator:
             return
         self._text_safe(f"已提交重做：{task.product} {version_label(action.version)}，"
                         f"{len(issues)} 张（已由 {self._who(action)} 处理）")
-
-    def _on_reject(self, action: CardAction) -> None:
-        try:
-            task = self._pending_task(action)
-            if task is None:
-                return
-            now = self._now()
-            form = action.form_value or {}
-            selection = self._load_selection(action.task_id, action.version)
-            keys = list(staging.final_targets_by_key(selection, self.cfg.variants))
-            moved = self._move_rejected_finals(task, selection, keys, action.review_round)
-            if moved:
-                self._event(action.task_id, "rejected_files_moved", now, {
-                    "version": action.version,
-                    "round": action.review_round,
-                    "files": moved,
-                    "all": True,
-                })
-            self._preserve_rejected(task, self._version_dir(Path(task.dir), action.version), "final")
-            # 先建新版本再迁移：new_version 失败时状态保持原值
-            new_version = self.store.new_version(action.task_id, task.fingerprint, "")
-            self._move(action.task_id, state.QUEUED, now)
-            self._event(action.task_id, "rejected", now, {
-                "version": action.version,
-                "new_version": new_version,
-                "checker": form.get("checker", []),
-                "input": form.get("input", ""),
-                "category": prompt_store.canonical(selection.category),
-                # 飞书一键打回没有逐图原因：记未标注，统计常用原因时跳过
-                "issues": [{"file": key, "reason": UNLABELED_REASON} for key in keys],
-                "immediate": True,
-            })
-        except Exception as exc:
-            self._handler_failed(action, exc)
-            return
-        self._text_safe(f"已打回：{task.product} {version_label(action.version)} 进入 "
-                        f"{version_label(new_version)} 重跑（已由 {self._who(action)} 处理）")
-
-    def _on_reject_open(self, action: CardAction) -> None:
-        try:
-            task = self._pending_task(action)
-            if task is None:
-                return
-            images = self._review_images(action.task_id, action.version)
-            self._call(self.deps.notify_fn, build_reject_form(task.product, action.version, images,
-                                                              action.task_id,
-                                                              review_round=action.review_round))
-        except Exception as exc:
-            self._handler_failed(action, exc)
 
     def _on_retry(self, action: CardAction) -> None:
         """待处理卡【继续重跑】：回到 queued，重试次数清零，只重跑未通过的图。"""
@@ -1656,12 +1629,6 @@ class Orchestrator:
                 continue
             return list(payload.get("issues") or [])
         return []
-
-    def _review_images(self, tid: str, version: int) -> list[str]:
-        for payload in reversed(self._events(tid, "reviewed")):
-            if payload["version"] == version:
-                return list(payload["images"])
-        raise RuntimeError("找不到本版审核图片列表")
 
     def _queue_state(self) -> str:
         """队列当前状态：paused / resumed / ""（从未暂停过）。"""

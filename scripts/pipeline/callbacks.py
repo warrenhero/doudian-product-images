@@ -64,8 +64,6 @@ def parse_action(event: dict) -> CardAction | None:
 
     两种形状都认：飞书原始事件（event.action.value 嵌套）和 lark-cli event consume
     的扁平解码输出（action_value / form_value 是 JSON 字符串）。
-    无 form_value 的 reject 是送审卡的【不合格】按钮，记为 reject_open（只打开表单，不决策）；
-    带 form_value 的 reject 是表单【提交】，为正常决策。
     operator 与 event_time 非法或缺失时不报错：operator 取 ""，ts 取 0.0。
     """
     if not isinstance(event, dict):
@@ -127,23 +125,15 @@ def _build(value, form_value, operator: str, ts: float) -> CardAction | None:
         return None
     if not isinstance(operator, str):
         operator = ""
-    if action == "reject" and form_value is None:
-        action = "reject_open"
     return CardAction(task_id, version, action, operator, ts, form_value, review_round)
 
 
 def handle_action(action: CardAction, store: Store,
                   handlers: dict[str, Callable[[CardAction], None]]) -> str:
-    """执行动作：过期轮次返回 stale；reject_open 只回调不决策；其余先经 put_decision 占位，仅首次点击调用 handler。"""
+    """执行动作：过期轮次返回 stale；其余先经 put_decision 占位，仅首次点击调用 handler。"""
     task = store.get_task(action.task_id)
     if task is not None and task.review_round != action.review_round:
         return "stale"
-    if action.action == "reject_open":
-        handler = handlers.get("reject_open")
-        if handler is None:
-            return "ignored"
-        handler(action)
-        return "form_opened"
     handler = handlers.get(action.action)
     if handler is None:
         return "ignored"

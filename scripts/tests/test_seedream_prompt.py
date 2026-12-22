@@ -263,3 +263,37 @@ def test_material_detail_job_rotates_reference_and_scopes_fold_prompt(tmp_path, 
     assert "参考图已预先旋转" in material_prompt
     assert background_rotate == 0.0
     assert "斜对角 45 度" not in background_prompt
+
+
+def test_multicolor_main_prompt_uses_primary_as_shape_baseline():
+    template = PROMPT.read_text(encoding="utf-8")
+    normal = build_prompt(template, part="主图", kind="main", has_background=True,
+                           iron=True, color="蓝色")
+    assert "多色主图一致性" not in normal
+
+    prompt = build_prompt(template, part="主图", kind="main", has_background=True,
+                          iron=True, color="蓝色", color_ref=True, base_color="红色")
+    assert "{{" not in prompt
+    assert "多色主图一致性" in prompt
+    assert "in/参考图.jpg" in prompt and "in/颜色参考.jpg" in prompt
+    assert "红色" in prompt and "蓝色" in prompt
+    assert "只把" in prompt or "只将" in prompt
+    assert "版型" in prompt and "颜色" in prompt
+
+
+def test_main_and_detail_prompts_preserve_stitching_color_and_zipper_details():
+    """成品不得把暗线改成明线、去掉拉链外侧挡布或改变拉链头/拉片上的图案。"""
+    for kind, part in (("main", "主图"), ("detail", "细节图")):
+        for iron in (True, False):
+            prompt = _build(kind, part, iron=iron)
+            for text in ("走线保真", "不得把暗线改成明线", "不得把车线提亮",
+                         "拉链保真", "拉链外侧挡布", "拉链头/拉片上的图案",
+                         "字母、数字、刻纹", "不替换成素面"):
+                assert text in prompt, (kind, iron, text)
+
+
+def test_main_and_detail_prompts_do_not_require_preserving_ykk_lettering():
+    """不再有 YKK/拉链字母专门保留规则，拉链头图案按统一保真要求原样保留。"""
+    for kind, part in (("main", "主图"), ("detail", "细节图")):
+        prompt = _build(kind, part)
+        assert "YKK" not in prompt and "ykk" not in prompt

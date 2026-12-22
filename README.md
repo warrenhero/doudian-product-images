@@ -9,7 +9,7 @@
 
 设计文档：`docs/superpowers/specs/2026-12-01-商品图自动处理链路-design.md`
 
-日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.8.md`。
+日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.9.md`。
 
 ## 目录约定（单品）
 
@@ -45,35 +45,46 @@
 
 1. `intake`：图片生成 1280 长边缩略图；psd/pdf 等记入 skipped，原件不动。
 2. `classify`：缩略图交给豆包做一次视觉调用，输出每张图的用途、是否有背景、品类、材质、颜色分组；
-   同色同构图的重复图在这一步去重，只保留最好的一张，其余记入 `duplicates` 不参与后续处理；
-   校验失败带反馈重试 1 次，仍失败直接报错，不猜。
+   仅近重复连拍图在这一步去重（同色同衣、几乎同一角度与构图），只保留最好的一张，其余记入 `duplicates`
+   不参与后续处理；不同角度/朝向、平铺/挂拍、不同颜色都不算重复，多色款每个颜色至少保留一张主图。
+   模型的重复判定还要经过代码的图像相似度复核（dHash + 颜色缩略图差），明显不同角度或颜色的重复判定会被拒绝；
+   校验失败（含重复判定不可靠、不同颜色共用主图等）带反馈重试 1 次，仍失败直接报错，不猜。
 3. `materialize`：按用途把原图复制到 `02_已分类/`（重复图只记录、不复制），
    并写 `01_识别/识别清单_<批次>.json`。
-4. `refine`：同款内最多 `doubao.parallel_tasks`（默认 3）个 Seedream 会话并发；Seedream 产物不做超分；
-   每个颜色每版本一张主图（Seedream → 居中裁切/构图到 1200×1200 → soft key RGBA）；主推色白底；
+4. `brand`：选图校验通过后、进入精修前，把细节图与工作区品牌商标库交给豆包识别是否命中受限品牌；
+   仅对命中且带标志的**那几张细节图**启用标志避让（有标志框时按框移动/放大取景重新裁参考图，
+   无框时由提示词避让），不抠图；未命中的细节图流程不变。识别调用失败或输出无法解析重试 1 次，
+   仍失败则本款失败，避免漏检后继续展示品牌标志。
+5. `refine`：同款内最多 `doubao.parallel_tasks`（默认 3）个 Seedream 会话并发；Seedream 产物不做超分；
+   每个颜色每版本一张主图（Seedream → 居中裁切/构图到 1200×1200 → soft key RGBA）；多色款先出主推色主图作版型基准，
+   其余颜色以主推色成品为 `参考图`、对应颜色原图为 `颜色参考` 调 Seedream，保持版型/构图一致仅换色（双参考图），
+   再经视觉自检核对一致性；主推色白底；
    每色规格图；多色组合图（1200×1200）；细节图逐张先把非方形原图裁成 1:1 重点取景参考图（不补空白），
    再走模型整理版型与褶皱，一次调用同时产出 1:1 与 3:4 两张成品（扩画幅处由模型补齐主体细节），
    代码校验画幅比例后等比缩放到 1200×1200 与 900×1200（不再二次裁切）；水洗标逐张走 Seedream 摆正、去反光与干净背景，等比 contain 到 1200×1200
-   （文字原样保留）。某个会话被判定为占用时，线程池结束后串行补跑一次；仍失败才记该图失败。
-5. `layout`：细节图按版本各出一张 1200×1200，背景统一为 `#EFEFEF`（可配置）并默认上下各留 10px 纯白边
+   （文字原样保留）。所有主图/细节图提示词硬约束走线与拉链保真：暗线/藏线不得改成明线/亮线/撞色线，
+   车线颜色、针距、粗细与数量不变；拉链外侧挡布/门襟布与拉头/拉片不得省略，拉链头/拉片上的图案、字母、数字、刻纹原样保留。
+   某个会话被判定为占用时，线程池结束后串行补跑一次；仍失败才记该图失败。
+6. `layout`：细节图按版本各出一张 1200×1200，背景统一为 `#EFEFEF`（可配置）并默认上下各留 10px 纯白边
    + 可配置文字水印（默认留空不加水印）。
    `detail3x4`：不经过排版层，直接使用 Seedream 同次生成的 3:4 成品；参考图已裁去多余空白，
    3:4 扩出的画幅由模型用同一主体细节补齐（不填纯色空白）；代码校验比例后按流水线
    取景缩放到 900×1200，不因模型原生像素大小重跑，也不从 1:1 派生。
    `size_chart`：分类为 `model_size` 的原图交给豆包读成表格 JSON，校验后用 Pillow
    按 `assets/rules/size.yaml` 渲染 750×1000 与 1000×1000 两张尺码表（数字原样搬运，不生图）。
-6. `verify`：主图按构图/宽度/IoU 验收；细节图 1:1 与 3:4 按尺寸/曝光/高光/部件/ΔE/纹理验收
+7. `verify`：主图按构图/宽度/IoU 验收；细节图 1:1 与 3:4 按尺寸/曝光/高光/部件/ΔE/纹理验收
    （3:4 另校验比例），派生产物只查可打开与 1:1。
    验收后可选豆包视觉自检（`verify.visual_check`，默认开）：原图与主图/细节图成品成对交给豆包，
-   细节图 3:4 另附对应 1:1 成品作对照，按 `prompts/visual_check.md` 检查材质、部件数量、缝线、版型、背景等，
+   多色款非主推色主图另附主推色成品作版型基准；细节图 3:4 另附对应 1:1 成品作对照，
+   按 `prompts/visual_check.md` 检查材质、部件数量（含拉链挡布/拉头/拉片）、缝线颜色与细节（含暗线/明线、拉链头图案与刻纹）、版型、背景、多色版型一致性等，
    并要求画面充实（无大片空白/纯色条带、扩画幅处由主体细节补齐）以及 3:4 与 1:1 的颜色、材质纹理与细节统一；
    未通过的图并入该图验收结论，
    带具体问题作为 feedback 在重试上限内重做对应图，失败只记审计不阻断交付。
-7. `review`：验收通过后**先自动归档**到 `03_成图/` 并置为 `archived`（控制台显示“已完成·可复核”），
+8. `review`：验收通过后**先自动归档**到 `03_成图/` 并置为 `archived`（控制台显示“已完成·可复核”），
    再发飞书卡片和逐图看板；看板逐张确认成品图，标不合格并写原因后，把对应成品移到
    `04_存档/不合格/<批次>-r<轮次>/`，同版本只重做这些图并重新归档。自动重跑超过上限仍不过的，
    发“待处理”卡片；自动归档失败则保持待审核，不影响人工复核。
-8. `archive`：按看板选择归档到 `03_成图/`，未选择时使用唯一版本（成品图）；人工点“合格”只记录决策，
+9. `archive`：按看板选择归档到 `03_成图/`，未选择时使用唯一版本（成品图）；人工点“合格”只记录决策，
    若选择了非默认版本则按选择幂等重归档。每张 1:1 主图同时按主体 alpha 自动裁出同名 3:4
    （900×1200，主体不裁切）落到 `主图3x4/`；细节图 3:4（900×1200，Seedream 同次独立构图生成、不裁切）
    随 1:1 一起落到 `细节图3x4/`；
@@ -102,6 +113,7 @@
 ├─ size.md            # 水洗标 / 尺码表识别（整份模板）
 ├─ seedream.md        # Seedream 生图基础模板（含可覆盖 block 与水洗标分支）
 ├─ visual_check.md    # 豆包视觉自检（原图与成品对比，返回未通过图与问题）
+├─ brand_check.md     # 细节图品牌识别（按商标参考图返回命中品牌与标志外接框）
 ├─ suggest.md         # 豆包提示词修改建议（输入原因，输出字段建议）
 ├─ select.md          # 随包附带，当前没有代码读取（编辑不生效）
 ├─ categories/        # 品类补丁：outerwear / pants / top / dress / accessory.md
@@ -159,6 +171,30 @@
   `.versions/`），改提示词后排队/待审核/失败的款会按新内容新开一版重做；已归档且 `03_成图/`
   有成品的款不再自动重做。
 
+## 品牌与商标（受限品牌避让）
+
+- 默认内置 9 个受限品牌及其商标参考图：annandelman、MIUMIU、PRADA、YSL、alexanderwang、
+  celine、alo、dior、香奈儿；素材在技能 `assets/brands/`（`defaults.json` + 9 张白底 PNG）。
+- 工作区商标库在 `<工作区>/brands/`（与 `prompts/` 同级）：首次使用时自动从内置默认复制图片并生成
+  `brands.json`，之后由控制台管理；每次处理/打开设置都读取磁盘，修改后下一款生效，不需要重启。
+- 品牌识别：`deps.brand_fn` 把每个细节图缩略图与各品牌商标参考图放进 `<staging>/_brands/<款>/v<版本>/in/`，
+  按 `prompts/brand_check.md` 由豆包返回命中品牌与归一化标志框 `[x,y,w,h]`（模型输出 JSON，兼容别名/大小写，
+  忽略 `none` 与未知品牌）；没有细节图时不调用豆包。识别结果写入 `brand_detected` 事件与 `brand_check` 审计。
+- 标志避让：只处理命中的细节图，不抠图、不做像素涂抹。`_prepare_detail_reference` 按标志框扩展 5% 边距，
+  选择面积尽量大且避开所有标志框的方形取景窗口（逐步放大取景直到避开，并靠近主体中心），
+  再把避让后的参考图交给 Seedream；`seedream.build_prompt(..., brand_avoid="crop"|"prompt")` 会在末尾追加
+  “品牌标志避让（最高优先级）”段，覆盖前文保留纽扣/完整参考图的要求，并去掉画幅文案里的“纽扣”。
+  命中但模型没给出坐标框时只走提示词避让（`brand_avoid="prompt"`，要求通过移动或放大构图避开）；
+  faith 无背景本地分支同样先按标志框裁参考图。`RefinedAsset.brand_avoid` 标记避让项，视觉自检提示词会注明
+  这些图成品不显示带标志纽扣不算部件缺失，但被避让的纽扣位置出现带标志纽扣判不合格；
+  拉链头/拉片等五金上的普通图案、字母、数字、刻纹不属于排查范围（不判品牌命中），成品须原样保留。
+- 控制台：`系统设置 → 品牌与商标` 可查看全部品牌与商标预览、新增品牌（名称必填，图片可选）、
+  为任意品牌替换商标图片（PNG/JPG/WEBP，最大 8MB）。新增未上传图片的品牌先按名称/别名参与识别，
+  并提示“未上传”；后续可随时补传或替换。替换图片生成新文件名、保留旧文件，不修改 `id`/`name`。
+- 接口：`GET /api/settings` 的 `brands` 字段返回列表与目录；`GET /api/brands/image?id=<id>` 返回当前商标 PNG；
+  `POST /api/settings/brands` 支持 `{"action":"add","name":...,"data":...}` 与
+  `{"action":"replace","id":...,"data":...}`（`data` 为 base64 或 data URL）。失败返回 400 且不改动清单。
+
 ## 目录结构
 
 按 Claude Skill 标准组织：根目录放 `SKILL.md` 与两份人读文档，代码、其余文档、静态资源各归一个目录（运行产物落在工作区的 `.state/`，不属于技能结构）。
@@ -166,9 +202,9 @@
 ```
 SKILL.md                   技能入口
 README.md                  本文件（技术细节）
-抖店商品图自动处理-使用说明-v1.6.8.md   使用手册
+抖店商品图自动处理-使用说明-v1.6.9.md   使用手册
 交付清单.md                 交给客户/管理员时的打包与装机清单
-VERSION                    当前版本号（1.6.8，发布 tag 为 vX.Y.Z）
+VERSION                    当前版本号（1.6.9，发布 tag 为 vX.Y.Z）
 .github/workflows/release.yml  推送 v*.*.* tag 时自动测试、构建并发布 GitHub Release
 app.bat                   统一命令行入口（转发到 scripts/app.py，按需定位 Python）
 安装.bat                   一键安装（依赖 + 工作区 + 计划任务；转发 app.bat install）
@@ -203,13 +239,14 @@ scripts/                   可执行入口
                            review_dashboard、review_routes、console_server、console_launcher、
                            lifecycle、exec_lock、console_ui.html、review_ui.html、
                            static/（CSS/JS）、jobs、service_manager、proc、tray、
-                           app_version、updater、visual_verify、prompt_advice）
+                           app_version、updater、visual_verify、prompt_advice、brands）
 references/                文档
   image-rules.md           生图规格与验收口径
 assets/                    静态资源
   config.yaml              工作区配置模板（不含 chat_id，首启自动建群后写入）
   prompts/                 classify.md、size.md、seedream.md、retouch.md、select.md、
-                           visual_check.md、suggest.md、categories/*.md（五个品类补丁）
+                           visual_check.md、brand_check.md、suggest.md、categories/*.md（五个品类补丁）
+  brands/                  defaults.json + 9 个默认受限品牌商标 PNG（首次使用时复制到工作区 brands/）
   rules/                   intake.yaml、select.yaml、tone.yaml、layout.yaml、verify.yaml、size.yaml
   sr/                      ESPCN_x2.pb、ESPCN_x4.pb（超分模型，保留兼容；主流程已不做超分）
   workspace/               工作区目录模板
@@ -266,13 +303,13 @@ python scripts/run_once.py --open-console
   - **成品总览**：按款并列浏览 `03_成图/`（缩略图服务端生成，点击看原图）；
   - **逐图审核**：默认列最近 24 小时动过的款，按“待审核 / 已完成·可复核”分组折叠，
     右上角可切到某个历史批次（按日期）；水洗标也可标不合格；自动重跑用尽的款可「继续重跑 / 人工接手」；
-  - **系统设置**：执行器启停/调度、水印（文案/字体/字号/颜色/垂直位置）、版本与更新（显示当前版本与 GitHub 仓库链接，自动检查新版本并提醒，也可手动检查并安装远程更新）、豆包与飞书登录、飞书审核群 `chat_id`、环境与依赖自检。
+  - **系统设置**：执行器启停/调度、水印（文案/字体/字号/颜色/垂直位置）、品牌与商标（受限品牌识别与商标库管理）、版本与更新（显示当前版本与 GitHub 仓库链接，自动检查新版本并提醒，也可手动检查并安装远程更新）、豆包与飞书登录、飞书审核群 `chat_id`、环境与依赖自检。
     每项是一张可折叠卡片：点标题展开/收起，收起时标题行保留关键状态胶囊；
     右上角「全部展开 / 收起」一键切换，状态存在浏览器 `localStorage`（每台机器各自记忆）。
   页面、`/api/*` 与图片都要求访问口令（`?token=` 或首次访问写入的 cookie），
   口令首次启动时生成并固定写入 `config.yaml` 的 `console.token`（同时备份到
   `<state>/console_token.txt`，`<state>` 默认是 `<工作区>/.state`，旧配置沿用 `staging.root`），换链接后一直有效；链接即权限，不要外传。
-- 左栏「环境与依赖」是常驻自检区：运行依赖（Pillow、numpy、opencv、PyYAML 逐项列出）、
+- 左栏「环境与依赖」是常驻自检区：运行依赖（Pillow、numpy、opencv、PyYAML，Windows 另加托盘依赖 pystray，逐项列出）、
   豆包、飞书、工作区、执行器、公网访问各成一张折叠卡片。展开可看完整账号、安装与登录命令，
   卡片内的「一键安装 / 修复」直接运行 `scripts/install_all.py`；豆包/飞书默认只显示尾号，
   折叠展开或点击「系统设置」里的账号状态胶囊可看完整 ID / 名称。
@@ -304,6 +341,10 @@ python scripts/run_once.py --open-console
   打开页面，右键可复制链接、重启控制台、打开日志目录、退出控制台、退出托盘；
   退出托盘不影响控制台继续运行，`start --no-tray` 可关闭托盘。
   忘了链接时重新双击 `启动控制台.bat` 也行——控制台已在运行就只补开托盘并打开页面。
+  supervisor 在确认控制台已可访问后才拉起托盘，启动/重启较慢或更新重启期间不会出现托盘看门狗先退出、之后没人补的情况。
+  若右下角仍没有图标：Windows 11 新图标可能收在任务栏「^」隐藏区；确认没有后看 `<state>/tray.log`
+  是否记录了缺 `pystray` 等失败原因，到控制台「环境与依赖」点「一键安装」补齐依赖，再重启控制台。
+  安装依赖探测（`scripts/pipeline/workspace.py`）与自检（`envcheck.py`）都会检查 `pystray`，避免控制台能用但托盘一直起不来。
 - 登录自启：`powershell -ExecutionPolicy Bypass -File scripts/install_tasks.ps1 -Apply`
   只注册 `ProductImageConsole`（登录时用 pythonw 启动 `supervisor.py`）；不带 `-Apply` 只打印定义。
   重新安装会自动清理旧版同功能计划任务；更早的 `AngePipeline` / `AngePipelineWatchdog` / `AngeWatchdog` 看门狗任务需要到任务计划程序手动删除。
@@ -336,7 +377,7 @@ python scripts/run_once.py --open-console
 `work_api.py update` 只允许 supervisor 托管模式（通过 `app.py start` / `启动控制台.bat` /
 开机自启运行）；直接调试启动 `console.py` 时先 `stop` 再 `start --no-open` 后重试。
 完整自然语言映射见 `SKILL.md`「用户常用口令」，面向最终用户的通俗版本见
-`抖店商品图自动处理-使用说明-v1.6.8.md`。
+`抖店商品图自动处理-使用说明-v1.6.9.md`。
 
 ## 交付与安装
 
@@ -380,7 +421,7 @@ lark-cli 首次使用要先 `lark-cli config init --new`（输出授权链接）
 
 ## 远程更新
 
-- 版本号在根目录 `VERSION`（当前 `1.6.8`）；`scripts/pipeline/updater.py` 的
+- 版本号在根目录 `VERSION`（当前 `1.6.9`）；`scripts/pipeline/updater.py` 的
   `GITHUB_REPO` 已配置为公开仓库 `warrenhero/doudian-product-images`，也可在工作区 `config.yaml`
   的 `update.repo` 填写其他仓库（优先于代码常量）。仓库未配置或仍是占位 `OWNER/REPO` 时控制台检查更新会直接提示「未配置更新仓库」。
 - 控制台「系统设置 → 版本与更新」和页面右上角显示 GitHub 仓库链接（`update.repo` 可覆盖），
@@ -407,10 +448,11 @@ lark-cli 首次使用要先 `lark-cli config init --new`（输出授权链接）
 
 ## 逐图审核
 
-审核页已并入统一控制台，不再单独监听端口。每完成一款（含自动归档）只在群里发一条
-纯文本通知：`款名 · 批次 已完成并归档，请复核` + `逐图审核：<链接>`，不附预览图、
-不带卡片按钮（卡片回调依赖后台订阅，默认不可用）。一次性 token 写入 `review_link`
-事件，也可以从控制台「逐图审核」页进入。链接默认指向 `http://<局域网IP>:8765/r/<token>`；
+审核页已并入统一控制台，不再单独监听端口。每完成一款（含自动归档）只在群里发一张
+送审通知卡片（无按钮、不附预览图）：标题为「商品图待审 / 商品图已归档 · 请复核 · 款名 · 批次」，
+正文含原图/精修/细节图数量、尺码表提示（如有）、`逐图审核：选择每张图的最终版本` 链接和
+统一控制台链接；审核一律在控制台逐图审核页完成。`resend_card.py` 重发同一张卡片。
+一次性 token 写入 `review_link` 事件，也可以从控制台「逐图审核」页进入。链接默认指向 `http://<局域网IP>:8765/r/<token>`；
 只有配置了固定域名 `review.base_url`，或 `review.tunnel_enabled` 开启且隧道正在运行时，才用公网地址。
 
 远端（手机不在同一局域网）优先用**固定域名**，临时隧道只作兜底。控制台「系统设置 → 公网访问」
@@ -450,7 +492,7 @@ Cloudflare 免费临时隧道近期常返回 429；localhost.run 带宽极低，
 - 单选某个版本作为最终交付；白底/规格/组合跟随对应主图的版本。
 - 验收通过后成品已自动归档；复核页勾选“本图不合格”并写原因，提交后把对应成品移到
   `04_存档/不合格/<批次>-r<轮次>/`，同版本只重做这些图并重新归档。
-- 审核以控制台逐图审核页为准；飞书只发一条纯文本通知，不带图片预览、不带按钮。
+- 审核以控制台逐图审核页为准；飞书只发一张送审通知卡片，不带图片预览、不带按钮。
   选择非默认版本时按选择幂等重归档到 `03_成图/`。
 - `python scripts/review_server.py` 保留为兼容入口，转发到统一控制台（`console.py --no-tray`）。
 
@@ -489,9 +531,10 @@ Cloudflare 免费临时隧道近期常返回 429；localhost.run 带宽极低，
   `GITHUB_REPO`（当前为 `warrenhero/doudian-product-images`），用于把客户机指向其他公开 GitHub 仓库；
   留空时使用代码常量，常量仍是占位 `OWNER/REPO` 时检查更新会提示未配置。工作区配置里的修改优先，不需要改程序文件即可切换仓库。
 - `feishu` 段：`identity` 默认 `bot`（机器人身份发消息）；写 `user` 用用户身份，
-  旧版 lark-cli 不支持 `--as` 时显式留空；`callbacks` 默认 `true`，执行器启动时自动探测
-  `card.action.trigger` 订阅：探测成功卡片带按钮，飞书应用没订阅时自动降级为纯通知、
-  审核走控制台（不需要客户改任何配置），探测结果落在 `<state>/lark_callbacks.enabled`。
+  旧版或受限 lark-cli 拒绝 `--as` 时会自动去掉该参数按默认身份重发，也可显式留空；`callbacks` 默认 `true`，执行器启动时自动探测
+  `card.action.trigger` 订阅：探测成功待处理卡带「继续重跑 / 人工接手 / 暂不处理」按钮，
+  飞书应用没订阅时自动降级为带控制台链接的纯通知、审核走控制台（不需要客户改任何配置），
+  探测结果落在 `<state>/lark_callbacks.enabled`；送审通知卡片始终不带按钮。
 - `review.base_url`（推荐优先配置的固定域名）；`review.tunnel_enabled`（默认 `false`，
   作为临时隧道兜底开关）；`review.tunnel_provider` 默认 `tunnelmole`，可选 `serveo` / `pinggy` /
   `cloudflare` / `localhostrun`。supervisor 只在 `tunnel_enabled=true` 且 `base_url` 为空时运行
@@ -499,6 +542,21 @@ Cloudflare 免费临时隧道近期常返回 429；localhost.run 带宽极低，
 - 提示词目录默认是 `config.yaml` 同级的 `prompts/`（不写在 config 里也能用）；
   `prompts_root` 可显式指定别的路径，相对路径按技能仓库根解析。
 - 豆包提示词一律经 stdin 传（`-p -`）：Windows 的 `doubao.cmd` 是 cmd.exe shim，命令行参数里的换行会被截断。
+
+### 飞书应用权限与卡片回调
+
+待处理卡按钮依赖 lark-cli 消费 `card.action.trigger` 回调（送审通知卡片无按钮，不受影响）。需在飞书开发者后台配置：
+
+- 应用能力 → 机器人：开启。
+- 权限管理：`im:message:readonly`（lark-cli 消费 `card.action.trigger` 要求）、
+  `im:message:send_as_bot`（机器人发消息；`feishu.identity` 默认 `bot`）。改用 `identity: user`
+  时另需 `im:message.send_as_user` 和 `im:message`。
+- 事件与回调 → 回调配置：订阅方式选「使用长连接接收事件/回调」，并添加回调
+  `card.action.trigger`（卡片回传交互）；长连接不需要公网回调 URL、Encrypt Key、Verification Token。
+- 修改后创建版本并发布、管理员审核通过；机器人需已在目标群内；重启执行器重新探测
+  （探测结果写入 `<state>/lark_callbacks.enabled`）。未订阅或权限不足时日志提示
+  「卡片按钮不可用（…），审核请走控制台」，卡片自动降级为无按钮、带控制台链接。
+- 本地 lark-cli 未初始化或需重新授权时执行 `lark-cli config init --new` / `lark-cli auth login`。
 
 ## 验收指标
 
@@ -516,6 +574,25 @@ python scripts/run_once.py --max-tasks 1
 ```
 
 ## 版本变更记录
+
+### v1.6.9（2026-12-22）
+
+- 受限品牌细节图避让：内置 annandelman、MIUMIU、PRADA、YSL、alexanderwang、celine、alo、dior、香奈儿
+  9 个品牌及商标参考图；精修前仅对细节图识别是否命中受限品牌，命中的图片通过移动/放大取景或提示词避让
+  带标志纽扣，不抠图；控制台「系统设置 → 品牌与商标」支持查看、新增品牌/商标、替换商标图片。
+  品牌识别不把拉链头/拉片等五金上的普通图案、字母、数字、刻纹当作命中，拉链头原有图案保留不变。
+- 多色主图：识别并保留每种颜色的主图；先出主推色主图作版型基准，其余颜色以主推色成品为版型参考、
+  对应颜色原图为颜色参考，只换色不改变版型/构图；视觉自检核对多色版型一致，局部重跑非主推色主图时联动重做组合图。
+- 分类去重：提示词收紧为仅同色同衣近重复连拍去重，不同角度/颜色不判重复；新增 dHash + 颜色缩略图
+  图像相似度复核，拒绝明显不同角度/颜色的重复判定；修复校验重试成功后仍报分类失败的问题。
+- 走线与拉链保真：主图/细节图提示词与视觉自检约束暗线不得改成明线、车线颜色/针距/粗细不变，
+  拉链外侧挡布/门襟布与拉头/拉片不得省略，拉链头/拉片上的图案、字母、数字、刻纹原样保留；
+  品牌标志避让收窄到被避让的标志/纽扣位置，避免误删拉链五金图案。
+- 托盘与依赖修复：Windows 安装探测与 `doctor` 自检补充 `pystray`；supervisor 等控制台就绪后再拉起托盘，
+  托盘失败写入 `<state>/tray.log`，修复装完重启后没有托盘图标的问题。
+- 飞书兼容：`lark-cli` 不再传 `--as bot`，支持仅控制台/远程环境；送审通知失败记 `notify_failed` 后仍进入待审核，
+  不再误标商品失败。
+- 补充品牌避让、多色主图、去重复核、托盘依赖与提示词保真等回归测试。
 
 ### v1.6.8（2026-12-20）
 
@@ -883,7 +960,7 @@ python scripts/run_once.py --max-tasks 1
 - 审核正式只走控制台：`feishu.callbacks` 默认关闭，卡片只通知、不带按钮
 - 控制台「系统设置」新增公网隧道卡片，`review.tunnel_enabled` 默认开启，控制台启动自动拉起
 - 尺码图按画幅分目录：1:1 方图放 `模特尺码图/`，3:4 长图放 `模特尺码图3x4/`
-- `feishu.identity` 默认 `bot`；旧版 lark-cli 不支持 `--as` 时显式留空
+- `feishu.identity` 默认 `bot`；旧版或受限 lark-cli 拒绝 `--as` 时自动去掉该参数重发，也可显式留空
 - 使用说明改名为 `抖店商品图自动处理-使用说明-v1.5.md`
 
 ### v1.4（2026-12-05）

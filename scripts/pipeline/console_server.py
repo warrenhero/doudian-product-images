@@ -38,7 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from . import console_launcher, envcheck, progress as progress_file, state
+from . import brands, console_launcher, envcheck, progress as progress_file, state
 from . import app_version, layout, prompt_advice, updater
 from .sanitize import redact
 from . import doubao_sessions
@@ -73,6 +73,8 @@ HEARTBEAT_FILE = "heartbeat.json"
 COOKIE_NAME = "product_image_console"
 MAX_BODY = 64 * 1024
 MAX_FONT_BODY = 40 * 1024 * 1024  # 自定义字体上传：30MB 字体经 base64 后约 40MB
+MAX_BRAND_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_BRAND_BODY = 12 * 1024 * 1024  # 品牌商标上传：8MB 图片经 base64 后约 11MB
 FINALS_SUBDIR = "03_成图"
 CATEGORY_ORDER = ("主图", "主图3x4", "白底图", "细节图", "细节图3x4", "模特尺码图",
                   "模特尺码图3x4", "规格图", "水洗标")
@@ -855,6 +857,101 @@ class ConsoleServer(ReviewRoutesMixin):
         return {"size_chart": self._size_font(),
                 "custom": layout.custom_fonts(self._fonts_dir())}
 
+    def _brands_dir(self) -> Path:
+        """工作区品牌商标目录：与 config.yaml 同级的 brands/。"""
+        if self.config_path is not None:
+            return Path(self.config_path).resolve().parent / "brands"
+        return Path(self.cfg.staging_root).resolve().parent / "brands"
+
+    def _brands_state(self) -> dict:
+        directory = self._brands_dir()
+        library = brands.load_library(directory)
+        items = []
+        for brand in library:
+            path = (brand.image_path if brand.image_path is not None
+                    and brand.image_path.is_file() else None)
+            image_url = ""
+            if path is not None:
+                try:
+                    version = path.stat().st_mtime_ns
+                except OSError:
+                    version = 1
+                image_url = (f"/api/brands/image?id={quote(brand.id)}"
+                             f"&v={version}")
+            items.append({
+                "id": brand.id,
+                "name": brand.name,
+                "aliases": list(brand.aliases),
+                "has_image": path is not None,
+                "image": brand.image,
+                "image_url": image_url,
+                "builtin": brand.builtin,
+            })
+        return {"items": items, "dir": str(directory.resolve())}
+
+    def brand_image(self, brand_id: str) -> tuple[bytes, str] | None:
+        """返回当前品牌商标图片与 MIME；未知 id 或路径穿越返回 None。"""
+        brand_id = str(brand_id or "")
+        if (not brand_id or Path(brand_id).name != brand_id
+                or "/" in brand_id or "\\" in brand_id):
+            return None
+        library = brands.load_library(self._brands_dir())
+        item = next((brand for brand in library if brand.id == brand_id), None)
+        if item is None or item.image_path is None or not item.image_path.is_file():
+            return None
+        try:
+            body = item.image_path.read_bytes()
+        except OSError:
+            return None
+        ctype = (mimetypes.guess_type(item.image_path.name)[0]
+                 or "image/png")
+        return body, ctype
+
+    @staticmethod
+    def _decode_brand_image(value) -> bytes:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("缺少商标图片内容")
+        text = value.strip()
+        if text.lower().startswith("data:") and "," in text:
+            text = text.split(",", 1)[1].strip()
+        if not text:
+            raise ValueError("缺少商标图片内容")
+        if len(text) > MAX_BRAND_BODY:
+            raise ValueError("商标图片不能超过 8MB")
+        try:
+            raw = base64.b64decode(text, validate=True)
+        except (binascii.Error, ValueError, TypeError) as exc:
+            raise ValueError("商标图片内容不是有效的 base64 编码") from exc
+        if len(raw) > MAX_BRAND_IMAGE_BYTES:
+            raise ValueError("商标图片不能超过 8MB")
+        return raw
+
+    def save_brand(self, body: dict) -> dict:
+        """新增品牌（商标可选）或替换已有商标图片；修改立即落盘，下一款生效。"""
+        if not isinstance(body, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        action = str(body.get("action") or "").strip().lower()
+        directory = self._brands_dir()
+        if action == "add":
+            raw = None
+            if body.get("data") not in (None, ""):
+                raw = self._decode_brand_image(body.get("data"))
+            item = brands.add_brand(directory, str(body.get("name") or ""),
+                                    raw_image=raw)
+            if raw is None:
+                message = (f"已新增品牌：{item.name}（未上传商标，"
+                           "暂按品牌名称识别，可稍后上传）")
+            else:
+                message = f"已新增品牌：{item.name}，已保存商标图片"
+        elif action == "replace":
+            raw = self._decode_brand_image(body.get("data"))
+            item = brands.replace_logo(directory, str(body.get("id") or ""), raw)
+            message = f"已替换 {item.name} 的商标图片"
+        else:
+            raise ValueError(f"不支持的操作：{action or '空'}")
+        return {"ok": True, "message": message,
+                "brands": self._brands_state()}
+
     def settings(self) -> dict:
         watermark = getattr(self.cfg, "watermark", None)
         detail = getattr(self.cfg, "detail", None)
@@ -870,6 +967,7 @@ class ConsoleServer(ReviewRoutesMixin):
                        else {"background": "#EFEFEF", "padding_top": 10,
                              "padding_bottom": 10}),
             "fonts": self._fonts_state(),
+            "brands": self._brands_state(),
             "service": {
                 "auto_enabled": self.cfg.service.auto_enabled,
                 "run_window": [t.strftime("%H:%M") for t in self.cfg.service.run_window],
@@ -1546,10 +1644,14 @@ def _handler(server: ConsoleServer):
                 self._body = {}
                 return self._body
             route = getattr(self, "path", "").split("?", 1)[0]
-            limit = MAX_FONT_BODY if route == "/api/settings/fonts" else MAX_BODY
+            if route == "/api/settings/fonts":
+                limit, too_large = MAX_FONT_BODY, "字体文件不能超过 30MB"
+            elif route == "/api/settings/brands":
+                limit, too_large = MAX_BRAND_BODY, "商标图片不能超过 8MB"
+            else:
+                limit, too_large = MAX_BODY, "请求体过大"
             if length > limit:
-                raise ValueError("请求体过大" if limit == MAX_BODY
-                                 else "字体文件不能超过 30MB")
+                raise ValueError(too_large)
             data = json.loads(self.rfile.read(length).decode("utf-8"))
             self._body = data if isinstance(data, dict) else {}
             return self._body
@@ -1740,6 +1842,13 @@ def _handler(server: ConsoleServer):
                 if path == "/api/settings":
                     self._json(200, server.settings())
                     return
+                if path == "/api/brands/image":
+                    got = server.brand_image((query.get("id") or [""])[0])
+                    if got is None:
+                        self._json(404, {"error": "not found"})
+                        return
+                    self._send(200, got[0], got[1], "private, max-age=300")
+                    return
                 if path == "/api/update/status":
                     self._json(200, server.update_status())
                     return
@@ -1928,6 +2037,9 @@ def _handler(server: ConsoleServer):
                     return
                 if path == "/api/settings/detail":
                     self._json(200, server.save_detail(self._read_body()))
+                    return
+                if path == "/api/settings/brands":
+                    self._json(200, server.save_brand(self._read_body()))
                     return
                 if path == "/api/update/check":
                     self._json(200, server.check_update())

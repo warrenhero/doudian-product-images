@@ -122,3 +122,32 @@ def test_open_console_skips_start_when_stopping(monkeypatch, tmp_path):
                        lambda i, text: events.append(text))
 
     assert events and "退出" in events[0]
+
+
+def test_run_app_logs_when_pystray_missing(monkeypatch, tmp_path):
+    """托盘依赖缺失时不能静默无图标，要在状态目录留下可排查日志。"""
+    import sys
+
+    cfg = _cfg(tmp_path)
+    monkeypatch.setattr(tray, "IS_WIN", True)
+    monkeypatch.setattr(tray, "acquire_single_instance", lambda: True)
+    monkeypatch.setitem(sys.modules, "pystray", None)
+
+    assert tray.run_app(cfg, tmp_path / "config.yaml") == 0
+    log = (tmp_path / "state" / "tray.log").read_text(encoding="utf-8")
+    assert "pystray" in log
+
+
+def test_ensure_running_logs_spawn_failure(monkeypatch, tmp_path):
+    cfg = _cfg(tmp_path)
+    monkeypatch.setattr(tray, "IS_WIN", True)
+    monkeypatch.setattr(tray, "is_running", lambda: False)
+
+    def boom(*args, **kwargs):
+        raise OSError("找不到解释器")
+
+    monkeypatch.setattr(tray.subprocess, "Popen", boom)
+
+    assert tray.ensure_running(cfg, tmp_path / "config.yaml") is False
+    log = (tmp_path / "state" / "tray.log").read_text(encoding="utf-8")
+    assert "找不到解释器" in log

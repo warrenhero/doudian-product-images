@@ -23,6 +23,7 @@ GROUP_LOCK_FILE = "ensure_group.lock"
 EXEC_LOCK_FILE = "executor.lock"
 RESUME_FLAG_FILE = "resume_executor.flag"
 SUPERVISOR_LOG = "supervisor.log"
+TRAY_LOG = "tray.log"
 
 
 def state_root(cfg) -> Path:

@@ -302,7 +302,7 @@ def _supervisor_cfg(tmp_path, *, tunnel_enabled=False, base_url=""):
 
 def test_supervisor_restarts_console_on_42_and_keeps_tunnel(tmp_path):
     cfg = _supervisor_cfg(tmp_path, tunnel_enabled=True)
-    procs = [_fake_proc([None, 42]), _fake_proc([0])]
+    procs = [_fake_proc([None, 42]), _fake_proc([None, 0])]
     spawns, tray_calls, tunnel_calls = [], [], []
     tunnel = SimpleNamespace(running=False)
 
@@ -327,6 +327,7 @@ def test_supervisor_restarts_console_on_42_and_keeps_tunnel(tmp_path):
         make_tunnel=make_tunnel,
         load_config=lambda p: cfg,
         sleep=lambda seconds: None,
+        console_up=lambda c: True,
     )
 
     assert code == 0
@@ -384,3 +385,36 @@ def test_tray_ensure_running_skips_when_already_present(monkeypatch, tmp_path):
     monkeypatch.setattr(tray.subprocess, "Popen", boom)
 
     assert tray.ensure_running(_fake_cfg(tmp_path), tmp_path / "config.yaml") is True
+
+
+def test_supervisor_ensures_tray_only_after_console_is_up(tmp_path):
+    """控制台启动/重启可能较慢：确认已可访问后再拉起托盘，避免托盘看门狗自杀后没人补。"""
+    cfg = _supervisor_cfg(tmp_path)
+    state = {"polls": 0}
+    up_sequence = iter([False, False, True])
+    tray_calls = []
+    seen = []
+
+    class Proc:
+        def poll(self):
+            state["polls"] += 1
+            return 0 if state["polls"] > 4 else None
+
+    def console_up(c):
+        seen.append(True)
+        return next(up_sequence, True)
+
+    code = supervisor.run(
+        tmp_path / "config.yaml",
+        spawn_console=lambda python, path: Proc(),
+        ensure_tray=lambda c, p: tray_calls.append(len(seen)),
+        make_tunnel=lambda c, p: SimpleNamespace(
+            status=lambda: {"running": False}, start=lambda: None, stop=lambda: None),
+        load_config=lambda p: cfg,
+        sleep=lambda seconds: None,
+        console_up=console_up,
+    )
+
+    assert code == 0
+    assert len(tray_calls) == 1, "每代控制台只在可访问后确保一次托盘"
+    assert tray_calls[0] == 3, "前两次探活未通过时不应拉起托盘"

@@ -1157,6 +1157,7 @@ async function loadSettings() {
     applyWatermark(settings.watermark || {});
     applySizeFont((settings.fonts || {}).size_chart || "");
     applyDetail(settings.detail || {});
+    applyBrands(settings.brands || {});
     await loadPrompts(state.promptCategory);
     if (document.getElementById("card-doubao")?.classList.contains("open")) {
       await loadDoubaoSessions();
@@ -1610,6 +1611,131 @@ async function uploadFont(file, target) {
     toast(err.message, true);
   } finally {
     btn.disabled = false;
+  }
+}
+
+/* ---------------- 品牌与商标 ---------------- */
+
+let brandItems = [];
+let brandDir = "";
+let brandNewFile = null;
+let brandReplaceId = "";
+
+function applyBrands(data) {
+  brandItems = Array.isArray(data.items) ? data.items : [];
+  brandDir = data.dir || "";
+  renderBrands();
+  const withImage = brandItems.filter((item) => item.has_image).length;
+  const chips = [{ text: `${brandItems.length} 个品牌`, tone: brandItems.length ? "ok" : "warn" }];
+  if (withImage < brandItems.length) {
+    chips.push({ text: `${brandItems.length - withImage} 个待上传商标`, tone: "warn" });
+  }
+  setChips("sum-brands", chips);
+  const pill = document.getElementById("brands-state");
+  if (pill) {
+    pill.textContent = "下一款生效";
+    pill.className = "pill ok";
+  }
+  const dirLine = document.getElementById("brands-dir");
+  if (dirLine) {
+    dirLine.textContent = brandDir
+      ? `商标库保存在工作区：${brandDir}；新增或替换后下一款自动生效，无需重启`
+      : "";
+  }
+}
+
+function renderBrands() {
+  const list = document.getElementById("brand-list");
+  if (!list) return;
+  if (!brandItems.length) {
+    list.innerHTML = '<p class="hint">暂无品牌，可在下方新增</p>';
+    return;
+  }
+  list.innerHTML = brandItems.map((item) => {
+    const logo = item.image_url
+      ? `<img src="${esc(item.image_url)}" alt="${esc(item.name)} 商标" loading="lazy">`
+      : '<span class="brand-logo-empty">无商标</span>';
+    const parts = [item.id];
+    if (Array.isArray(item.aliases) && item.aliases.length) {
+      parts.push(item.aliases.join("、"));
+    }
+    if (item.builtin) parts.push("内置");
+    if (!item.has_image) parts.push("待上传商标，暂按名称识别");
+    return `
+      <div class="brand-item">
+        <div class="brand-logo">${logo}</div>
+        <div class="brand-meta">
+          <b>${esc(item.name)}</b>
+          <small>${esc(parts.join(" · "))}</small>
+        </div>
+        <button class="btn btn-ghost btn-mini" type="button"
+                data-brand-replace="${esc(item.id)}">替换商标…</button>
+      </div>`;
+  }).join("");
+}
+
+function resetBrandForm() {
+  brandNewFile = null;
+  const name = document.getElementById("brand-new-name");
+  if (name) name.value = "";
+  const file = document.getElementById("brand-new-file");
+  if (file) file.value = "";
+  const label = document.getElementById("brand-new-file-name");
+  if (label) label.textContent = "未选择";
+}
+
+async function saveBrand() {
+  const btn = document.getElementById("brand-add");
+  const nameInput = document.getElementById("brand-new-name");
+  const name = nameInput ? nameInput.value.trim() : "";
+  if (!name) {
+    toast("请填写品牌名称", true);
+    if (nameInput) nameInput.focus();
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const body = { action: "add", name };
+    if (brandNewFile) {
+      if (brandNewFile.size > 8 * 1024 * 1024) {
+        throw new Error("商标图片不能超过 8MB");
+      }
+      body.data = await readFileAsDataURL(brandNewFile);
+    }
+    const out = await api("/api/settings/brands", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    applyBrands(out.brands || {});
+    resetBrandForm();
+    toast(out.message || "已新增品牌");
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function replaceBrandLogo(file) {
+  if (!file || !brandReplaceId) return;
+  const brandId = brandReplaceId;
+  brandReplaceId = "";
+  if (file.size > 8 * 1024 * 1024) {
+    toast("商标图片不能超过 8MB", true);
+    return;
+  }
+  try {
+    const data = await readFileAsDataURL(file);
+    const out = await api("/api/settings/brands", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "replace", id: brandId, data })
+    });
+    applyBrands(out.brands || {});
+    toast(out.message || "已替换商标图片");
+  } catch (err) {
+    toast(err.message, true);
   }
 }
 
@@ -2257,6 +2383,29 @@ document.getElementById("size-font-file").addEventListener("change", (event) => 
   uploadFont(file, "size-font").finally(() => { event.target.value = ""; });
 });
 document.getElementById("size-font").addEventListener("change", () => { settingsDirty = true; });
+document.getElementById("brand-new-pick").addEventListener("click", () => {
+  document.getElementById("brand-new-file").click();
+});
+document.getElementById("brand-new-file").addEventListener("change", (event) => {
+  const file = event.target.files && event.target.files[0];
+  brandNewFile = file || null;
+  const label = document.getElementById("brand-new-file-name");
+  if (label) label.textContent = file ? file.name : "未选择";
+});
+document.getElementById("brand-add").addEventListener("click", saveBrand);
+document.getElementById("brand-list").addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-brand-replace]");
+  if (!btn) return;
+  brandReplaceId = btn.dataset.brandReplace || "";
+  document.getElementById("brand-replace-file").click();
+});
+document.getElementById("brand-replace-file").addEventListener("change", (event) => {
+  const file = event.target.files && event.target.files[0];
+  replaceBrandLogo(file).finally(() => {
+    event.target.value = "";
+    brandReplaceId = "";
+  });
+});
 document.getElementById("wm-position").addEventListener("input", (event) => {
   document.getElementById("wm-position-value").textContent = event.target.value + "%";
   settingsDirty = true;

@@ -743,6 +743,49 @@
               </div>
             </section>
 
+            <section class="card" id="card-brands" data-card="brands" data-tone="brands" data-open="false">
+              <button class="card-head" type="button" aria-expanded="false" aria-controls="body-brands">
+                <span class="card-icon" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                       stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6l7-3Z"></path>
+                    <path d="M9 12l2 2 4-4"></path>
+                  </svg>
+                </span>
+                <div class="card-title">
+                  <h2>品牌与商标</h2>
+                  <p>细节图处理前先识别受限品牌；命中时仅调整取景避开带标志的纽扣，不抠图。内置 9 个默认商标，可新增品牌或替换商标图片</p>
+                </div>
+                <div class="card-summary" id="sum-brands"></div>
+                <span class="pill" id="brands-state">读取中…</span>
+                <svg class="card-caret" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+              </button>
+              <div class="card-body" id="body-brands">
+                <div class="set-row">
+                  <div class="row-main">
+                    <b>品牌标志识别与避让</b>
+                    <small>仅在细节图中识别 annandelman、MIUMIU、PRADA、YSL、alexanderwang、celine、alo、dior、香奈儿及新增品牌；命中后只对带标志的那几张细节图移动或放大取景避开纽扣上的商家标志。新增品牌未上传商标时先按品牌名称识别，可稍后补传，也可随时替换任意商标图片。</small>
+                  </div>
+                </div>
+                <div class="brand-list" id="brand-list"></div>
+                <div class="set-row">
+                  <div class="row-main">
+                    <b>新增品牌</b>
+                    <small>品牌名称必填；商标图片可选，支持 PNG/JPG/WEBP，最大 8MB</small>
+                  </div>
+                  <div class="row-ctl brand-add-form">
+                    <input class="input" id="brand-new-name" maxlength="40" placeholder="品牌名称，如 GUCCI">
+                    <input id="brand-new-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+                    <button class="btn btn-ghost btn-mini" id="brand-new-pick" type="button">选择商标图片…</button>
+                    <span class="brand-file-name" id="brand-new-file-name">未选择</span>
+                    <button class="btn btn-primary btn-mini" id="brand-add" type="button">新增品牌</button>
+                  </div>
+                </div>
+                <input id="brand-replace-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+                <p class="hint" id="brands-dir"></p>
+              </div>
+            </section>
+
             <section class="card" id="card-update" data-card="update" data-tone="update" data-open="false">
               <button class="card-head" type="button" aria-expanded="false" aria-controls="body-update">
                 <span class="card-icon" aria-hidden="true">

@@ -15,7 +15,7 @@ def _build(tmp_path):
                           variants=("iron",),
                           review=SimpleNamespace(auto_archive=False, enabled=False),
                           console=SimpleNamespace(enabled=False))
-    deps = SimpleNamespace(archive_finals_fn=None, upload_fn=lambda p: "k",
+    deps = SimpleNamespace(archive_finals_fn=None,
                            notify_fn=lambda card: "m", send_text_fn=lambda text: "ok")
     return Orchestrator(cfg, store, deps, rules_fp="x", clock=lambda: 1000.0), store
 

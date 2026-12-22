@@ -172,6 +172,8 @@ def _record_baselines(root: Path, source: Path | None = None) -> None:
     """给没有基线的官方模板建档；已有基线不随程序升级自动变化。"""
     root = Path(root)
     source = Path(source or DEFAULT_ROOT)
+    if root.resolve() == source.resolve():
+        return  # 技能自带的只读默认目录：不写 .official.json 基线
     meta = _read_meta(root)
     entries = meta.setdefault("files", {})
     changed = False

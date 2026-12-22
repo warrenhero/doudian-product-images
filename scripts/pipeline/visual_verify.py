@@ -27,15 +27,21 @@ def build_prompt(template: str, category: str, pairs: list[dict]) -> str:
     """
     lines = []
     for index, item in enumerate(pairs, start=1):
-        if item.get("reference"):
-            lines.append(
-                f"{index}. 原图文件名：{item['file']}｜类型：{item['kind']}｜"
-                f"原图：{item['original']}｜1:1成品：{item['reference']}｜"
-                f"成品：{item['generated']}")
-        else:
-            lines.append(
-                f"{index}. 原图文件名：{item['file']}｜类型：{item['kind']}｜"
-                f"原图：{item['original']}｜成品：{item['generated']}")
+        ref_label = "版型基准成品" if item["kind"] == "主图" else "1:1成品"
+        line = (
+            f"{index}. 原图文件名：{item['file']}｜类型：{item['kind']}｜"
+            f"原图：{item['original']}｜"
+            + (f"{ref_label}：{item['reference']}｜" if item.get("reference") else "")
+            + f"成品：{item['generated']}")
+        if item.get("brand_avoid"):
+            line += ("｜品牌标志避让：是（原图带品牌标志的纽扣已通过取景避开，"
+                     "成品不显示该纽扣属正常；被避让的纽扣位置若出现带品牌标志的纽扣则不合格；"
+                     "拉链头/拉片上的原有图案、字母、数字、刻纹应原样保留，不算违规）")
+        if item.get("reference") and item["kind"] == "主图":
+            line += ("｜多色版型一致性：是（成品必须与版型基准成品的版型、轮廓、姿势、构图、"
+                     "主体大小与位置完全一致，只把颜色换成该项原图对应的颜色；"
+                     "版型改变或颜色未换对该颜色都判不合格）")
+        lines.append(line)
     return (template
             .replace("{{category}}", category or "未指定")
             .replace("{{pairs}}", "\n".join(lines)))

@@ -247,3 +247,74 @@ def test_deps_visual_verify_can_be_disabled(tmp_path, monkeypatch):
 
     assert deps.visual_verify_fn(SimpleNamespace(), SimpleNamespace(), RefineResult(),
                                  tmp_path / "work", 1) == {}
+
+
+def test_build_prompt_marks_multicolor_main_shape_baseline():
+    template = "品类：{{category}}\n{{pairs}}"
+    pairs = [{"file": "蓝色.jpg", "kind": "主图", "original": "in/01_orig.jpg",
+              "reference": "in/01_ref.jpg", "generated": "in/01_gen.jpg"}]
+    text = visual_verify.build_prompt(template, "top", pairs)
+    assert "版型基准成品：in/01_ref.jpg" in text
+    assert "多色版型一致性：是" in text
+    assert "1:1成品" not in text
+
+
+def test_visual_check_prompt_requires_consistent_multicolor_main():
+    text = (Path(__file__).resolve().parents[2] / "assets" / "prompts"
+            / "visual_check.md").read_text(encoding="utf-8")
+    assert "多色主图一致性" in text
+    assert "版型基准成品" in text
+
+
+def test_deps_visual_verify_compares_other_color_main_with_primary(tmp_path, monkeypatch):
+    product = tmp_path / "watch" / "2026-12-19" / "p1"
+    source = product / "01_原始资料"
+    source.mkdir(parents=True)
+    Image.new("RGB", (64, 64), (190, 40, 40)).save(source / "red.jpg")
+    Image.new("RGB", (64, 64), (40, 70, 190)).save(source / "blue.jpg")
+    red_main, blue_main = tmp_path / "main-red.png", tmp_path / "main-blue.png"
+    Image.new("RGB", (64, 64), (190, 40, 40)).save(red_main)
+    Image.new("RGB", (64, 64), (40, 70, 190)).save(blue_main)
+    from pipeline.select import ColorGroup
+    selection = Selection(
+        main="", details=[], category="top", multi_color=True, primary_color="红色",
+        colors=[ColorGroup("红色", "red.jpg"), ColorGroup("蓝色", "blue.jpg")])
+    refined = RefineResult(assets=[
+        RefinedAsset(kind="main", variant="iron", path=red_main, original="red.jpg",
+                     color="红色"),
+        RefinedAsset(kind="main", variant="iron", path=blue_main, original="blue.jpg",
+                     color="蓝色"),
+    ])
+    cfg = _cfg(tmp_path)
+    limit = DailyLimit(tmp_path / "daily.json", limit=5, day_fn=lambda now: "20261219")
+    deps = build_deps(cfg, limit=limit)
+    captured = {}
+
+    def fake_exec(cmd, cwd, timeout, on_occupied, stdin_text=None, limit=None):
+        captured["prompt"] = stdin_text
+        captured["cwd"] = cwd
+        return 0, json.dumps({"results": [
+            {"file": "red.jpg", "passed": True, "issues": []},
+            {"file": "blue.jpg", "passed": False, "issues": ["版型与主推色不一致"]},
+        ]}, ensure_ascii=False)
+
+    monkeypatch.setattr(deps_mod, "_exec_doubao", fake_exec)
+    failures = deps.visual_verify_fn(product, selection, refined,
+                                     tmp_path / "vdir" / "visual_check", 1)
+
+    assert failures == {"blue.jpg": "版型与主推色不一致"}
+    prompt = captured["prompt"]
+    assert "red.jpg" in prompt and "blue.jpg" in prompt
+    assert "版型基准成品：" in prompt
+    assert "多色版型一致性：是" in prompt
+    in_dir = captured["cwd"] / "in"
+    assert not (in_dir / "01_ref.jpg").exists(), "主推色自身不需要版型基准"
+    assert (in_dir / "02_ref.jpg").is_file(), "非主推色要附主推色成品作为版型基准"
+
+
+def test_visual_check_prompt_rejects_stitch_color_and_zipper_part_changes():
+    text = (Path(__file__).resolve().parents[2] / "assets" / "prompts"
+            / "visual_check.md").read_text(encoding="utf-8")
+    for term in ("暗线", "明线", "挡布", "拉片", "刻纹", "不替换成素面",
+                 "拉链头/拉片上的原有图案", "不属于被避让的商标"):
+        assert term in text, term

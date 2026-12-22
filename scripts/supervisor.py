@@ -79,7 +79,8 @@ def _sync_tunnel(tunnel, cfg, now: float, state: dict) -> None:
 
 def run(config_path: Path, *, python: str | None = None, no_tray: bool = False,
         spawn_console=None, ensure_tray=None, make_tunnel=None,
-        load_config=None, sleep=time.sleep, clock=time.monotonic) -> int:
+        load_config=None, sleep=time.sleep, clock=time.monotonic,
+        console_up=None) -> int:
     """supervisor 主循环；参数可注入便于测试。返回控制台最终退出码。"""
     config_path = Path(config_path).resolve()
     spawn_console = spawn_console or _default_spawn
@@ -90,6 +91,8 @@ def run(config_path: Path, *, python: str | None = None, no_tray: bool = False,
         ensure_tray = lambda c, p: tray.ensure_running(c, p, python)
     if make_tunnel is None:
         make_tunnel = lambda c, p: TunnelManager(c, p, python=python)
+    if console_up is None:
+        console_up = tray._console_up
     tunnel = make_tunnel(cfg, config_path)
     state = {"last_attempt": float("-inf")}
     try:
@@ -99,11 +102,7 @@ def run(config_path: Path, *, python: str | None = None, no_tray: bool = False,
             except OSError as exc:
                 _log(f"拉起控制台失败：{exc}")
                 return 1
-            if not no_tray:
-                try:
-                    ensure_tray(cfg, config_path)
-                except Exception as exc:
-                    _log(f"拉起托盘失败：{exc!r}")
+            tray_ensured = False
             while True:
                 try:
                     cfg = load_config(config_path)
@@ -113,6 +112,16 @@ def run(config_path: Path, *, python: str | None = None, no_tray: bool = False,
                 code = proc.poll()
                 if code is not None:
                     break
+                # 控制台可访问后再确保托盘：启动/重启较慢时旧托盘会被看门狗停掉，
+                # 过早拉起会误以为已有托盘而不再补，最终一个图标都没有。
+                if not no_tray and not tray_ensured and console_up(cfg):
+                    tray_ensured = True
+                    try:
+                        ok = ensure_tray(cfg, config_path)
+                        if ok is False:
+                            _log("拉起托盘失败：无法启动托盘进程")
+                    except Exception as exc:
+                        _log(f"拉起托盘失败：{exc!r}")
                 sleep(POLL_SECONDS)
             if code == EXIT_RESTART:
                 _log("控制台请求重启，重新拉起")

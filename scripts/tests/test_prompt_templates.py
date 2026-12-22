@@ -33,6 +33,15 @@ def test_ensure_prompts_records_baseline_and_reports_same(tmp_path):
     assert items["classify.md"]["diff"] == ""
 
 
+def test_default_prompts_root_is_readonly_and_does_not_write_meta(tmp_path):
+    src = _src(tmp_path)
+
+    assert prompts.ensure_prompts(src, src) == []
+    items = {item["name"]: item for item in prompts.template_status(src, src)}
+    assert items["seedream.md"]["state"] == "same"
+    assert not (src / ".official.json").exists()
+
+
 def test_template_states_update_local_both_and_same(tmp_path):
     src = _src(tmp_path)
     root = _root_with_official(tmp_path, src)

@@ -1,14 +1,9 @@
-"""打回原因：按品类汇总，飞书一键打回记「未标注」。"""
+"""打回原因：按品类汇总，未标注的归入「未标注」。"""
 
 import json
-from types import SimpleNamespace
 
-from pipeline import state
-from pipeline.callbacks import CardAction
-from pipeline.orchestrator import Orchestrator
 from pipeline.review_dashboard import UNLABELED_REASON, reason_stats
-from pipeline.select import Selection
-from pipeline.store import Store, Task
+from pipeline.store import Store
 
 
 def _store(tmp_path):
@@ -63,27 +58,3 @@ def test_reason_stats_only_looks_at_recent_events(tmp_path):
 
     assert reasons == ["新问题"]
 
-
-def test_feishu_reject_records_unlabeled_reason_and_category(tmp_path, monkeypatch):
-    store = _store(tmp_path)
-    cfg = SimpleNamespace(staging_root=tmp_path / "staging", variants=("iron",))
-    orch = Orchestrator(cfg, store, deps=None, rules_fp="x", clock=lambda: 9.0)
-    store.upsert_task(Task("t1", "p1", "dir", state.AWAITING_REVIEW, 1, "fp", 0.0,
-                           review_round=1))
-    selection = Selection(main="a.jpg", details=["b.jpg"], category="knit")
-
-    monkeypatch.setattr(orch, "_pending_task", lambda action: store.get_task("t1"))
-    monkeypatch.setattr(orch, "_load_selection", lambda *a, **k: selection)
-    monkeypatch.setattr(orch, "_move_rejected_finals", lambda *a, **k: [])
-    monkeypatch.setattr(orch, "_preserve_rejected", lambda *a, **k: None)
-    monkeypatch.setattr(orch, "_version_dir", lambda *a, **k: tmp_path)
-    monkeypatch.setattr(orch, "_move", lambda *a, **k: None)
-    monkeypatch.setattr(orch, "_text_safe", lambda *a, **k: None)
-    store.new_version = lambda *a, **k: 2
-
-    orch._on_reject(CardAction("t1", 1, "reject", "bot", 1.0, {}, 1))
-
-    event = [e for e in store.list_events("t1") if e.kind == "rejected"][-1]
-    payload = json.loads(event.payload)
-    assert {issue["reason"] for issue in payload["issues"]} == {UNLABELED_REASON}
-    assert payload["category"] == "top"

@@ -1,4 +1,4 @@
-"""按当前轮次重发审核通知（纯文本 + 审核链接，不重新生成图片）。
+"""按当前轮次重发审核卡片（含审核链接，不重新生成图片）。
 
   python scripts/resend_card.py wt26101392
   python scripts/resend_card.py wt26101392 --config D:\\ange_doubao_workspace\\config.yaml
@@ -16,7 +16,10 @@ if str(ROOT / "scripts") not in sys.path:
 
 from pipeline import state  # noqa: E402
 from pipeline.config import load_config  # noqa: E402
-from pipeline.orchestrator import Orchestrator, build_deps  # noqa: E402
+from pipeline.feishu import build_review_card  # noqa: E402
+from pipeline.orchestrator import (IMAGE_SUFFIXES, Orchestrator, _size_status,  # noqa: E402
+                                   build_deps)
+from pipeline.settle import input_root  # noqa: E402
 from pipeline.store import Store  # noqa: E402
 from pipeline.versioning import version_label  # noqa: E402
 from pipeline.workspace import default_root  # noqa: E402
@@ -58,12 +61,30 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         orch = Orchestrator(cfg, store, build_deps(cfg))
         url = orch._review_url(task, task.review_round)
-        lines = [f"{task.product} · {version_label(task.version)} "
-                 + ("已完成并归档，请复核" if task.status == state.ARCHIVED
-                    else "已完成，请审核")]
-        if url:
-            lines.append(f"逐图审核：{url}")
-        message_id = orch.deps.send_text_fn("\n".join(lines))
+        product_dir = Path(task.dir)
+        vdir = orch._version_dir(product_dir, task.version)
+        source = input_root(product_dir, cfg.input_dir)
+
+        def count_images(folder: Path, images_only: bool = False) -> int:
+            if not folder.is_dir():
+                return 0
+            return sum(1 for path in folder.iterdir()
+                       if path.is_file() and
+                       (not images_only or path.suffix.lower() in IMAGE_SUFFIXES))
+
+        size_dir = vdir / "size"
+        has_size = size_dir.is_dir() and any(
+            path.suffix.lower() in IMAGE_SUFFIXES for path in size_dir.iterdir()
+            if path.is_file())
+        stats = {"orig": count_images(source, True),
+                 "refined": count_images(vdir / "refined"),
+                 "douyin": count_images(vdir / "layout", True),
+                 "size": _size_status(vdir, has_size, "") if has_size else ""}
+        card = build_review_card(
+            task.product, task.version, stats, "",
+            review_url=url, console_url=orch._console_url(),
+            archived=task.status == state.ARCHIVED)
+        message_id = orch._call(orch.deps.notify_fn, card)
         print(f"已重发：{task.product} {version_label(task.version)} "
               f"round={task.review_round} msg={message_id}")
         print(f"看板：{url}")

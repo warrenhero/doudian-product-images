@@ -1,8 +1,6 @@
-from pathlib import Path
-
 import check_env
 from pipeline.config import FeishuConfig
-from pipeline.feishu import build_review_card, send_text, upload_image
+from pipeline.feishu import build_review_card, send_card, send_text
 
 
 def test_feishu_identity_defaults_to_bot():
@@ -11,20 +9,15 @@ def test_feishu_identity_defaults_to_bot():
     assert cfg.identity == "bot"
 
 
-def test_review_card_without_callbacks_has_no_actions():
+def test_review_card_is_notification_only_with_links():
     card = build_review_card("p", 1, {"orig": 1, "refined": 2, "douyin": 3}, "summary",
-                             "t1", review_round=1, review_url="https://x/r/t",
-                             console_url="https://x/", callbacks=False)
+                             review_url="https://x/r/t", console_url="https://x/")
     tags = [element["tag"] for element in card["elements"]]
     assert "action" not in tags
     text = card["elements"][0]["text"]["content"]
-    assert "控制台" in text
-
-
-def test_review_card_with_callbacks_keeps_actions():
-    card = build_review_card("p", 1, {"orig": 1, "refined": 2, "douyin": 3}, "summary",
-                             "t1", review_round=1, callbacks=True)
-    assert any(element["tag"] == "action" for element in card["elements"])
+    assert "[逐图审核：选择每张图的最终版本](https://x/r/t)" in text
+    assert "[统一控制台：排队、进度与失败原因](https://x/)" in text
+    assert "审核只走控制台逐图审核页；卡片仅作通知。" in text
 
 
 def test_send_text_omits_as_when_identity_empty():
@@ -51,18 +44,42 @@ def test_send_text_includes_as_when_identity_set():
     assert calls[0][calls[0].index("--as") + 1] == "bot"
 
 
-def test_upload_image_omits_as_by_default(tmp_path: Path):
-    image = tmp_path / "a.jpg"
-    image.write_bytes(b"jpg")
+def test_send_text_retries_without_as_when_identity_rejected():
+    """受限/旧版 lark-cli 拒绝 --as bot 时，去掉 --as 用默认身份重发。"""
     calls = []
+    rejected = (
+        '{\n  "ok": false,\n  "identity": "user",\n  "error": {\n'
+        '    "type": "validation",\n    "subtype": "invalid_argument",\n'
+        '    "message": "--as bot is not permitted in this build (UAT-only)"\n  }\n}\n'
+    )
 
     def run(cmd):
         calls.append(cmd)
-        return 0, '{"image_key": "img_1"}'
+        if "--as" in cmd:
+            return 1, rejected
+        return 0, '{"message_id": "m"}'
 
-    upload_image(image, run, identity="")
+    assert send_text("oc", "hi", run, identity="bot") == "m"
+    assert "--as" in calls[0]
+    assert "--as" not in calls[1]
 
-    assert "--as" not in calls[0]
+
+def test_send_card_retries_without_as_on_unknown_flag():
+    """旧版 lark-cli 不认识 --as 时，同样去掉该参数重发卡片。"""
+    calls = []
+    rejected = '{\n  "ok": false,\n  "error": {\n    "type": "validation",\n' \
+               '    "message": "unknown flag: --as"\n  }\n}\n'
+
+    def run(cmd):
+        calls.append(cmd)
+        if "--as" in cmd:
+            return 1, rejected
+        return 0, '{"message_id": "om_2"}'
+
+    card = build_review_card("p", 1, {"orig": 1, "refined": 1, "douyin": 1}, "")
+    assert send_card("oc", card, run, identity="bot") == "om_2"
+    assert "--as" in calls[0]
+    assert "--as" not in calls[1]
 
 
 def test_check_feishu_accepts_cli_without_auth_status(monkeypatch):

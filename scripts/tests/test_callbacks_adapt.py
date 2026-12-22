@@ -40,11 +40,11 @@ def test_nested_feishu_event_still_parses():
 
     action = parse_action(event)
 
-    assert action == CardAction("t1", 1, "reject_open", "ou_9", 1765000000.0, None, 2)
+    assert action == CardAction("t1", 1, "reject", "ou_9", 1765000000.0, None, 2)
 
 
-def test_flat_reject_with_form_is_a_decision():
-    """带表单的 reject 是提交，不是「只打开表单」。"""
+def test_flat_reject_with_form_keeps_submission():
+    """带表单的 reject 交付 form_value（看板打回流程使用）。"""
     event = {
         "action_value": json.dumps({"task_id": "t1", "version": 1,
                                     "action": "reject", "round": 2}),
@@ -88,7 +88,7 @@ def _orch(tmp_path, callbacks: bool) -> Orchestrator:
         review=SimpleNamespace(auto_archive=False, enabled=False),
         console=SimpleNamespace(enabled=False),
     )
-    deps = SimpleNamespace(archive_finals_fn=None, upload_fn=lambda p: "k",
+    deps = SimpleNamespace(archive_finals_fn=None,
                            notify_fn=lambda card: "m", send_text_fn=lambda text: "ok")
     return Orchestrator(cfg, store, deps, rules_fp="x", clock=lambda: 1000.0)
 

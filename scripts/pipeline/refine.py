@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from pipeline import imaging, metrics, seedream, segment, softkey
+from pipeline import brands, imaging, metrics, seedream, segment, softkey
 from pipeline import prompts as prompt_store
 from pipeline.config import DoubaoConfig
 from pipeline.doubao import DailyLimitReached, RunResult, run_task
@@ -136,6 +136,7 @@ class RefinedAsset:
     color: str = ""
     index: int = 0
     has_background: bool = True
+    brand_avoid: bool = False
 
 
 @dataclass
@@ -360,14 +361,17 @@ def _square_crop_box(img: Image.Image) -> tuple[int, int, int, int]:
     return left, top, left + side, top + side
 
 
-def _prepare_detail_reference(original: Path, work_dir: Path, tag: str) -> Path:
+def _prepare_detail_reference(original: Path, work_dir: Path, tag: str,
+                              avoid_boxes=()) -> Path:
     """生成 1:1 重点取景参考图：非方形原图裁成方形，不补空白。
 
     按可信主体掩膜中心取景，掩膜不可信时居中裁剪；原图已是方形或缺失时原样返回。
+    给定 avoid_boxes 时按品牌标志框避让取景（移动或放大），即使原图是方形也重新裁剪。
     """
     original = Path(original)
     if not original.is_file():
         return original
+    avoid_boxes = tuple(avoid_boxes or ())
     try:
         with Image.open(original) as raw:
             raw.draft("RGB", (_DETAIL_REF_EDGE, _DETAIL_REF_EDGE))
@@ -375,10 +379,18 @@ def _prepare_detail_reference(original: Path, work_dir: Path, tag: str) -> Path:
             rgb = img.convert("RGB")
     except (OSError, ValueError):
         return original
-    if rgb.width == rgb.height:
+    if avoid_boxes:
+        preferred_box = _square_crop_box(rgb)
+        preferred = ((preferred_box[0] + preferred_box[2]) / 2.0,
+                     (preferred_box[1] + preferred_box[3]) / 2.0)
+        crop_box = brands.avoid_crop_box(rgb.size, avoid_boxes,
+                                         preferred_center=preferred)
+        rgb = rgb.crop(crop_box)
+    elif rgb.width == rgb.height:
         rgb.close()
         return original
-    rgb = rgb.crop(_square_crop_box(rgb))
+    else:
+        rgb = rgb.crop(_square_crop_box(rgb))
     rgb.thumbnail((_DETAIL_REF_EDGE, _DETAIL_REF_EDGE), Image.Resampling.LANCZOS)
     target = Path(work_dir) / "refs" / f"{tag}-ref.jpg"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -982,10 +994,12 @@ def refine_product(
     progress: Callable[[int, int, str], None] | None = None,
     reuse: bool = False,
     detail_bg: str = "#EFEFEF",
+    brand_avoid: dict[str, brands.BrandHit] | None = None,
 ) -> RefineResult:
     """精修入口；variants 为 None 时走旧单版本实现，否则按 variants 逐版生成。
 
     reuse 为真时复用工作目录里已有的完整成品，只补缺失或损坏的图（崩溃后续跑）。
+    brand_avoid 为品牌识别命中的细节图：仅这些图调整取景避开品牌标志纽扣。
     """
     if variants is None:
         return _refine_legacy(original, selection, work_dir, cfg, rules, run_fn,
@@ -993,7 +1007,7 @@ def refine_product(
     return _refine_variants(original, selection, work_dir, cfg, rules, run_fn,
                             feedback=feedback or "", only=only, variants=variants,
                             prompts_root=prompts_root, progress=progress, reuse=reuse,
-                            detail_bg=detail_bg)
+                            detail_bg=detail_bg, brand_avoid=brand_avoid)
 
 
 def _subject_crop(rgba: Image.Image) -> Image.Image:
@@ -1091,6 +1105,7 @@ class _Job:
     color: str = ""
     index: int = 0
     has_background: bool = True
+    brand_avoid: bool = False
     extra_target: Path | None = None
     assets: list[RefinedAsset] = field(default_factory=list)
     failure: dict | None = None
@@ -1099,15 +1114,27 @@ class _Job:
 def _job_main(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
               rules: dict, run_fn: RunFn, template: str, feedback: str,
               variant: str, color: str, target: Path, is_tie: bool = False,
-              tone: dict | None = None) -> RefinedAsset:
-    """主图作业：Seedream 生图 + 居中裁切到 1200 + 颜色锚定 + 构图归一 + 软键，落盘 PNG。"""
+              tone: dict | None = None, base_main: Path | None = None,
+              base_color: str = "") -> RefinedAsset:
+    """主图作业：Seedream 生图 + 居中裁切到 1200 + 颜色锚定 + 构图归一 + 软键，落盘 PNG。
+
+    多色款非主推色传入 base_main（主推色成品）：以它作为版型/构图基准，目标色原图只作颜色参考。
+    """
+    use_color_ref = base_main is not None
     prompt = seedream.build_prompt(
         template, part="主图", kind="main", has_background=True,
-        iron=variant == "iron", color=color)
+        iron=variant == "iron", color=color,
+        color_ref=use_color_ref, base_color=base_color if use_color_ref else "")
     if feedback:
         prompt += f"\n\n## 上次未通过的原因（请针对性修正）\n{feedback}\n"
-    product = seedream.generate(original / name, work_dir, prompt, cfg,
-                                run_fn, f"main-{color or 'single'}-{variant}")
+    if use_color_ref:
+        product = seedream.generate(
+            base_main, work_dir, prompt, cfg, run_fn,
+            f"main-{color or 'single'}-{variant}",
+            color_reference=original / name)
+    else:
+        product = seedream.generate(original / name, work_dir, prompt, cfg,
+                                    run_fn, f"main-{color or 'single'}-{variant}")
     # 1:1 主图统一 1200×1200（领带同样走 1200，不再单独出 5982）
     canvas = TIE_CANVAS if is_tie else MAIN_CANVAS
     with Image.open(product) as img:
@@ -1129,18 +1156,29 @@ def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
                 run_fn: RunFn, template: str, feedback: str, variant: str,
                 has_background: bool, index: int, target: Path,
                 detail_bg: str = "#EFEFEF",
-                tone: dict | None = None) -> list[RefinedAsset]:
-    """细节图作业：预取景参考图 → 一次 Seedream 同出 1:1 与 3:4 → 校验比例并缩放落规格 → 锚定落盘。"""
+                tone: dict | None = None,
+                brand_hit: brands.BrandHit | None = None) -> list[RefinedAsset]:
+    """细节图作业：预取景参考图 → 一次 Seedream 同出 1:1 与 3:4 → 校验比例并缩放落规格 → 锚定落盘。
+
+    命中品牌标志的图只调整取景避开带标志纽扣（有坐标框时裁剪参考图，否则提示词避让）。
+    """
+    avoid = bool(brand_hit)
+    avoid_mode = "crop" if (brand_hit and brand_hit.boxes) else (
+        "prompt" if brand_hit else "")
     prompt = seedream.build_prompt(
         template, part="细节图", kind="detail",
         has_background=has_background, iron=variant == "iron",
-        detail_bg=detail_bg)
+        detail_bg=detail_bg, brand_avoid=avoid_mode)
     if feedback:
         prompt += f"\n\n## 上次未通过的原因（请针对性修正）\n{feedback}\n"
     # 无背景材质特写：先逆时针旋转 45°，让水平折痕变成从左下到右上，再交模型补全细节
     rotate = 45.0 if variant == "iron" and not has_background else 0.0
     tag = f"detail-{index}-{variant}"
-    if rotate:
+    if brand_hit is not None and brand_hit.boxes:
+        # 先按品牌标志框避让裁切参考图，再交给 Seedream（需要旋转时由它内部旋转）
+        reference = _prepare_detail_reference(
+            original / name, work_dir, tag, avoid_boxes=brand_hit.boxes)
+    elif rotate:
         reference = original / name
     else:
         reference = _prepare_detail_reference(original / name, work_dir, tag)
@@ -1157,9 +1195,9 @@ def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
     tall_target = _detail_3x4_target(target)
     tall.save(tall_target, "JPEG", quality=95, dpi=(300, 300))
     return [RefinedAsset("detail", variant, target, name, "", index,
-                         has_background=has_background),
+                         has_background=has_background, brand_avoid=avoid),
             RefinedAsset("detail3x4", variant, tall_target, name, "", index,
-                         has_background=has_background)]
+                         has_background=has_background, brand_avoid=avoid)]
 
 
 def _job_wash(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
@@ -1193,6 +1231,7 @@ def _refine_variants(
     progress: Callable[[int, int, str], None] | None = None,
     reuse: bool = False,
     detail_bg: str = "#EFEFEF",
+    brand_avoid: dict[str, brands.BrandHit] | None = None,
 ) -> RefineResult:
     """Seedream 版本化精修：主图按颜色各一版，细节图按用途决定是否调模型。
 
@@ -1208,12 +1247,16 @@ def _refine_variants(
         Path(prompts_root or prompt_store.DEFAULT_ROOT), selection.category)
     tone = _tone_rule(rules)
     selected = None if only is None else {Path(n).name for n in only}
+    avoid_map = {Path(k).name: v for k, v in (brand_avoid or {}).items()}
 
     def wanted(name: str) -> bool:
         return selected is None or Path(name).name in selected
 
     groups = _groups(selection)
     primary = selection.primary_color or groups[0].name
+    if not any(group.name == primary for group in groups):
+        primary = groups[0].name  # 主推色填错/不在分组时退回第一组，避免白底与基准缺失
+    multi = bool(selection.multi_color and len(groups) > 1)
     wash_names = _wash_names(selection)
     is_tie = _is_tie(selection.category, rules)
     failures: list[dict] = []
@@ -1247,13 +1290,16 @@ def _refine_variants(
                 return []
             return [
                 RefinedAsset("detail", job.variant, job.target, job.name, "",
-                             job.index, has_background=job.has_background),
+                             job.index, has_background=job.has_background,
+                             brand_avoid=job.brand_avoid),
                 RefinedAsset("detail3x4", job.variant, extra, job.name, "",
-                             job.index, has_background=job.has_background),
+                             job.index, has_background=job.has_background,
+                             brand_avoid=job.brand_avoid),
             ]
         return [RefinedAsset(job.kind, job.variant, job.target, job.name,
                              job.color, job.index,
-                             has_background=job.has_background)]
+                             has_background=job.has_background,
+                             brand_avoid=job.brand_avoid)]
 
     def execute(job: _Job, count: bool = True) -> None:
         """执行单个作业：可复用直接登记成品；异常只记该图失败。"""
@@ -1285,21 +1331,39 @@ def _refine_variants(
 
     report("")
 
-    # 主图作业：每个颜色一版
-    main_jobs: list[_Job] = []
+    # 主图作业：每个颜色一版；多色款先出主推色作为版型基准，其余颜色只换色不改版型
+    def main_stem(color: str, variant: str) -> str:
+        return (f"主图-{variant_label(variant)}" if not color
+                else f"主图-{color}-{variant_label(variant)}")
+
+    def build_main_job(group: ColorGroup, variant: str,
+                       base_main: Path | None = None,
+                       base_color: str = "") -> _Job:
+        name = group.main
+        stem = main_stem(group.name, variant)
+        target = refined / f"{stem}.png"
+        run = partial(_job_main, original, name, work_dir, cfg, rules, run_fn,
+                      template, feedback, variant, group.name, target,
+                      is_tie=is_tie, tone=tone, base_main=base_main,
+                      base_color=base_color)
+        return _Job("main", "主图", variant, name, stem, target, run,
+                    color=group.name)
+
+    main_order: list[tuple[str, str]] = []
+    main_jobs_map: dict[tuple[str, str], _Job] = {}
+    stage1_main: list[_Job] = []
     for group in groups:
         for variant in variants:
             name = group.main
             if not name or not wanted(name):
                 continue
-            stem = (f"主图-{variant_label(variant)}" if not group.name
-                    else f"主图-{group.name}-{variant_label(variant)}")
-            target = refined / f"{stem}.png"
-            run = partial(_job_main, original, name, work_dir, cfg, rules, run_fn,
-                          template, feedback, variant, group.name, target,
-                          is_tie=is_tie, tone=tone)
-            main_jobs.append(_Job("main", "主图", variant, name, stem, target, run,
-                                  color=group.name))
+            key = (group.name, variant)
+            main_order.append(key)
+            if multi and group.name != primary:
+                continue  # 等主推色主图完成后第二阶段生成
+            job = build_main_job(group, variant)
+            main_jobs_map[key] = job
+            stage1_main.append(job)
 
     # 细节图作业：有背景走模型；faith 版无背景的细节图不调模型，稍后本地处理
     detail_jobs: list[_Job] = []
@@ -1310,13 +1374,15 @@ def _refine_variants(
         for variant in variants:
             if variant == "faith" and not has_background:
                 continue
+            hit = avoid_map.get(Path(name).name)
             stem = f"细节图-{index}-{variant_label(variant)}"
             target = refined / f"{stem}.jpg"
             run = partial(_job_detail, original, name, work_dir, cfg, run_fn,
                           template, feedback, variant, has_background, index, target,
-                          detail_bg=detail_bg, tone=tone)
+                          detail_bg=detail_bg, tone=tone, brand_hit=hit)
             detail_jobs.append(_Job("detail", "细节图", variant, name, stem, target,
                                     run, index=index, has_background=has_background,
+                                    brand_avoid=hit is not None,
                                     extra_target=_detail_3x4_target(target)))
 
     # 水洗标作业：每张原图调用 Seedream 美化，再等比 contain 到白底
@@ -1332,21 +1398,53 @@ def _refine_variants(
             wash_jobs.append(_Job("wash", "水洗标", variant, name, stem, target,
                                   run, index=index))
 
-    jobs = main_jobs + detail_jobs + wash_jobs
-    if jobs:
+    def run_jobs(jobs: list[_Job]) -> None:
+        if not jobs:
+            return
         workers = min(_parallel_tasks(cfg), len(jobs))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(execute, job) for job in jobs]
             for future in futures:
                 future.result()
+        if limit_hit.is_set():
+            raise DailyLimitReached("今天的出图次数已达上限")
+        # 占用降级：线程池结束后对占用失败的图串行重试一次；重试不重复计入 done
+        for job in jobs:
+            if job.failure is not None and _occupied_reason(job.failure.get("reason", "")):
+                execute(job, count=False)
 
-    if limit_hit.is_set():
-        raise DailyLimitReached("今天的出图次数已达上限")
+    run_jobs(stage1_main + detail_jobs + wash_jobs)
 
-    # 占用降级：线程池结束后对占用失败的图串行重试一次；重试不重复计入 done
-    for job in jobs:
-        if job.failure is not None and _occupied_reason(job.failure.get("reason", "")):
-            execute(job, count=False)
+    if multi:
+        primary_paths: dict[str, Path] = {}
+        for job in stage1_main:
+            if job.color != primary:
+                continue
+            for asset in job.assets:
+                if asset.kind == "main":
+                    primary_paths[job.variant] = asset.path
+        for variant in variants:
+            if variant in primary_paths:
+                continue
+            existing = refined / f"{main_stem(primary, variant)}.png"
+            if existing.exists():
+                primary_paths[variant] = existing
+        stage2_main: list[_Job] = []
+        for group in groups:
+            if group.name == primary:
+                continue
+            for variant in variants:
+                key = (group.name, variant)
+                if key not in main_order:
+                    continue
+                base = primary_paths.get(variant)
+                job = build_main_job(group, variant, base_main=base,
+                                     base_color=primary if base is not None else "")
+                main_jobs_map[key] = job
+                stage2_main.append(job)
+        run_jobs(stage2_main)
+
+    main_jobs = [main_jobs_map[key] for key in main_order if key in main_jobs_map]
 
     # 按作业声明顺序收集，assets/failures 顺序不受完成先后影响
     def collect(job: _Job) -> None:
@@ -1433,7 +1531,13 @@ def _refine_variants(
                 continue
             target = refined / f"细节图-{index}-{variant_label(variant)}.jpg"
             try:
-                with imaging.open_upright(original / name) as img:
+                hit = avoid_map.get(Path(name).name)
+                source = original / name
+                if hit is not None and hit.boxes:
+                    source = _prepare_detail_reference(
+                        source, work_dir, f"detail-{index}-{variant}",
+                        avoid_boxes=hit.boxes)
+                with imaging.open_upright(source) as img:
                     rgb = img.convert("RGB")
                     detail = _fit_detail(rgb.copy())
                     tall = _fit_detail_3x4(rgb.copy())
@@ -1442,9 +1546,11 @@ def _refine_variants(
                 tall.save(tall_target, "JPEG", quality=95, dpi=(300, 300))
                 assets.extend([
                     RefinedAsset("detail", variant, target, name, "", index,
-                                 has_background=has_background),
+                                 has_background=has_background,
+                                 brand_avoid=hit is not None),
                     RefinedAsset("detail3x4", variant, tall_target, name, "", index,
-                                 has_background=has_background),
+                                 has_background=has_background,
+                                 brand_avoid=hit is not None),
                 ])
             except Exception as exc:
                 failures.append({"file": name, "variant": variant,
@@ -1460,12 +1566,13 @@ def _refine_variants(
 
     def add_existing(kind: str, variant: str, path: Path | None, original: str = "",
                      color: str = "", index: int = 0,
-                     has_background: bool = True) -> None:
+                     has_background: bool = True, brand_avoid: bool = False) -> None:
         key = (kind, variant, color, index)
         if path is None or key in have or not Path(path).exists():
             return
         assets.append(RefinedAsset(kind, variant, Path(path), original, color, index,
-                                   has_background=has_background))
+                                   has_background=has_background,
+                                   brand_avoid=brand_avoid))
         have.add(key)
 
     for group in groups:
@@ -1483,14 +1590,17 @@ def _refine_variants(
                      "", primary)
     for index, name in enumerate(selection.details, start=1):
         has_background = bool(selection.has_background.get(Path(name).name, True))
+        avoid = Path(name).name in avoid_map
         for variant in variants:
             label = variant_label(variant)
             add_existing("detail", variant,
                          refined / f"细节图-{index}-{label}.jpg",
-                         name, "", index, has_background=has_background)
+                         name, "", index, has_background=has_background,
+                         brand_avoid=avoid)
             add_existing("detail3x4", variant,
                          refined / f"细节图-{index}-{label}-3x4.jpg",
-                         name, "", index, has_background=has_background)
+                         name, "", index, has_background=has_background,
+                         brand_avoid=avoid)
     for index, name in enumerate(wash_names, start=1):
         for variant in variants:
             add_existing("wash", variant,

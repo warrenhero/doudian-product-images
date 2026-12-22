@@ -324,7 +324,7 @@ class Service:
                                     on_ready=lambda: mark_available(state_root(self.cfg), True))
                 except CallbacksNotSubscribed as exc:
                     # 飞书应用没订阅 card.action.trigger：永久性配置问题，重试没有意义。
-                    # 卡片改为不带按钮、审核走控制台，客户不需要做任何配置。
+                    # 待处理卡改为不带按钮、审核走控制台，客户不需要做任何配置。
                     mark_available(state_root(self.cfg), False)
                     _log(f"卡片按钮不可用（{exc}），审核请走控制台")
                     return

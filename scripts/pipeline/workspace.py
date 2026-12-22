@@ -37,7 +37,6 @@ PIP_INDEXES = (
 
 # 模板里的占位文件不搬进工作区
 _SKIP_NAMES = {".gitkeep", "bash.exe.stackdump", "desktop.ini", "Thumbs.db"}
-_IMPORT_CHECK = "import PIL, numpy, cv2, yaml"
 
 
 @dataclass
@@ -149,10 +148,18 @@ def _write_config(root: Path, result: BootstrapResult) -> Path:
     return path
 
 
+def _import_check(platform: str | None = None) -> str:
+    """依赖探测脚本；Windows 托盘还需要 pystray，缺它时控制台正常但托盘不显示。"""
+    names = "PIL, numpy, cv2, yaml"
+    if (platform or sys.platform) == "win32":
+        names += ", pystray"
+    return f"import {names}"
+
+
 def _deps_probe(python: Path) -> tuple[bool, str]:
     """检查依赖是否可导入；不可用时返回最后一个错误行，便于告诉用户卡在哪。"""
     try:
-        proc = subprocess.run([str(python), "-c", _IMPORT_CHECK],
+        proc = subprocess.run([str(python), "-c", _import_check()],
                               capture_output=True, timeout=120, creationflags=no_window())
     except (OSError, subprocess.SubprocessError) as exc:
         return False, str(exc)

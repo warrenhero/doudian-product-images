@@ -9,12 +9,19 @@ import json
 import shutil
 from pathlib import Path
 
+import numpy as np
+from PIL import Image
+
+from pipeline import imaging
 from pipeline.intake import PURPOSES, classified_dir, process_dir
 from pipeline.select import Selection
 
 PURPOSE_IDS = set(PURPOSES)
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
 MAX_COLORS = 4
+# 重复图复核：同角度连拍/微调才允许去重；角度或颜色明显不同时拒绝模型的重复判定
+NEAR_HASH_MAX = 10      # 64 位 dHash 汉明距离上限
+NEAR_COLOR_MAX = 12.0   # 8×8 缩略图 RGB 平均绝对差上限
 
 
 def _sha256(path: Path) -> str:
@@ -23,6 +30,57 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _image_signature(path: Path) -> tuple[int, np.ndarray] | None:
+    """64 位 dHash（结构/角度）+ 8×8 RGB 缩略图（颜色）签名；读图失败返回 None。"""
+    try:
+        with imaging.open_upright(Path(path)) as img:
+            small = img.convert("RGB").resize((32, 32), Image.Resampling.LANCZOS)
+            gray = np.asarray(small.convert("L").resize(
+                (9, 8), Image.Resampling.LANCZOS), dtype=np.int32)
+            bits = 0
+            for row in range(8):
+                for col in range(8):
+                    bits = (bits << 1) | (1 if gray[row, col] > gray[row, col + 1] else 0)
+            colors = np.asarray(small.resize((8, 8), Image.Resampling.LANCZOS),
+                                dtype=np.float32)
+            return bits, colors
+    except Exception:
+        return None
+
+
+def images_near_duplicate(a: Path, b: Path) -> bool:
+    """两张图是否几乎相同（同一角度/构图连拍且颜色一致）。
+
+    读图失败时保守返回 True（不因为复核失败阻断分类）；完全相同文件直接算重复。
+    """
+    try:
+        if _sha256(Path(a)) == _sha256(Path(b)):
+            return True
+    except OSError:
+        return True
+    sig_a, sig_b = _image_signature(a), _image_signature(b)
+    if sig_a is None or sig_b is None:
+        return True
+    hamming = (sig_a[0] ^ sig_b[0]).bit_count()
+    color_diff = float(np.abs(sig_a[1] - sig_b[1]).mean())
+    return hamming <= NEAR_HASH_MAX and color_diff <= NEAR_COLOR_MAX
+
+
+def validate_duplicates(sel: Selection, image_paths: dict[str, Path]) -> list[str]:
+    """复核模型的 duplicates：明显不同角度或不同颜色的图不得判为重复。"""
+    errors: list[str] = []
+    for dup, kept in sel.duplicates.items():
+        dup_path = image_paths.get(dup)
+        kept_path = image_paths.get(kept)
+        if dup_path is None or kept_path is None:
+            continue
+        if not images_near_duplicate(dup_path, kept_path):
+            errors.append(
+                f"重复判定不可靠：{dup} 与 {kept} 的构图/角度或颜色明显不同，"
+                "不同角度、不同颜色不算重复，请分别保留")
+    return errors
 
 
 def canonicalize_selection(sel: Selection, inputs: list[Path]) -> Selection:
@@ -58,7 +116,8 @@ def canonicalize_selection(sel: Selection, inputs: list[Path]) -> Selection:
 
 
 def validate_classification(sel: Selection, inputs: list[Path], rule: dict,
-                            max_colors: int = MAX_COLORS) -> list[str]:
+                            max_colors: int = MAX_COLORS,
+                            image_paths: dict[str, Path] | None = None) -> list[str]:
     """返回违规描述；空列表表示通过。"""
     errors: list[str] = []
     names = {Path(p).name for p in inputs}
@@ -84,6 +143,8 @@ def validate_classification(sel: Selection, inputs: list[Path], rule: dict,
     still_chosen = sorted(set(sel.duplicates) & (chosen | color_images))
     if still_chosen:
         errors.append(f"重复图仍被选入主图/细节图/颜色分组：{'、'.join(still_chosen)}")
+    if image_paths:
+        errors.extend(validate_duplicates(sel, image_paths))
 
     if sel.purposes:
         missing = sorted(names - set(sel.purposes))
@@ -102,6 +163,7 @@ def validate_classification(sel: Selection, inputs: list[Path], rule: dict,
         if len(sel.colors) > max_colors:
             errors.append(f"颜色数超过上限 {max_colors}：{len(sel.colors)}")
         seen: set[str] = set()
+        seen_mains: set[str] = set()
         for color in sel.colors:
             if not color.name:
                 errors.append("颜色缺少名称")
@@ -110,6 +172,13 @@ def validate_classification(sel: Selection, inputs: list[Path], rule: dict,
             seen.add(color.name)
             if color.main not in names:
                 errors.append(f"颜色主图不存在：{color.name}/{color.main}")
+            bad_images = sorted(name for name in color.images if name not in names)
+            if bad_images:
+                errors.append(f"颜色分组包含不存在的图片：{color.name}/{'、'.join(bad_images)}")
+            if color.main:
+                if color.main in seen_mains:
+                    errors.append(f"不同颜色不能共用同一张主图：{color.main}")
+                seen_mains.add(color.main)
 
     limits = rule.get("details")
     if limits and not (limits[0] <= len(sel.details) <= limits[1]):
