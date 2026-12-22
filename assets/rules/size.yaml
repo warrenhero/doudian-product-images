@@ -1,19 +1,27 @@
 # 模特尺码图模板
-# 依据 docs/商品图出图参考/2/尺码信息4码数.jpg 与 尺码信息长图4码.jpg 定稿。
-# 由 pipeline/size_chart.py 用 Pillow 本地渲染：数字原样搬运，不经生图模型改写。
+# 版式依据客户 PSD 样稿（1000×1000 方图 / 750×1000 长图，长图为 0.75 等比缩放）。
+# 精简的内嵌版式声明在 pipeline/size_chart.py 的 TEMPLATE 中，本文件只保留可调字段；
+# 由 Pillow 本地渲染：尺码按 SKU 动态增减，内容整体居中，数字原样搬运不经生图模型改写。
 
 canvases:
   - { size: [750, 1000], file: "尺码图.jpg" }        # 商详第 1 张，宽 750 在 620-1290 区间
   - { size: [1000, 1000], file: "尺码图_方图.jpg" }  # 1:1 方图
 
 fonts:
-  chinese: ["C:/Windows/Fonts/msyh.ttc", "/System/Library/Fonts/PingFang.ttc",
+  chinese: ["C:/Windows/Fonts/Noto Sans SC (TrueType).otf", "C:/Windows/Fonts/msyh.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"]
+  chinese_medium: ["C:/Windows/Fonts/Noto Sans SC Medium (TrueType).otf", "C:/Windows/Fonts/msyh.ttc",
+                   "/System/Library/Fonts/PingFang.ttc",
+                   "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc"]
+  chinese_light: ["C:/Windows/Fonts/msyhl.ttc", "/System/Library/Fonts/PingFang.ttc",
+                  "/usr/share/fonts/opentype/noto/NotoSansCJK-Light.ttc"]
   chinese_bold: ["C:/Windows/Fonts/msyhbd.ttc", "/System/Library/Fonts/PingFang.ttc",
                  "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"]
   latin: ["C:/Windows/Fonts/georgia.ttf", "/System/Library/Fonts/Georgia.ttf",
           "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"]
-  latin_bold: ["C:/Windows/Fonts/georgiab.ttf", "/System/Library/Fonts/Georgia.ttf",
+  latin_bold: ["C:/Windows/Fonts/timesbd.ttf", "C:/Windows/Fonts/georgiab.ttf",
+               "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"]
 
 # 模特信息固定为小美，只有「本款试穿码」随款变化；识别不到时用 trial_default
@@ -64,10 +72,12 @@ weight_ranges:
 title_latin: "MODEL"
 title_cn: "模特信息"
 select_title: "【选择尺码】"
-note: "（温馨提示：平铺测量尺寸数据可能存在 1-3cm 的误差，敬请谅解～）"
+note: "(温馨提示:平铺测量尺寸数据可能存在1-3cm的误差,敬请谅解~)"
 
 colors:
-  ink: "#000000"
+  title: "#080500"
+  body: "#000000"
+  note: "#1B1B1B"
   header_bg: "#000000"
+  header_text: "#FFFFFF"
   row_alt: "#F2F2F2"
-  note: "#8A8A8A"

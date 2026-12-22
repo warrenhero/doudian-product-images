@@ -994,11 +994,13 @@ def refine_product(
     progress: Callable[[int, int, str], None] | None = None,
     reuse: bool = False,
     detail_bg: str = "#EFEFEF",
+    detail_padding: tuple[int, int] = (10, 10),
     brand_avoid: dict[str, brands.BrandHit] | None = None,
 ) -> RefineResult:
     """精修入口；variants 为 None 时走旧单版本实现，否则按 variants 逐版生成。
 
     reuse 为真时复用工作目录里已有的完整成品，只补缺失或损坏的图（崩溃后续跑）。
+    detail_padding 为 3:4 细节图上下纯白留白像素，与 1:1 细节图排版留白标准一致。
     brand_avoid 为品牌识别命中的细节图：仅这些图调整取景避开品牌标志纽扣。
     """
     if variants is None:
@@ -1007,7 +1009,8 @@ def refine_product(
     return _refine_variants(original, selection, work_dir, cfg, rules, run_fn,
                             feedback=feedback or "", only=only, variants=variants,
                             prompts_root=prompts_root, progress=progress, reuse=reuse,
-                            detail_bg=detail_bg, brand_avoid=brand_avoid)
+                            detail_bg=detail_bg, detail_padding=detail_padding,
+                            brand_avoid=brand_avoid)
 
 
 def _subject_crop(rgba: Image.Image) -> Image.Image:
@@ -1156,6 +1159,7 @@ def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
                 run_fn: RunFn, template: str, feedback: str, variant: str,
                 has_background: bool, index: int, target: Path,
                 detail_bg: str = "#EFEFEF",
+                detail_padding: tuple[int, int] = (10, 10),
                 tone: dict | None = None,
                 brand_hit: brands.BrandHit | None = None) -> list[RefinedAsset]:
     """细节图作业：预取景参考图 → 一次 Seedream 同出 1:1 与 3:4 → 校验比例并缩放落规格 → 锚定落盘。
@@ -1191,6 +1195,7 @@ def _job_detail(original: Path, name: str, work_dir: Path, cfg: DoubaoConfig,
     anchor_ref = original / name if has_background else reference
     detail = _anchor_color(detail, anchor_ref, subject_only=has_background, tone=tone)
     tall = _anchor_color(tall, anchor_ref, subject_only=has_background, tone=tone)
+    tall = imaging.pad_detail_image(tall, detail_padding)
     detail.save(target, "JPEG", quality=95, dpi=(300, 300))
     tall_target = _detail_3x4_target(target)
     tall.save(tall_target, "JPEG", quality=95, dpi=(300, 300))
@@ -1231,6 +1236,7 @@ def _refine_variants(
     progress: Callable[[int, int, str], None] | None = None,
     reuse: bool = False,
     detail_bg: str = "#EFEFEF",
+    detail_padding: tuple[int, int] = (10, 10),
     brand_avoid: dict[str, brands.BrandHit] | None = None,
 ) -> RefineResult:
     """Seedream 版本化精修：主图按颜色各一版，细节图按用途决定是否调模型。
@@ -1379,7 +1385,8 @@ def _refine_variants(
             target = refined / f"{stem}.jpg"
             run = partial(_job_detail, original, name, work_dir, cfg, run_fn,
                           template, feedback, variant, has_background, index, target,
-                          detail_bg=detail_bg, tone=tone, brand_hit=hit)
+                          detail_bg=detail_bg, detail_padding=detail_padding,
+                          tone=tone, brand_hit=hit)
             detail_jobs.append(_Job("detail", "细节图", variant, name, stem, target,
                                     run, index=index, has_background=has_background,
                                     brand_avoid=hit is not None,
@@ -1540,7 +1547,8 @@ def _refine_variants(
                 with imaging.open_upright(source) as img:
                     rgb = img.convert("RGB")
                     detail = _fit_detail(rgb.copy())
-                    tall = _fit_detail_3x4(rgb.copy())
+                    tall = imaging.pad_detail_image(
+                        _fit_detail_3x4(rgb.copy()), detail_padding)
                 detail.save(target, "JPEG", quality=95, dpi=(300, 300))
                 tall_target = _detail_3x4_target(target)
                 tall.save(tall_target, "JPEG", quality=95, dpi=(300, 300))

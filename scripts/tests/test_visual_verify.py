@@ -103,6 +103,14 @@ def test_visual_check_prompt_requires_3x4_consistent_with_1to1():
     assert "颜色" in text and "细节" in text
 
 
+def test_visual_check_prompt_allows_standard_white_padding_on_3x4():
+    text = (Path(__file__).resolve().parents[2] / "assets" / "prompts"
+            / "visual_check.md").read_text(encoding="utf-8")
+    assert "标准版式" in text
+    assert "纯白留白边" in text
+    assert "不算大片空白" in text
+
+
 def test_visual_check_prompt_rejects_large_blank_detail_areas():
     text = (Path(__file__).resolve().parents[2] / "assets" / "prompts"
             / "visual_check.md").read_text(encoding="utf-8")

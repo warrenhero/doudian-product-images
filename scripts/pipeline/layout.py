@@ -50,7 +50,7 @@ _COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _DEFAULT_DETAIL_BG = "#EFEFEF"
 _DEFAULT_DETAIL_PADDING = 10
 _DETAIL_PADDING_MAX = 300
-_DETAIL_PADDING_COLOR = "#FFFFFF"
+_DETAIL_PADDING_COLOR = imaging.DETAIL_PADDING_COLOR
 # 与 segment/_background_color 一致的四角取色比例
 _CORNER_RATIO = 0.08
 # 统一背景前的均匀性判定：四角中位色与边缘环偏差超过该值视为满幅/紧裁面料，不改色
@@ -336,6 +336,11 @@ def _detail_options(detail: dict | None) -> tuple[str, tuple[int, int]]:
     return bg, (padding("padding_top"), padding("padding_bottom"))
 
 
+def detail_padding(detail: dict | None) -> tuple[int, int]:
+    """读取配置中的上下留白（默认各 10px），供 1:1 排版与 3:4 成品共用。"""
+    return _detail_options(detail)[1]
+
+
 def _corner_color(rgb: np.ndarray) -> np.ndarray:
     """四角小方块的逐通道中位色，作为当前背景色。"""
     height, width = rgb.shape[:2]
@@ -444,8 +449,7 @@ def render_detail(src: Path, out: Path, bg: str, watermark: dict, rule: dict,
         bg_rgb = ImageColor.getrgb(bg)
         content = _unify_background(content, bg_rgb)
     # 留白边固定纯白，不随细节图背景色变化
-    base = Image.new("RGB", (w, h), ImageColor.getrgb(_DETAIL_PADDING_COLOR))
-    base.paste(content, (0, pad_top))
+    base = imaging.detail_canvas(content, (w, h), (pad_top, pad_bottom))
     _draw_watermark(base, watermark, rule)
     return _save(base, out, rule["dpi"])
 

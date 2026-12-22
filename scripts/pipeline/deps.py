@@ -341,15 +341,17 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
                         if not cached.exists():
                             shutil.copy2(src, cached)
         rule = select_rules.get(selection.category, {})
+        detail_cfg = getattr(cfg, "detail", None)
+        detail_options = asdict(detail_cfg) if detail_cfg is not None else None
         return refine.refine_product(input_root(product_dir, cfg.input_dir), selection, work,
                                      cfg.doubao, rule, run_fn=limited,
                                      feedback=feedback, only=only,
                                      variants=cfg.variants,
                                      prompts_root=prompts_root,
                                      progress=progress, reuse=reuse,
-                                     detail_bg=getattr(
-                                         getattr(cfg, "detail", None),
-                                         "background", "#EFEFEF"),
+                                     detail_bg=getattr(detail_cfg, "background",
+                                                       "#EFEFEF"),
+                                     detail_padding=layout.detail_padding(detail_options),
                                      brand_avoid=brand_avoid)
 
     def size_fn(product_dir: Path, selection: Selection, out_dir: Path) -> list[Path]:

@@ -3,8 +3,9 @@
 豆包视觉只负责把手写/打印的尺码表照片读成 JSON；本模块负责校验、排序与
 按模板渲染。数字一律原样搬运，不补值、不四舍五入、不推算。
 
-模板依据 `docs/商品图出图参考/2/`：
-`尺码信息4码数.jpg`（1000×1000）与 `尺码信息长图4码.jpg`（750×1000）。
+版式来自客户 PSD 样稿（1000×1000 方图 / 750×1000 长图，长图为同一设计按
+0.75 等比缩放）。为控制体积，不内嵌 PSD 或大位图，只把字段、字体、颜色与
+坐标精简成下面的 TEMPLATE 声明，由 Pillow 按实际 SKU 尺码行数动态排版并整体居中。
 """
 
 import json
@@ -12,7 +13,7 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from pipeline.select import _iter_json_objects, _strip_fence
 
@@ -21,6 +22,81 @@ SIZE_ORDER = ("XXS", "XS", "S", "M", "L", "XL", "XXL", "XXXL")
 
 # 中间缺值时的占位符，不用 0 或空白，避免被当成实测尺寸
 EMPTY_CELL = "—"
+
+# 内嵌尺码图模板（约 2KB）。基准画布 1000×1000，其他画幅按宽度等比缩放；
+# 坐标单位为 1000×1000 基准像素，动态行数变化后整块内容会按实际视觉边界居中。
+TEMPLATE = {
+    "design_width": 1000,
+    "canvases": [
+        {"size": [750, 1000], "file": "尺码图.jpg"},
+        {"size": [1000, 1000], "file": "尺码图_方图.jpg"},
+    ],
+    "texts": {
+        "title_latin": "MODEL",
+        "title_cn": "模特信息",
+        "select_title": "【选择尺码】",
+        "header_first": "尺寸",
+        "note": "(温馨提示:平铺测量尺寸数据可能存在1-3cm的误差,敬请谅解~)",
+        "info_line1": "身高: {height}cm   体重: {weight}kg   胸围: {bust}cm    臀围: {hip}cm",
+        "info_line2": "腰围: {waist}cm    本款试穿: {trial}码",
+    },
+    "colors": {
+        "title": "#080500",
+        "body": "#000000",
+        "note": "#1B1B1B",
+        "header_bg": "#000000",
+        "header_text": "#FFFFFF",
+        "pill_bg": "#000000",
+        "pill_text": "#FFFFFF",
+        "row_alt": "#F2F2F2",
+        "background": "#FFFFFF",
+    },
+    "fonts": {
+        "chinese": ["C:/Windows/Fonts/Noto Sans SC (TrueType).otf",
+                    "C:/Windows/Fonts/msyh.ttc",
+                    "/System/Library/Fonts/PingFang.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"],
+        "chinese_medium": ["C:/Windows/Fonts/Noto Sans SC Medium (TrueType).otf",
+                           "C:/Windows/Fonts/msyh.ttc",
+                           "/System/Library/Fonts/PingFang.ttc",
+                           "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc"],
+        "chinese_light": ["C:/Windows/Fonts/msyhl.ttc",
+                          "/System/Library/Fonts/PingFang.ttc",
+                          "/usr/share/fonts/opentype/noto/NotoSansCJK-Light.ttc"],
+        "chinese_bold": ["C:/Windows/Fonts/msyhbd.ttc",
+                         "/System/Library/Fonts/PingFang.ttc",
+                         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"],
+        "latin": ["C:/Windows/Fonts/georgia.ttf",
+                  "/System/Library/Fonts/Georgia.ttf",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"],
+        "latin_bold": ["C:/Windows/Fonts/timesbd.ttf",
+                       "C:/Windows/Fonts/georgiab.ttf",
+                       "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
+                       "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"],
+    },
+    "model": {
+        "name": "小美", "height": 173, "weight": 53, "bust": 74,
+        "hip": 94, "waist": 66, "trial_default": "S",
+    },
+    "layout": {
+        "elements": [
+            {"field": "title_latin", "font": "latin_bold", "size": 58, "center_y": 141.5, "color": "title"},
+            {"field": "title_cn", "font": "chinese", "size": 37, "center_y": 193.5, "color": "title"},
+            {"field": "model_name", "font": "chinese", "size": 33.5, "center_y": 267, "color": "pill_text",
+             "pill": {"top": 235, "width": 168, "height": 63, "fill": "pill_bg"}},
+            {"field": "info_line1", "font": "chinese", "size": 24.5, "center_y": 357, "color": "body"},
+            {"field": "info_line2", "font": "chinese", "size": 24.5, "center_y": 409.5, "color": "body"},
+            {"field": "select_title", "font": "chinese", "size": 37, "center_y": 503, "color": "title"},
+        ],
+        "table": {
+            "top": 556, "width": 872, "header_height": 67, "row_height": 69.6, "gap": 24,
+            "header_font": "chinese_medium", "header_size": 26.5, "header_color": "header_text",
+            "header_bg": "header_bg", "cell_font": "chinese_medium", "cell_size": 26.5,
+            "cell_color": "body", "row_alt": "row_alt",
+        },
+        "note": {"font": "chinese_light", "size": 22.5, "color": "note"},
+    },
+}
 
 
 class SizeChartError(ValueError):
@@ -263,7 +339,7 @@ def _fmt(value: float) -> str:
     return str(int(value)) if float(value).is_integer() else f"{value:g}"
 
 
-FONT_ROLES = ("chinese", "chinese_bold", "latin", "latin_bold")
+FONT_ROLES = ("chinese", "chinese_medium", "chinese_light", "chinese_bold", "latin", "latin_bold")
 
 
 def with_font(rule: dict, font: str | Path | None) -> dict:
@@ -284,7 +360,7 @@ def with_font(rule: dict, font: str | Path | None) -> dict:
     return updated
 
 
-def _font(paths, size: int) -> ImageFont.FreeTypeFont:
+def _font(paths, size: float) -> ImageFont.FreeTypeFont:
     """按顺序找第一个可用的字体文件；都没有时报错，不退回点阵字体。"""
     if isinstance(paths, str):
         paths = [paths]
@@ -294,7 +370,7 @@ def _font(paths, size: int) -> ImageFont.FreeTypeFont:
                 return ImageFont.truetype(str(path), size)
             except OSError:
                 continue
-    raise SizeChartError("找不到可用字体，请检查 rules/size.yaml 的 fonts")
+    raise SizeChartError("找不到可用字体，请检查内嵌模板或 rules/size.yaml 的 fonts")
 
 
 def _tracked(draw: ImageDraw.ImageDraw, text: str, font, cx: float, top: float,
@@ -315,59 +391,19 @@ def _draw_center(draw: ImageDraw.ImageDraw, text: str, font, cx: float, top: flo
 
 
 def _render(table: SizeTable, rule: dict, width: int, height: int) -> Image.Image:
-    """按参考模板渲染一张；所有坐标按画布高宽比例计算，方图/长图共用。"""
-    canvas = Image.new("RGB", (width, height), "#FFFFFF")
-    draw = ImageDraw.Draw(canvas)
-    fonts = rule.get("fonts") or {}
-    colors = rule.get("colors") or {}
-    ink = colors.get("ink", "#000000")
-    note_ink = colors.get("note", "#8A8A8A")
+    """按内嵌模板渲染一张：支持 2-6+ 尺码行动态增减并保持整体居中。"""
+    layout = TEMPLATE["layout"]
+    table_layout = layout["table"]
+    colors = {**TEMPLATE["colors"], **(rule.get("colors") or {})}
+    fonts = {**TEMPLATE["fonts"], **(rule.get("fonts") or {})}
+    texts = {**TEMPLATE["texts"], **{key: rule[key] for key in (
+        "title_latin", "title_cn", "select_title", "note") if key in rule}}
+    model = {**TEMPLATE["model"], **(rule.get("model") or {})}
 
-    def size_of(ratio: float) -> int:
-        return max(10, round(height * ratio))
-
-    latin = _font(fonts.get("latin"), size_of(0.052))
-    latin_bold = _font(fonts.get("latin_bold"), size_of(0.052))
-    cn_title = _font(fonts.get("chinese"), size_of(0.030))
-    cn_info = _font(fonts.get("chinese"), size_of(0.021))
-    cn_select = _font(fonts.get("chinese"), size_of(0.029))
-    cn_note = _font(fonts.get("chinese"), size_of(0.016))
-    cn_pill = _font(fonts.get("chinese_bold"), size_of(0.024))
-
-    cx = width / 2
-    _tracked(draw, rule.get("title_latin", "MODEL"), latin_bold, cx,
-             height * 0.105, ink, size_of(0.052) * 0.16)
-    _draw_center(draw, rule.get("title_cn", "模特信息"), cn_title, cx, height * 0.162, ink)
-
-    model = rule.get("model") or {}
-    pill_w = width * 0.13
-    pill_h = height * 0.050
-    pill_top = height * 0.205
-    draw.rounded_rectangle([cx - pill_w / 2, pill_top, cx + pill_w / 2, pill_top + pill_h],
-                           radius=pill_h / 2, fill=ink)
-    _draw_center(draw, str(model.get("name") or ""), cn_pill, cx,
-                 pill_top + pill_h * 0.18, "#FFFFFF")
-
-    line1 = "  ".join([
-        f"身高:{model.get('height', 0)}cm",
-        f"体重:{model.get('weight', 0)}kg",
-        f"胸围:{model.get('bust', 0)}cm",
-        f"臀围:{model.get('hip', 0)}cm",
-    ])
-    line2 = "  ".join([
-        f"腰围:{model.get('waist', 0)}cm",
-        f"本款试穿:{table.trial_size or model.get('trial_default', 'S')}码",
-    ])
-    _draw_center(draw, line1, cn_info, cx, height * 0.276, ink)
-    _draw_center(draw, line2, cn_info, cx, height * 0.322, ink)
-    _draw_center(draw, rule.get("select_title", "【选择尺码】"), cn_select, cx,
-                 height * 0.420, ink)
-
-    # ---- 表格 ----
     weights = weight_values(table, rule)
-    headers = ["尺寸"] + [row.label for row in table.rows]
+    headers = [texts["header_first"]] + [row.label for row in table.rows]
     if weights:
-        headers.append(rule.get("weight_column", "体重"))
+        headers.append(str(rule.get("weight_column") or "体重"))
     data_rows: list[list[str]] = []
     for index, size in enumerate(table.sizes):
         cells = [size]
@@ -378,35 +414,137 @@ def _render(table: SizeTable, rule: dict, width: int, height: int) -> Image.Imag
             cells.append(weights[index])
         data_rows.append(cells)
 
-    table_top = height * 0.505
-    note_top = height * 0.880
-    table_w = width * 0.826
-    left = (width - table_w) / 2
-    col_w = table_w / len(headers)
-    header_h = height * 0.060
-    room = note_top - height * 0.020 - (table_top + header_h)
-    row_h = min(height * 0.058, room / max(1, len(data_rows)))
-    cell_size = max(11, min(size_of(0.026), int(col_w * 0.42), int(row_h * 0.52)))
-    cell_font = _font(fonts.get("chinese"), cell_size)
-    head_font = _font(fonts.get("chinese_bold"), max(11, int(cell_size * 1.02)))
+    trial = table.trial_size or str(model.get("trial_default") or "S")
+    ctx = {
+        "name": model.get("name") or "",
+        "height": model.get("height", 0), "weight": model.get("weight", 0),
+        "bust": model.get("bust", 0), "hip": model.get("hip", 0),
+        "waist": model.get("waist", 0), "trial": trial,
+    }
+    field_texts = {
+        "title_latin": texts["title_latin"],
+        "title_cn": texts["title_cn"],
+        "model_name": str(ctx["name"]),
+        "info_line1": texts["info_line1"].format(**ctx),
+        "info_line2": texts["info_line2"].format(**ctx),
+        "select_title": texts["select_title"],
+    }
 
-    draw.rectangle([left, table_top, left + table_w, table_top + header_h], fill=ink)
+    scale = width / TEMPLATE["design_width"]
+    row_count = len(data_rows)
+    header_h_base = table_layout["header_height"]
+    table_top_base = table_layout["top"]
+    table_bottom_base = table_top_base + header_h_base + row_count * table_layout["row_height"]
+    gap_base = table_layout["gap"]
+
+    # 尺码过多时按高度上限等比缩小，避免内容越出画布
+    min_margin = max(8, round(width * 0.012))
+    est_height = (table_bottom_base + gap_base + 26 - 118) * scale
+    available = max(1, height - 2 * min_margin)
+    if est_height > available:
+        scale *= available / est_height
+
+    font_cache: dict[tuple[str, float], ImageFont.FreeTypeFont] = {}
+
+    def font(role: str, base_size: float) -> ImageFont.FreeTypeFont:
+        px = max(1.0, round(base_size * scale, 2))
+        key = (role, px)
+        if key not in font_cache:
+            font_cache[key] = _font(fonts.get(role), px)
+        return font_cache[key]
+
+    def span(base: float) -> float:
+        return base * scale
+
+    probe = ImageDraw.Draw(Image.new("L", (1, 1)))
+    note = texts.get("note")
+    note_font = font(layout["note"]["font"], layout["note"]["size"]) if note else None
+    note_box = probe.textbbox((0, 0), note, font=note_font) if note else None
+
+    # 先按视觉包围盒计算整块内容的上下边界，再整体垂直居中
+    top_edges: list[float] = []
+    for element in layout["elements"]:
+        text = field_texts.get(element["field"]) or ""
+        pill = element.get("pill")
+        if pill:
+            top_edges.append(span(pill["top"]))
+        if text:
+            fnt = font(element["font"], element["size"])
+            box = probe.textbbox((0, 0), text, font=fnt)
+            top_edges.append(span(element["center_y"]) - (box[3] - box[1]) / 2)
+    content_top = min(top_edges) if top_edges else span(table_top_base)
+    content_bottom = span(table_bottom_base)
+    if note and note_box:
+        content_bottom += span(gap_base) + (note_box[3] - note_box[1])
+    offset_y = (height - (content_bottom - content_top)) / 2 - content_top
+
+    background = colors["background"]
+    canvas = Image.new("RGB", (width, height), background)
+    draw = ImageDraw.Draw(canvas)
+    cx = width / 2
+
+    def draw_centered(text: str, fnt: ImageFont.FreeTypeFont, center_x: float,
+                      center_y: float, fill: str) -> None:
+        if not text:
+            return
+        box = draw.textbbox((0, 0), text, font=fnt)
+        x = center_x - (box[0] + box[2]) / 2
+        y = center_y - (box[1] + box[3]) / 2
+        draw.text((x, y), text, font=fnt, fill=fill)
+
+    for element in layout["elements"]:
+        text = field_texts.get(element["field"]) or ""
+        fnt = font(element["font"], element["size"])
+        center_y = span(element["center_y"]) + offset_y
+        pill = element.get("pill")
+        if pill:
+            pill_w, pill_h = span(pill["width"]), span(pill["height"])
+            left, top = cx - pill_w / 2, span(pill["top"]) + offset_y
+            draw.ellipse([round(left), round(top), round(left + pill_w) - 1,
+                          round(top + pill_h) - 1], fill=colors[pill["fill"]])
+        draw_centered(text, fnt, cx, center_y, colors[element["color"]])
+
+    table_w = round(span(table_layout["width"]))
+    table_left = (width - table_w) // 2
+    col_w = table_w / max(1, len(headers))
+
+    def y_at(base: float) -> int:
+        return round(span(base) + offset_y)
+
+    header_top = y_at(table_top_base)
+    header_bottom = y_at(table_top_base + header_h_base)
+    draw.rectangle([table_left, header_top, table_left + table_w - 1, header_bottom - 1],
+                   fill=colors[table_layout["header_bg"]])
+    header_font = font(table_layout["header_font"], table_layout["header_size"])
     for index, header in enumerate(headers):
-        _draw_center(draw, header, head_font, left + col_w * (index + 0.5),
-                     table_top + header_h * 0.22, "#FFFFFF")
+        draw_centered(header, header_font, table_left + col_w * (index + 0.5),
+                      (header_top + header_bottom) / 2, colors[table_layout["header_color"]])
 
-    row_alt = colors.get("row_alt", "#F2F2F2")
+    cell_font = font(table_layout["cell_font"], table_layout["cell_size"])
     for r, cells in enumerate(data_rows):
-        top = table_top + header_h + r * row_h
+        top = y_at(table_top_base + header_h_base + r * table_layout["row_height"])
+        bottom = y_at(table_top_base + header_h_base + (r + 1) * table_layout["row_height"])
         if r % 2 == 1:
-            draw.rectangle([left, top, left + table_w, top + row_h], fill=row_alt)
+            draw.rectangle([table_left, top, table_left + table_w - 1, bottom - 1],
+                           fill=colors[table_layout["row_alt"]])
         for c, text in enumerate(cells):
-            _draw_center(draw, text, cell_font, left + col_w * (c + 0.5),
-                         top + row_h * 0.22, ink)
+            draw_centered(text, cell_font, table_left + col_w * (c + 0.5),
+                          (top + bottom) / 2, colors[table_layout["cell_color"]])
 
-    note = rule.get("note")
-    if note:
-        _draw_center(draw, note, cn_note, cx, note_top, note_ink)
+    if note and note_font and note_box:
+        note_top = y_at(table_bottom_base) + span(gap_base)
+        note_center = note_top + (note_box[3] - note_box[1]) / 2
+        draw_centered(note, note_font, cx, note_center, colors[layout["note"]["color"]])
+
+    # 按实际非背景像素的视觉 bbox 重新居中，确保上下、左右留白相等
+    blank = Image.new("RGB", (width, height), background)
+    bbox = ImageChops.difference(canvas, blank).getbbox()
+    if bbox:
+        content = canvas.crop(bbox)
+        bw, bh = content.size
+        centered = Image.new("RGB", (width, height), background)
+        centered.paste(content, ((width - bw) // 2, (height - bh) // 2))
+        canvas = centered
     return canvas
 
 
@@ -415,7 +553,8 @@ def render(table: SizeTable, rule: dict, out_dir: Path) -> list[Path]:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     outputs: list[Path] = []
-    for spec in (rule.get("canvases") or []):
+    specs = rule["canvases"] if "canvases" in rule else TEMPLATE["canvases"]
+    for spec in (specs or []):
         width, height = spec["size"]
         image = _render(table, rule, int(width), int(height))
         path = out_dir / spec["file"]

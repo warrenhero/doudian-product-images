@@ -7,6 +7,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from pipeline import refine, seedream, staging, verify
+from pipeline.config import DetailConfig
 from pipeline.doubao import RunResult
 from pipeline.orchestrator import Orchestrator
 from pipeline.refine import RefineResult, RefinedAsset, refine_product
@@ -101,7 +102,8 @@ def test_refine_detail_outputs_both_ratios_without_cropping(tmp_path, monkeypatc
 
     result = refine_product(
         tmp_path, selection, tmp_path / "work", cfg, {}, run_fn=lambda *_a, **_k: None,
-        variants=("iron",), prompts_root=_prompts(tmp_path), detail_bg="#EFEFEF")
+        variants=("iron",), prompts_root=_prompts(tmp_path), detail_bg="#EFEFEF",
+        detail_padding=(0, 0))
 
     assert result.failures == []
     assert [a.kind for a in result.assets] == ["detail", "detail3x4"]
@@ -118,6 +120,53 @@ def test_refine_detail_outputs_both_ratios_without_cropping(tmp_path, monkeypatc
         corner = img.convert("RGB").getpixel((1, 1))
         assert max(corner) < 80, corner
     assert "1:1" in seen_prompt[0] and "3:4" in seen_prompt[0]
+
+
+@pytest.mark.parametrize("kwargs, top, bottom", [
+    ({}, 10, 10),
+    ({"detail_padding": (4, 6)}, 4, 6),
+])
+def test_refine_detail_3x4_applies_white_padding(
+    tmp_path, monkeypatch, kwargs, top, bottom
+):
+    """3:4 成品按 1:1 同一留白标准加纯白上下边，默认各 10px。"""
+    src = tmp_path / "d.jpg"
+    Image.new("RGB", (40, 40), (220, 220, 220)).save(src)
+
+    def fake_pair(original, work_dir, prompt, cfg, run_fn, tag, max_edge=4000,
+                  rotate=0.0):
+        base = Path(work_dir) / "seedream" / tag / "out"
+        base.mkdir(parents=True, exist_ok=True)
+        sp, tp = base / "square.jpg", base / "tall.jpg"
+        Image.new("RGB", (40, 40), (239, 239, 239)).save(sp, "JPEG", quality=95)
+        tall = Image.new("RGB", (30, 40), (180, 60, 60))
+        draw = ImageDraw.Draw(tall)
+        draw.rectangle((0, 0, 29, 2), fill=(10, 10, 10))
+        draw.rectangle((0, 37, 29, 39), fill=(10, 10, 10))
+        tall.save(tp, "JPEG", quality=95)
+        return sp, tp
+
+    monkeypatch.setattr(refine, "DETAIL_SIZE", (40, 40))
+    monkeypatch.setattr(refine, "DETAIL_3X4_SIZE", (30, 40))
+    monkeypatch.setattr(refine, "_anchor_color", lambda img, *a, **k: img)
+    monkeypatch.setattr(refine.seedream, "generate_detail_pair", fake_pair)
+    cfg = SimpleNamespace(work_max_edge=2000, parallel_tasks=1)
+    selection = Selection(main="", details=["d.jpg"], has_background={"d.jpg": True})
+
+    result = refine_product(
+        tmp_path, selection, tmp_path / "work", cfg, {}, run_fn=lambda *_a, **_k: None,
+        variants=("iron",), prompts_root=_prompts(tmp_path), **kwargs)
+
+    assert result.failures == []
+    tall = next(a.path for a in result.assets if a.kind == "detail3x4")
+    with Image.open(tall) as img:
+        assert img.size == (30, 40)
+        rgb = img.convert("RGB")
+        for y in list(range(top)) + list(range(40 - bottom, 40)):
+            pixel = rgb.getpixel((15, y))
+            assert min(pixel) >= 245, (y, pixel)
+        r, g, b = rgb.getpixel((15, 20))
+        assert r > 140 and g < 100 and b < 100, (r, g, b)
 
 
 def test_refine_detail_resizes_matching_ratios_to_target_pixels(tmp_path, monkeypatch):
@@ -221,6 +270,27 @@ def test_verify_detail_3x4_runs_full_detail_checks(tmp_path):
     assert "exposure" in black_verdict.failed
 
 
+def test_verify_detail_3x4_ignores_standard_white_padding_bars(tmp_path):
+    """3:4 验证按配置剥离上下标准白边，不把纯白留白误算进四角/曝光指标。"""
+    rules = load_rule("verify", Path(__file__).resolve().parents[2] / "assets" / "rules")
+    original = _jpeg(tmp_path / "orig.jpg", (900, 1200), color=(230, 230, 230))
+    padded = Image.new("RGB", (900, 1200), (255, 255, 255))
+    padded.paste(Image.new("RGB", (900, 1170), (230, 230, 230)), (0, 20))
+    path = tmp_path / "padded.jpg"
+    padded.save(path, "JPEG", quality=95)
+
+    verdict = verify.verify_detail_3x4(path, original, rules, padding=(20, 10))
+    assert verdict.passed is True, verdict.failed
+    stripped_corner = next(m for m in verdict.results if m.name == "corner")
+    assert stripped_corner.passed is True
+    assert abs(stripped_corner.value - 230) <= 1
+
+    unstripped = verify.verify_detail_3x4(path, original, rules)
+    raw_corner = next(m for m in unstripped.results if m.name == "corner")
+    assert raw_corner.passed is False
+    assert raw_corner.value > 230
+
+
 def test_orchestrator_verifies_detail_3x4_with_original_and_rules(tmp_path, monkeypatch):
     product = tmp_path / "产品A"
     source = product / "01_原始资料"
@@ -237,19 +307,21 @@ def test_orchestrator_verifies_detail_3x4_with_original_and_rules(tmp_path, monk
     expected = Verdict(False, [MetricResult("exposure", None, False, "近黑")],
                        ["exposure"], [])
 
-    def fake_verify(path, original, rules):
-        called["args"] = (Path(path), Path(original), rules)
+    def fake_verify(path, original, rules, *, padding=(0, 0)):
+        called["args"] = (Path(path), Path(original), rules, tuple(padding))
         return expected
 
     monkeypatch.setattr(verify, "verify_detail_3x4", fake_verify)
     orch = object.__new__(Orchestrator)
-    orch.cfg = SimpleNamespace(input_dir="01_原始资料", verify={"detail_size": [1200, 1200]})
+    orch.cfg = SimpleNamespace(
+        input_dir="01_原始资料", verify={"detail_size": [1200, 1200]},
+        detail=DetailConfig(background="#EFEFEF", padding_top=25, padding_bottom=5))
     orch.deps = SimpleNamespace()
 
     results = orch._verify(product, selection, refined, tmp_path / "v1", 1)
 
     assert called["args"] == (tall_out, source / "细节1.jpg",
-                              {"detail_size": [1200, 1200]})
+                              {"detail_size": [1200, 1200]}, (25, 5))
     assert results == [("细节1.jpg（3:4）", expected)]
 
 

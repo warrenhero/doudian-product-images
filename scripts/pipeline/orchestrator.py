@@ -783,9 +783,12 @@ class Orchestrator:
         for name in sorted(size_chart.size_sources(selection)):
             path = source / Path(name).name
             digest.update(f"{path.name}\n{_file_sha256(path)}\n".encode("utf-8"))
-        # 字体设置变化时不能复用旧尺码图成品
+        # 字体设置或内嵌版式变化时不能复用旧尺码图成品
         chosen_font = str(getattr(getattr(self.cfg, "fonts", None), "size_chart", "") or "")
         digest.update(f"size_font:{chosen_font.strip()}\n".encode("utf-8"))
+        template_json = json.dumps(size_chart.TEMPLATE, sort_keys=True,
+                                   ensure_ascii=False, separators=(",", ":"))
+        digest.update(f"size_template:{template_json}\n".encode("utf-8"))
         return digest.hexdigest()
 
     def _run_size(self, tid: str, product_dir: Path, selection: Selection, vdir: Path,
@@ -905,10 +908,14 @@ class Orchestrator:
                     results.append((asset.original,
                                     self.deps.verify_detail_fn(asset.path, original)))
                 elif asset.kind == "detail3x4" and original is not None:
+                    detail_cfg = getattr(self.cfg, "detail", None)
+                    detail_options = (asdict(detail_cfg)
+                                      if detail_cfg is not None else None)
                     results.append((f"{asset.original or asset.path.name}"
                                     f"{visual_verify.SUFFIX_3X4}",
                                     verify.verify_detail_3x4(
-                                        asset.path, original, self.cfg.verify)))
+                                        asset.path, original, self.cfg.verify,
+                                        padding=layout.detail_padding(detail_options))))
                 elif asset.kind == "wash":
                     # 水洗标是干净的 1:1 成品，只做基础尺寸/画幅检查
                     results.append((asset.original or asset.path.name,

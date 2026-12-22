@@ -289,11 +289,13 @@ def _size_detail_3x4(product: Path, img: Image.Image) -> MetricResult:
     )
 
 
-def verify_detail_3x4(product: Path, original: Path, rules: dict) -> Verdict:
+def verify_detail_3x4(product: Path, original: Path, rules: dict,
+                      padding: tuple[int, int] = (0, 0)) -> Verdict:
     """细节图 3:4 验收：比例/尺寸 + 与 1:1 细节图相同的阻断项。
 
     3:4 由 Seedream 独立构图生成，除画幅比例与像素规格外，还要按原图校验
-    曝光、高光、四角、色偏、色差、纹理与部件计数。
+    曝光、高光、四角、色偏、色差、纹理与部件计数。padding 为成品上下标准
+    纯白留白边像素，画面指标按剥去留白后的内容区计算，避免白边误判四角/曝光。
     """
     product = Path(product)
     original = Path(original)
@@ -308,11 +310,16 @@ def verify_detail_3x4(product: Path, original: Path, rules: dict) -> Verdict:
     width, height = product_img.size
     ratio = width / height if height else 0.0
     ratio_ok = bool(abs(ratio - DETAIL_3X4_RATIO) <= _RATIO_TOLERANCE)
+    pad_top = max(0, int(padding[0])) if padding else 0
+    pad_bottom = max(0, int(padding[1])) if padding else 0
+    content_img = product_img
+    if (pad_top or pad_bottom) and pad_top + pad_bottom < height:
+        content_img = product_img.crop((0, pad_top, width, height - pad_bottom))
     results = [
         MetricResult("ratio", ratio, ratio_ok,
                      f"比例 {ratio:.3f}（要求 {DETAIL_3X4_RATIO:.2f}，偏差 ≤1%）"),
         _size_detail_3x4(product, product_img),
-        *_detail_metric_results(product_img, original_img, rules),
+        *_detail_metric_results(content_img, original_img, rules),
     ]
     return _verdict(results)
 
