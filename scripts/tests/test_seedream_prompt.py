@@ -81,6 +81,15 @@ def test_detail_background_defaults_to_efefef_and_respects_config():
     assert "#112233" in custom and "17,34,51" in custom
 
 
+def test_detail_background_prompt_forbids_smears_brush_marks_and_patchiness():
+    prompt = _build("detail", "细节图", background=True)
+    for text in ("涂抹", "笔触", "修补", "色块", "明暗不均"):
+        assert text in prompt, text
+    # 无背景的面料特写不出现换纯色背景的约束
+    material = _build("detail", "细节图", background=False)
+    assert "涂抹" not in material
+
+
 def test_detail_prompt_enforces_material_and_part_fidelity():
     for iron in (True, False):
         prompt = _build("detail", "细节图", iron=iron)

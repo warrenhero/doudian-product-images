@@ -17,6 +17,13 @@ def test_visual_check_has_severe_structure_rules_and_no_old_pairs():
     assert "纯白" not in text
 
 
+def test_visual_check_rejects_uneven_or_smeared_detail_background():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("背景颜色均匀", "涂抹", "笔触", "修补", "色块", "渐变", "明暗不均"):
+        assert word in text, word
+    assert "细节图背景" in text and "passed:false" in text
+
+
 def test_crop_plan_prompt_requires_normalized_json_without_outpaint():
     text = (ROOT / "assets/prompts/crop_plan.md").read_text(encoding="utf-8")
     for word in ("{{kind}}", "{{image}}", "crop_1x1", "crop_3x4",
