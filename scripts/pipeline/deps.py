@@ -16,18 +16,17 @@ from pathlib import Path
 from typing import Callable
 
 from pipeline import (audit, brands, classify, feishu, imaging, intake, layout,
-                      refine, size_chart, staging, uncropped, verify, visual_verify)
+                      seedream, single_pass, size_chart, staging)
 from pipeline import prompts as prompt_store
 from pipeline.config import Config
-from pipeline.doubao import (DailyLimit, DailyLimitReached, _default_exec, command,
-                             is_occupied, is_quota_exhausted,
-                             is_service_unavailable, run_task)
+from pipeline.doubao import (DailyLimit, DailyLimitReached, DoubaoOccupied,
+                             _default_exec, command, is_occupied,
+                             is_quota_exhausted, is_service_unavailable, run_task)
 from pipeline.refine import RefineResult
 from pipeline.rules import load_rule
 from pipeline.select import Selection, parse_selection, render_prompt
 from pipeline.settle import input_root
 from pipeline.state_paths import DAILY_LIMIT_FILE as _STATE_DAILY_LIMIT_FILE, state_file
-from pipeline.verify import Verdict
 
 ROOT = Path(__file__).resolve().parents[2]
 OCCUPIED_ATTEMPTS = 3
@@ -44,12 +43,6 @@ def product_key(product_dir: Path) -> Path:
     """暂存目录的款键 <日期>/<款名>（spec §5.4），用于 staging、_work、_select 三处。"""
     product_dir = Path(product_dir)
     return Path(product_dir.parent.name) / product_dir.name
-
-
-class DoubaoOccupied(RuntimeError):
-    """豆包连续被占用、选图放弃；该款记 failed，原因 doubao_occupied，计入连续失败暂停。"""
-
-
 
 
 def _fresh_dir(path: Path) -> Path:
@@ -97,24 +90,20 @@ class Deps:
     """编排器的外部依赖，真实实现见 build_deps，测试替换为桩。
 
     select_fn(product_dir, version) -> Selection（豆包占用由它内部重试，仍占用则抛 DoubaoOccupied）
-    refine_fn(product_dir, selection, version, *, feedback, only, progress, reuse) -> RefineResult
-        （逐图失败记入 failures，不抛；progress(done, total, current) 上报逐张进度；
-          reuse 为真时复用已有成品，只补缺失的图）
-    verify_main_fn(product, original, category) -> Verdict
-    verify_detail_fn(product, original) -> Verdict
+    generate_fn(product_dir, selection, version, *, feedback, only, progress, reuse, brand_avoid) -> RefineResult
+        （单链路生图与本地裁切：逐图失败记入 failures，不抛；progress(done, total, current)
+          上报逐张进度；reuse 为真时复用已有成品，只补缺失的图）
     layout_fn(refined, out_dir, category, material) -> list[Path]
     size_fn(product_dir, selection, out_dir) -> list[Path]
         （无尺码表返回 []；识别/渲染失败抛异常，由编排器记录后继续送审）
     archive_fn(staging_dir, product_dir, backup_dir, category) -> 任意（归档由它完成，不写 .status）
     notify_fn(card) -> message_id（发送卡片）
-    run_doubao: 豆包执行函数，真实实现把它交给 refine/select 作为 run_fn；编排器本身不调用
+    run_doubao: 豆包执行函数，真实实现把它交给单链路生图作为 run_fn；编排器本身不调用
     send_text_fn(text) -> message_id
     """
 
     select_fn: Callable[[Path, int], Selection]
-    refine_fn: Callable[..., RefineResult]
-    verify_main_fn: Callable[[Path, Path, str], Verdict]
-    verify_detail_fn: Callable[[Path, Path], Verdict]
+    generate_fn: Callable[..., RefineResult]
     layout_fn: Callable[[RefineResult, Path, str, str], list[Path]]
     archive_fn: Callable[[Path, Path, Path, str | None], object]
     notify_fn: Callable[[dict], str]
@@ -123,13 +112,8 @@ class Deps:
     archive_selected_fn: Callable[..., object] | None = None
     archive_finals_fn: Callable[..., object] | None = None
     size_fn: Callable[[Path, Selection, Path], list[Path]] | None = None
-    visual_verify_fn: Callable[..., dict[str, str]] | None = None
-    """visual_verify_fn(product_dir, selection, refined, work_dir, version) -> {原图文件: 问题描述}"""
     brand_fn: Callable[..., dict[str, brands.BrandHit]] | None = None
     """brand_fn(product_dir, selection, version) -> {细节原图文件名: 品牌命中}；未命中为空"""
-    uncropped_fn: Callable[..., RefineResult] | None = None
-    """uncropped_fn(product_dir, selection, version, *, feedback, only, progress, reuse,
-    brand_avoid, refined) -> RefineResult：原图同比例不裁剪版本（03_成图/00_新建文件夹）"""
 
 
 def build_deps(cfg: Config, rules_root: Path | None = None,
@@ -329,65 +313,37 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
         })
         return hits
 
-    def refine_fn(product_dir: Path, selection: Selection, version: int, *,
-                  feedback: str | None = None, only: list[str] | None = None,
-                  progress: Callable[[int, int, str], None] | None = None,
-                  reuse: bool = False,
-                  brand_avoid: dict[str, brands.BrandHit] | None = None) -> RefineResult:
-        work = _fresh_dir(Path(cfg.staging_root) / "_work" / product_key(product_dir) / f"v{version}")
-        if only is not None or reuse:
-            # 部分重跑或续跑：把本版本已有成品带入工作目录，refine 只重做缺失/指定的图，
-            # 其余由 add_existing 回填。
-            prior = (Path(cfg.staging_root) / product_key(product_dir)
-                     / f"v{version}" / "refined")
-            if prior.is_dir():
-                seeded = work / "refined"
-                seeded.mkdir(parents=True, exist_ok=True)
-                for src in prior.iterdir():
-                    if src.is_file():
-                        shutil.copy2(src, seeded / src.name)
-                # 3:4 成品暂存在 vdir/detail3x4/，续跑/局部重跑时还原成精修层缓存名
-                tall_prior = prior.parent / "detail3x4"
-                if tall_prior.is_dir():
-                    for src in tall_prior.iterdir():
-                        if not src.is_file():
-                            continue
-                        cached = seeded / f"{src.stem}-3x4{src.suffix}"
-                        if not cached.exists():
-                            shutil.copy2(src, cached)
+    def generate_fn(product_dir: Path, selection: Selection, version: int, *,
+                    feedback: str | None = None, only: list[str] | None = None,
+                    progress: Callable[[int, int, str], None] | None = None,
+                    reuse: bool = False,
+                    brand_avoid: dict[str, brands.BrandHit] | None = None
+                    ) -> RefineResult:
+        vdir = Path(cfg.staging_root) / product_key(product_dir) / f"v{version}"
+        work = _fresh_dir(Path(cfg.staging_root) / "_work" / product_key(product_dir)
+                          / f"v{version}-single")
+
+        def seedream_generate(original: Path, work_dir: Path, prompt: str, tag: str,
+                              **kwargs) -> Path:
+            return seedream.generate(original, work_dir, prompt, cfg.doubao,
+                                     limited, tag, **kwargs)
+
+        def vision_fn(prompt: str, images: list, work_dir: Path) -> tuple[int, str]:
+            return _exec_doubao(command(work_dir, cfg.doubao), work_dir,
+                                cfg.doubao.timeout_seconds, remind_occupied,
+                                stdin_text=prompt, limit=limit)
+
         rule = select_rules.get(selection.category, {})
         detail_cfg = getattr(cfg, "detail", None)
         detail_options = asdict(detail_cfg) if detail_cfg is not None else None
-        return refine.refine_product(input_root(product_dir, cfg.input_dir), selection, work,
-                                     cfg.doubao, rule, run_fn=limited,
-                                     feedback=feedback, only=only,
-                                     variants=cfg.variants,
-                                     prompts_root=prompts_root,
-                                     progress=progress, reuse=reuse,
-                                     detail_bg=getattr(detail_cfg, "background",
-                                                       "#EFEFEF"),
-                                     detail_padding=layout.detail_padding(detail_options),
-                                     brand_avoid=brand_avoid)
-
-    def uncropped_fn(product_dir: Path, selection: Selection, version: int, *,
-                     feedback: str | None = None, only: list[str] | None = None,
-                     progress: Callable[[int, int, str], None] | None = None,
-                     reuse: bool = False,
-                     brand_avoid: dict[str, brands.BrandHit] | None = None,
-                     refined: RefineResult | None = None
-                     ) -> RefineResult:
-        vdir = Path(cfg.staging_root) / product_key(product_dir) / f"v{version}"
-        out_dir = vdir / staging.UNCROPPED_SUBDIR
-        work = _fresh_dir(Path(cfg.staging_root) / "_work" / product_key(product_dir)
-                          / f"v{version}-uncropped")
-        rule = select_rules.get(selection.category, {})
-        detail_cfg = getattr(cfg, "detail", None)
-        return uncropped.generate(
-            input_root(product_dir, cfg.input_dir), selection, out_dir, work,
-            cfg.doubao, rule, run_fn=limited, feedback=feedback or "", only=only,
-            variants=cfg.variants, prompts_root=prompts_root, progress=progress,
-            reuse=reuse, detail_bg=getattr(detail_cfg, "background", "#EFEFEF"),
-            brand_avoid=brand_avoid, refined=refined)
+        return single_pass.generate(
+            input_root(product_dir, cfg.input_dir), selection, vdir, work,
+            cfg.doubao, rule, generate_fn=seedream_generate, vision_fn=vision_fn,
+            feedback=feedback or "", only=only, variants=cfg.variants,
+            prompts_root=prompts_root, progress=progress, reuse=reuse,
+            detail_bg=getattr(detail_cfg, "background", "#EFEFEF"),
+            detail_padding=layout.detail_padding(detail_options),
+            brand_avoid=brand_avoid, verify_rules=cfg.verify)
 
     def size_fn(product_dir: Path, selection: Selection, out_dir: Path) -> list[Path]:
         """识别手写尺码表并按模板渲染；没有 model_size 原图时直接返回空。"""
@@ -415,141 +371,6 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
             json.dumps(size_chart.describe(table, active_rules), ensure_ascii=False, indent=2),
             encoding="utf-8")
         return outputs
-
-    def verify_main_fn(product: Path, original: Path, category: str) -> Verdict:
-        return verify.verify_main(product, original, cfg.verify, category)
-
-    def verify_detail_fn(product: Path, original: Path) -> Verdict:
-        return verify.verify_detail(product, original, cfg.verify)
-
-    def visual_verify_fn(product_dir: Path, selection: Selection,
-                         refined: RefineResult, work_dir: Path,
-                         version: int) -> dict[str, str]:
-        """豆包视觉自检：把原图与主图/细节图成品成对对比，返回未通过的图与原因。
-
-        提示词在 `prompts/visual_check.md`；任何调用/解析异常都只记审计，不阻断交付。
-        """
-        if not bool((cfg.verify or {}).get("visual_check", True)):
-            return {}
-        source = input_root(product_dir, cfg.input_dir)
-        entries: list[tuple[str, str, Path, Path, Path | None, bool]] = []
-        seen: set[str] = set()
-
-        def add(name: str, kind: str, original: Path, generated: Path,
-                reference: Path | None = None, brand_avoid: bool = False) -> None:
-            key = Path(name).name
-            if key in seen or not original.is_file() or not Path(generated).is_file():
-                return
-            ref = Path(reference) if reference is not None else None
-            if ref is not None and not ref.is_file():
-                ref = None
-            seen.add(key)
-            entries.append((key, kind, original, Path(generated), ref, brand_avoid))
-
-        if refined.assets:
-            detail_1x1 = {
-                (asset.variant, Path(asset.original).name): asset.path
-                for asset in refined.assets
-                if asset.kind == "detail" and asset.original
-            }
-            color_names = [c.name for c in selection.colors] if selection.colors else []
-            primary = selection.primary_color or (color_names[0] if color_names else "")
-            if primary not in color_names:
-                primary = color_names[0] if color_names else ""
-            multi = bool(selection.multi_color and len(color_names) > 1)
-            wash_names = {
-                Path(name).name for name, purpose
-                in (selection.purposes or {}).items() if purpose == "wash_label"
-            }
-            main_names = {Path(g.main).name for g in selection.colors if g.main} \
-                if selection.colors else set()
-            if selection.main:
-                main_names.add(Path(selection.main).name)
-            one_refs = {
-                (asset.kind, asset.variant, Path(asset.original).name): asset.path
-                for asset in refined.assets
-                if asset.kind in ("main", "detail", "wash") and asset.original
-            }
-            primary_mains = {
-                asset.variant: asset.path for asset in refined.assets
-                if asset.kind == "main" and asset.color == primary
-            }
-            for asset in refined.assets:
-                avoid = bool(getattr(asset, "brand_avoid", False))
-                if asset.kind == "main" and asset.original:
-                    ref = None
-                    if multi and asset.color and asset.color != primary:
-                        ref = primary_mains.get(asset.variant)
-                    add(asset.original, "主图", source / asset.original, asset.path,
-                        reference=ref)
-                elif asset.kind == "detail" and asset.original:
-                    add(asset.original, "细节图", source / asset.original, asset.path,
-                        brand_avoid=avoid)
-                elif asset.kind == "detail3x4" and asset.original:
-                    base = Path(asset.original).name
-                    add(f"{base}{visual_verify.SUFFIX_3X4}", "细节图3:4",
-                        source / asset.original, asset.path,
-                        reference=detail_1x1.get((asset.variant, base)),
-                        brand_avoid=avoid)
-                elif asset.kind == "uncropped" and asset.original:
-                    base = Path(asset.original).name
-                    purpose = getattr(asset, "purpose", "")
-                    is_wash = purpose == "wash" or (not purpose and base in wash_names)
-                    if not is_wash:  # 水洗标沿用基础验收，不做画面视觉自检
-                        is_main = purpose == "main" or (
-                            not purpose and base in main_names)
-                        ref = one_refs.get(
-                            ("main" if is_main else "detail", asset.variant, base))
-                        add(f"{base}{visual_verify.SUFFIX_UNCROPPED}", "原图比例",
-                            source / asset.original, asset.path,
-                            reference=ref, brand_avoid=avoid)
-        else:
-            if refined.main_png is not None and selection.main:
-                add(selection.main, "主图", source / Path(selection.main).name,
-                    refined.main_png)
-            by_name = {p.name: p for p in refined.detail_jpgs}
-            for index, name in enumerate(selection.details, start=1):
-                target = by_name.get(f"细节图-{index}.jpg")
-                if target is not None:
-                    add(Path(name).name, "细节图", source / Path(name).name, target)
-        if not entries:
-            return {}
-        work = _fresh_dir(Path(work_dir))
-        (work / "in").mkdir(parents=True, exist_ok=True)
-        pair_defs = []
-        for index, (file, kind, original, generated, reference, avoid) in enumerate(
-                entries, start=1):
-            orig_rel, gen_rel, ref_rel = visual_verify.prepare_pair(
-                original, generated, work / "in", index, reference=reference)
-            item = {"file": file, "kind": kind,
-                    "original": orig_rel, "generated": gen_rel}
-            if ref_rel:
-                item["reference"] = ref_rel
-            if avoid:
-                item["brand_avoid"] = True
-            pair_defs.append(item)
-        batch = batch_of(version)
-        try:
-            template = prompt_store.read(prompts_root, "visual_check.md")
-            prompt = visual_verify.build_prompt(template, selection.category, pair_defs)
-            code, output = _exec_doubao(
-                command(work, cfg.doubao), work, cfg.doubao.timeout_seconds,
-                lambda: None, stdin_text=prompt, limit=limit)
-        except Exception as exc:
-            audit.append(product_dir, batch, product_dir.name, "visual_check",
-                         {"skipped": f"{type(exc).__name__}: {exc}"})
-            return {}
-        if code != 0 or is_quota_exhausted(output):
-            audit.append(product_dir, batch, product_dir.name, "visual_check", {
-                "skipped": "额度用尽" if is_quota_exhausted(output) else f"code={code}",
-                "checked": [p["file"] for p in pair_defs],
-            })
-            return {}
-        failures = visual_verify.parse_results(output, [p["file"] for p in pair_defs])
-        audit.append(product_dir, batch, product_dir.name, "visual_check", {
-            "checked": [p["file"] for p in pair_defs], "failures": failures,
-        })
-        return {name: "；".join(issues) for name, issues in failures.items()}
 
     def layout_fn(refined: RefineResult, out_dir: Path, category: str, material: str) -> list[Path]:
         detail_cfg = getattr(cfg, "detail", None)
@@ -581,11 +402,7 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
     return Deps(
         select_fn=select_fn,
         brand_fn=brand_fn,
-        refine_fn=refine_fn,
-        uncropped_fn=uncropped_fn,
-        verify_main_fn=verify_main_fn,
-        verify_detail_fn=verify_detail_fn,
-        visual_verify_fn=visual_verify_fn,
+        generate_fn=generate_fn,
         layout_fn=layout_fn,
         archive_fn=archive_fn,
         archive_selected_fn=archive_selected_fn,

@@ -1,0 +1,847 @@
+"""单链路生图：原比例生成 → 程序/视觉自检 → 裁切规划 → 按框裁切与按需超分。
+
+每张原图独立完成全流程；单图失败写入失败记录，不影响同款其他图片。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from threading import Event, Lock
+from typing import Callable
+
+from PIL import Image
+
+from pipeline import (crop_plan, imaging, prompts as prompt_store, seedream,
+                      upscale, verify, visual_verify)
+from pipeline.brands import BrandHit
+from pipeline.config import DoubaoConfig
+from pipeline.doubao import (DailyLimitReached, DoubaoOccupied,
+                             is_quota_exhausted)
+from pipeline.refine import (RefineResult, RefinedAsset, _anchor_color,
+                             _combo_png, _groups, _parallel_tasks, _spec_jpg,
+                             _tone_rule, _usable_image, _wash_jpg, _wash_names,
+                             _white_png, variant_label)
+from pipeline.select import Selection
+from pipeline.staging import main_uncropped_name
+
+MAX_REVISIONS = 3
+MAX_GENERATIONS = 4
+TARGET_LONG_EDGE = 4096
+MARKER = ".single_pass_v1"
+FAILURES_FILE = "failures.json"
+NOTES_FILE = "notes.json"
+MAIN_3X4_DIR = "main3x4"
+DETAIL_3X4_DIR = "detail3x4"
+UNCROPPED_DIR = "uncropped"
+REFINED_DIR = "refined"
+
+MAIN_CANVAS = (1200, 1200)
+MAIN_3X4_CANVAS = (900, 1200)
+DETAIL_CANVAS = (1200, 1200)
+DETAIL_3X4_CANVAS = (900, 1200)
+WASH_CANVAS = 1200
+
+_GEN_INFRA_CODES = frozenset({"occupied", "quota_exhausted", "timeout", "crashed"})
+_FEEDBACK_HEADER = "\n\n## 上次未通过的原因（请针对性修正）\n"
+
+GenerateFn = Callable[..., Path]
+VisionFn = Callable[[str, list[Path], Path], tuple[int, str]]
+
+
+def _sanitize(tag: str) -> str:
+    return re.sub(r'[\\/:*?"<>|\s]+', "_", tag) or "job"
+
+
+def _feedback_block(text: str) -> str:
+    return f"{_FEEDBACK_HEADER}{text}\n" if text else ""
+
+
+def _save_jpeg(img: Image.Image, target: Path, quality: int = 95) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    img.convert("RGB").save(target, "JPEG", quality=quality, dpi=(300, 300))
+
+
+def _save_by_suffix(img: Image.Image, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.suffix.lower() == ".png":
+        img.save(target, "PNG", dpi=(300, 300))
+    else:
+        img.convert("RGB").save(target, "JPEG", quality=95, dpi=(300, 300))
+
+
+def _failure_verdict(name: str, reason: str) -> verify.Verdict:
+    return verify.Verdict(False, [verify.MetricResult(name, 0.0, False, reason)],
+                          [name], [])
+
+
+@dataclass
+class _Job:
+    kind: str
+    label: str
+    variant: str
+    name: str
+    key: str
+    stem: str
+    original: Path
+    color: str = ""
+    index: int = 0
+    has_background: bool = True
+    brand_avoid: bool = False
+    base_color: str = ""
+    shape_ref: Path | None = None
+    visual_ref: Path | None = None
+    stage: int = 1
+
+
+@dataclass
+class _Outcome:
+    assets: list[RefinedAsset] = field(default_factory=list)
+    failure: dict | None = None
+    verdict: tuple[str, verify.Verdict] | None = None
+    notes: list[str] = field(default_factory=list)
+
+
+def _job_asset(job: _Job, kind: str, path: Path, **extra) -> RefinedAsset:
+    return RefinedAsset(
+        kind, job.variant, path, job.name, job.color, job.index,
+        has_background=job.has_background, brand_avoid=job.brand_avoid,
+        purpose=job.kind if kind == "uncropped" else "",
+        **extra,
+    )
+
+
+def _failure(job: _Job, stage: str, reason: str, attempts: int,
+             assets: list[RefinedAsset] | None = None,
+             verdict: verify.Verdict | None = None,
+             verdict_name: str | None = None,
+             uncropped_failed: bool = False) -> _Outcome:
+    record = {
+        "file": job.name,
+        "variant": job.variant,
+        "key": job.key,
+        "stage": stage,
+        "reason": reason,
+        "attempts": attempts,
+    }
+    if uncropped_failed:
+        record["uncropped_failed"] = True
+    if verdict is None:
+        verdict = _failure_verdict(verdict_name or ("crop" if stage == "crop" else "visual"),
+                                   reason)
+    return _Outcome(assets=list(assets or []), failure=record,
+                    verdict=(job.name, verdict))
+
+
+def _verdict_feedback(verdict: verify.Verdict) -> str:
+    parts = []
+    for name in verdict.failed:
+        detail = next((r.detail for r in verdict.results if r.name == name), "")
+        parts.append(f"{verify._CN_NAMES.get(name, name)}：{detail}")
+    return "；".join(parts) or "程序验收未通过"
+
+
+def _vision_call(vision_fn: VisionFn, prompt: str, images: list, work_dir: Path) -> str:
+    try:
+        code, output = vision_fn(prompt, images, work_dir)
+    except (DailyLimitReached, DoubaoOccupied):
+        raise
+    output = output or ""
+    if is_quota_exhausted(output):
+        raise RuntimeError("豆包额度用尽")
+    if code != 0:
+        first = next((line.strip() for line in output.splitlines() if line.strip()), "")
+        raise RuntimeError(f"豆包识图调用失败（code={code}）：{first[:200]}")
+    return output
+
+
+def _require_format(path: Path, size: tuple[int, int], suffixes: tuple[str, ...],
+                    *, alpha: bool = False) -> None:
+    verdict = verify.verify_format(path, size, suffixes, alpha=alpha)
+    if not verdict.passed:
+        detail = next((r.detail for r in verdict.results if r.passed is False),
+                      "格式校验未通过")
+        raise ValueError(f"{path.name} {detail}")
+
+
+def _build_jobs(selection: Selection, variants: tuple[str, ...],
+                original_root: Path, vdir: Path,
+                brand_avoid: dict[str, BrandHit] | None) -> list[_Job]:
+    hits: dict[str, BrandHit] = {}
+    for key, hit in (brand_avoid or {}).items():
+        hits[Path(key).name] = hit
+    groups = _groups(selection)
+    primary = selection.primary_color or (groups[0].name if groups else "")
+    if groups and primary not in {g.name for g in groups}:
+        primary = groups[0].name
+    multi = bool(selection.multi_color and len(groups) > 1)
+    jobs: list[_Job] = []
+    for group in groups:
+        name = Path(group.main).name if group.main else ""
+        if not name:
+            continue
+        for variant in variants:
+            label = variant_label(variant)
+            stem = (f"主图-{group.name}-{label}" if group.name
+                    else f"主图-{label}")
+            jobs.append(_Job(
+                kind="main", label="主图", variant=variant, name=name,
+                key=f"main:{group.name}" if group.name else "main",
+                stem=stem, original=Path(original_root) / name,
+                color=group.name, base_color=primary if multi else "",
+                stage=2 if multi and group.name != primary else 1,
+            ))
+    for index, raw in enumerate(selection.details, start=1):
+        name = Path(raw).name
+        background = selection.has_background.get(
+            name, selection.has_background.get(raw, True))
+        for variant in variants:
+            jobs.append(_Job(
+                kind="detail", label="细节图", variant=variant, name=name,
+                key=f"detail:{index}", stem=f"细节图-{index}-{variant_label(variant)}",
+                original=Path(original_root) / name, index=index,
+                has_background=bool(background), brand_avoid=name in hits,
+            ))
+    for index, raw in enumerate(_wash_names(selection), start=1):
+        name = Path(raw).name
+        for variant in variants:
+            jobs.append(_Job(
+                kind="wash", label="水洗标", variant=variant, name=name,
+                key=f"wash:{index}", stem=f"水洗标-{index}-{variant_label(variant)}",
+                original=Path(original_root) / name, index=index,
+                has_background=False,
+            ))
+    return jobs
+
+
+def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
+                        root: Path, selection: Selection, work_dir: Path,
+                        tone: dict, generate_fn: GenerateFn,
+                        detail_bg: str, verify_rules: dict,
+                        vision_fn: VisionFn) -> tuple[Image.Image | Path | None, verify.Verdict | None, str]:
+    """生成循环：返回 (通过候选图，主图为 RGBA PNG 其余为 RGB, 通过时 Verdict, 失败原因)。
+
+    失败时第二项为最后 Verdict。主图保留模型输出 alpha，不用内置抠图。
+    """
+    tag = job.stem
+    last_feedback = ""
+    last_verdict: verify.Verdict | None = None
+    visual_template = (prompt_store.read(root, "visual_check.md")
+                       if job.kind != "wash" else "")
+    check_visual = bool(job.kind != "wash" and verify_rules.get("visual_check", True))
+    original = job.original
+    for attempt in range(1, MAX_GENERATIONS + 1):
+        fb = feedback if attempt == 1 else last_feedback
+        prompt = base_prompt + _feedback_block(fb)
+        try:
+            product = generate_fn(
+                original, work_dir / "seedream" / f"{_sanitize(tag)}-a{attempt}",
+                prompt, tag, shape_reference=job.shape_ref)
+            with imaging.open_upright(Path(product)) as img:
+                if job.kind == "main":
+                    rgb = img.convert("RGBA")
+                    rgb = _anchor_color(rgb, original, subject_only=True, tone=tone)
+                    candidate = (work_dir / "candidates"
+                                 / f"{_sanitize(tag)}-a{attempt}.png")
+                    candidate.parent.mkdir(parents=True, exist_ok=True)
+                    rgb.save(candidate, "PNG", dpi=(300, 300))
+                else:
+                    rgb = img.convert("RGB")
+                    if job.kind == "detail":
+                        rgb = _anchor_color(
+                            rgb, original, subject_only=job.has_background,
+                            tone=tone)
+                    candidate = (work_dir / "candidates"
+                                 / f"{_sanitize(tag)}-a{attempt}.jpg")
+                    _save_jpeg(rgb, candidate)
+        except (DailyLimitReached, DoubaoOccupied):
+            raise
+        except seedream.SeedreamError as exc:
+            if exc.code in _GEN_INFRA_CODES:
+                raise
+            last_feedback = f"上次生成失败：{exc}"
+            continue
+        except Exception as exc:
+            last_feedback = f"上次生成失败：{exc}"
+            continue
+
+        if job.kind == "main":
+            verdict = verify.verify_main_original(
+                candidate, original, verify_rules, selection.category)
+        elif job.kind == "detail":
+            verdict = verify.verify_detail_original(candidate, original, verify_rules)
+        else:
+            verdict = verify.verify_static(candidate, square=False)
+        if not verdict.passed:
+            last_verdict = verdict
+            last_feedback = _verdict_feedback(verdict)
+            continue
+
+        if check_visual:
+            check_dir = work_dir / "selfcheck" / f"{_sanitize(tag)}-a{attempt}"
+            reference = (job.visual_ref if job.visual_ref
+                         and Path(job.visual_ref).is_file() else None)
+            orig_rel, gen_rel, ref_rel = visual_verify.prepare_pair(
+                original, candidate, check_dir / "in", 1, reference=reference)
+            item = {"file": job.name, "kind": job.label,
+                    "original": orig_rel, "generated": gen_rel}
+            if ref_rel:
+                item["reference"] = ref_rel
+            if job.brand_avoid:
+                item["brand_avoid"] = True
+            check_prompt = visual_verify.build_prompt(
+                visual_template, selection.category, [item])
+            check_prompt += _feedback_block(fb)
+            rels = [orig_rel, gen_rel] + ([ref_rel] if ref_rel else [])
+            image_paths = [str(check_dir / rel) for rel in rels]
+            output = _vision_call(vision_fn, check_prompt, image_paths, check_dir)
+            issues = visual_verify.parse_results(output, [job.name])
+            if issues is None:
+                output = _vision_call(vision_fn, check_prompt, image_paths, check_dir)
+                issues = visual_verify.parse_results(output, [job.name])
+                if issues is None:
+                    return None, _failure_verdict("visual", "自检结果无法解析"), "自检结果无法解析"
+            if job.name in issues:
+                last_feedback = "；".join(issues[job.name])
+                last_verdict = verify.with_visual_failure(verdict, last_feedback)
+                continue
+        return rgb, verdict, ""
+    return None, last_verdict, last_feedback or "生图失败"
+
+
+def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
+             rules: dict, generate_fn: GenerateFn, vision_fn: VisionFn,
+             feedback: str, root: Path, detail_bg: str,
+             detail_padding: tuple[int, int], verify_rules: dict) -> _Outcome:
+    template = prompt_store.seedream_template(root, selection.category)
+    base_prompt = seedream.build_prompt(
+        template, part=job.label, kind=job.kind,
+        has_background=job.has_background, iron=job.variant == "iron",
+        color=job.color, detail_bg=detail_bg,
+        brand_avoid="prompt" if job.brand_avoid else "",
+        base_color=job.base_color, shape_ref=job.shape_ref is not None)
+    tone = _tone_rule(rules)
+    rgb, verdict, reason = _generate_candidate(
+        job, base_prompt=base_prompt, feedback=feedback, root=root,
+        selection=selection, work_dir=work_dir, tone=tone,
+        generate_fn=generate_fn, detail_bg=detail_bg,
+        verify_rules=verify_rules, vision_fn=vision_fn)
+    if rgb is None:
+        return _failure(job, "generate", reason, MAX_GENERATIONS,
+                        verdict=verdict or _failure_verdict("visual", reason))
+
+    # 原比例归档单独超分；此图只用于 uncropped 落盘，不参与下面的裁切
+    uncropped_filename = (main_uncropped_name(job.name)
+                          if job.kind == "main" else job.name)
+    uncropped_target = vdir / UNCROPPED_DIR / uncropped_filename
+    uncropped_asset: RefinedAsset | None = None
+    uncropped_error = ""
+    try:
+        uncropped_img = upscale.upscale(rgb, TARGET_LONG_EDGE)
+        _save_by_suffix(uncropped_img, uncropped_target)
+    except Exception as exc:
+        uncropped_target.unlink(missing_ok=True)
+        uncropped_error = f"原比例超分校验失败：{exc}"
+    else:
+        uncropped_verdict = verify.verify_uncropped(uncropped_target)
+        if not uncropped_verdict.passed:
+            uncropped_target.unlink(missing_ok=True)
+            detail = "；".join(r.detail for r in uncropped_verdict.results
+                               if r.passed is False)
+            uncropped_error = f"原比例超分校验失败：{detail}"
+        else:
+            uncropped_asset = _job_asset(job, "uncropped", uncropped_target)
+    base_assets = [uncropped_asset] if uncropped_asset is not None else []
+
+    # 裁切规划：基于未超分的原比例成品缩出 1280 预览
+    tag = job.stem
+    crop_dir = work_dir / "crop" / _sanitize(tag)
+    preview = rgb.copy()
+    preview.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+    preview_rel = "in/原图比例.jpg"
+    _save_jpeg(preview, crop_dir / preview_rel, quality=90)
+    crop_template = prompt_store.read(root, "crop_plan.md")
+    crop_prompt = crop_plan.build_prompt(crop_template, job.label, preview_rel)
+    boxes = None
+    crop_error: Exception | None = None
+    for _ in range(2):
+        output = _vision_call(vision_fn, crop_prompt,
+                              [str(crop_dir / preview_rel)], crop_dir)
+        try:
+            boxes = crop_plan.parse_plan(
+                output, need_3x4=(job.kind != "wash"),
+                aspect=rgb.width / rgb.height)
+            break
+        except crop_plan.CropPlanError as exc:
+            crop_error = exc
+    if boxes is None:
+        reason = f"裁切规划失败：{crop_error}"
+        if uncropped_error:
+            reason = f"{uncropped_error}；{reason}"
+        return _failure(job, "crop", reason, 1, assets=base_assets,
+                        uncropped_failed=bool(uncropped_error))
+
+    written: list[Path] = []
+    assets: list[RefinedAsset] = list(base_assets)
+    try:
+        if job.kind == "main":
+            stem_name = f"{job.stem}.png"
+            target = vdir / REFINED_DIR / stem_name
+            if not target.parent.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+            img1 = crop_plan.crop_to(
+                rgb, boxes[crop_plan.CROP_1X1], MAIN_CANVAS)
+            if img1.mode != "RGBA":
+                img1 = img1.convert("RGBA")
+            img1.save(target, "PNG", dpi=(300, 300))
+            written.append(target)
+            _require_format(target, MAIN_CANVAS, (".png",), alpha=True)
+            tall_target = vdir / REFINED_DIR / MAIN_3X4_DIR / stem_name
+            if not tall_target.parent.exists():
+                tall_target.parent.mkdir(parents=True, exist_ok=True)
+            img2 = crop_plan.crop_to(
+                rgb, boxes[crop_plan.CROP_3X4], MAIN_3X4_CANVAS)
+            if img2.mode != "RGBA":
+                img2 = img2.convert("RGBA")
+            img2.save(tall_target, "PNG", dpi=(300, 300))
+            written.append(tall_target)
+            _require_format(tall_target, MAIN_3X4_CANVAS, (".png",), alpha=True)
+            assets.append(_job_asset(job, "main", target))
+            assets.append(_job_asset(job, "main3x4", tall_target))
+        elif job.kind == "detail":
+            target = vdir / REFINED_DIR / f"{job.stem}.jpg"
+            img1 = crop_plan.crop_to(rgb, boxes[crop_plan.CROP_1X1], DETAIL_CANVAS)
+            _save_jpeg(img1, target)
+            written.append(target)
+            _require_format(target, DETAIL_CANVAS, (".jpg",))
+            tall_target = vdir / DETAIL_3X4_DIR / f"{job.stem}.jpg"
+            img2 = crop_plan.crop_to(rgb, boxes[crop_plan.CROP_3X4], DETAIL_3X4_CANVAS)
+            img2 = imaging.pad_detail_image(img2, detail_padding)
+            _save_jpeg(img2, tall_target)
+            written.append(tall_target)
+            _require_format(tall_target, DETAIL_3X4_CANVAS, (".jpg",))
+            assets.append(_job_asset(job, "detail", target))
+            assets.append(_job_asset(job, "detail3x4", tall_target))
+        else:
+            cropped = crop_plan.crop_raw(rgb, boxes[crop_plan.CROP_1X1])
+            if max(cropped.size) < WASH_CANVAS:
+                cropped = upscale.upscale(cropped, WASH_CANVAS)
+            target = vdir / REFINED_DIR / f"{job.stem}.jpg"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _wash_jpg(cropped, target)
+            written.append(target)
+            _require_format(target, (WASH_CANVAS, WASH_CANVAS), (".jpg",))
+            assets.append(_job_asset(job, "wash", target))
+    except Exception as exc:
+        for path in written:
+            path.unlink(missing_ok=True)
+        reason = f"裁切/后处理失败：{exc}"
+        if uncropped_error:
+            reason = f"{uncropped_error}；{reason}"
+        return _failure(job, "crop", reason, 1, assets=base_assets,
+                        uncropped_failed=bool(uncropped_error))
+    if uncropped_error:
+        return _failure(job, "crop", uncropped_error, 1, assets=assets,
+                        uncropped_failed=True)
+    return _Outcome(assets=assets, verdict=(job.name, verdict))
+
+
+def plan_items(selection: Selection, variants: tuple[str, ...] = ("iron",)) -> list[str]:
+    groups = _groups(selection)
+
+    def unique(values: list[str]) -> list[str]:
+        return list(dict.fromkeys(values))
+
+    items: list[str] = []
+    for group in groups:
+        if group.main:
+            for variant in variants:
+                label = variant_label(variant)
+                items.append(f"主图-{group.name}-{label}" if group.name
+                             else f"主图-{label}")
+    for index, _name in enumerate(selection.details, start=1):
+        for variant in variants:
+            items.append(f"细节图-{index}-{variant_label(variant)}")
+    for index, _name in enumerate(_wash_names(selection), start=1):
+        for variant in variants:
+            items.append(f"水洗标-{index}-{variant_label(variant)}")
+    return unique(items)
+
+
+def _primary_name(selection: Selection, groups: list) -> str:
+    primary = selection.primary_color or (groups[0].name if groups else "")
+    if groups and primary not in {g.name for g in groups}:
+        primary = groups[0].name
+    return primary
+
+
+def _existing_assets(job: _Job, vdir: Path) -> list[RefinedAsset] | None:
+    """磁盘上该作业的完整成品资产；缺任一文件或不可读返回 None。"""
+    if job.kind == "main":
+        pairs = [
+            ("uncropped", vdir / UNCROPPED_DIR / main_uncropped_name(job.name)),
+            ("main", vdir / REFINED_DIR / f"{job.stem}.png"),
+            ("main3x4", vdir / REFINED_DIR / MAIN_3X4_DIR / f"{job.stem}.png"),
+        ]
+    elif job.kind == "detail":
+        pairs = [
+            ("uncropped", vdir / UNCROPPED_DIR / job.name),
+            ("detail", vdir / REFINED_DIR / f"{job.stem}.jpg"),
+            ("detail3x4", vdir / DETAIL_3X4_DIR / f"{job.stem}.jpg"),
+        ]
+    else:
+        pairs = [
+            ("uncropped", vdir / UNCROPPED_DIR / job.name),
+            ("wash", vdir / REFINED_DIR / f"{job.stem}.jpg"),
+        ]
+    if not all(path.is_file() and _usable_image(path) for _, path in pairs):
+        return None
+    return [_job_asset(job, kind, path) for kind, path in pairs]
+
+
+def _asset_key(asset: RefinedAsset) -> tuple:
+    return (asset.kind, asset.variant, asset.color, asset.index,
+            asset.original, asset.purpose)
+
+
+def _ticker(progress: Callable[[int, int, str], None] | None, total: int):
+    lock = Lock()
+    state = {"done": 0}
+
+    def tick(current: str) -> None:
+        if progress is None:
+            return
+        with lock:
+            state["done"] += 1
+            done = state["done"]
+        progress(done, total, current)
+
+    return tick
+
+
+def _execute_batch(pairs: list[tuple[int, _Job]], *, tick, parallel: int,
+                   worker_kwargs: dict) -> dict[int, _Outcome]:
+    """并发执行一批作业；按声明顺序返回，不因任何一张图失败抛出普通异常。"""
+    if not pairs:
+        return {}
+    stop = Event()
+    results: dict[int, _Outcome] = {}
+
+    def one(idx: int, job: _Job) -> None:
+        if stop.is_set():
+            return
+        try:
+            outcome = _run_job(job, **worker_kwargs)
+        except Exception:
+            stop.set()
+            raise
+        results[idx] = outcome
+        tick(job.stem)
+
+    workers = max(1, min(max(1, int(parallel)), len(pairs)))
+    if workers == 1:
+        for idx, job in pairs:
+            if stop.is_set():
+                break
+            one(idx, job)
+        return results
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(one, idx, job) for idx, job in pairs]
+        try:
+            for future in futures:
+                future.result()
+        except Exception:
+            stop.set()
+            for future in futures:
+                future.cancel()
+            raise
+    return results
+
+
+def _read_failure_list(path: Path) -> list[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict)]
+
+
+def _main_job_of(all_jobs: list[_Job], variant: str, color: str) -> _Job | None:
+    for job in all_jobs:
+        if job.kind == "main" and job.variant == variant and job.color == color:
+            return job
+    return None
+
+
+def _record_derive_failure(job: _Job, prefix: str, exc: Exception, *,
+                           assets: list[RefinedAsset], verdicts: list,
+                           failures: list[dict], combo: bool) -> None:
+    reason = f"{prefix}：{exc}"
+    kill: set[Path] = set()
+    for asset in assets:
+        path = Path(asset.path)
+        if asset.variant != job.variant:
+            continue
+        if asset.kind in {"main", "main3x4"} and asset.color == job.color:
+            kill.add(path)
+        elif asset.kind in {"white", "spec"} and asset.color == job.color:
+            kill.add(path)
+        elif combo and asset.kind == "combo":
+            kill.add(path)
+    for path in kill:
+        path.unlink(missing_ok=True)
+    assets[:] = [a for a in assets if Path(a.path) not in kill]
+    failures[:] = [f for f in failures if f.get("file") != job.name]
+    failures.append({
+        "file": job.name,
+        "variant": job.variant,
+        "key": job.key,
+        "stage": "crop",
+        "reason": reason,
+        "attempts": 1,
+    })
+    for index, (name, _verdict) in enumerate(verdicts):
+        if name == job.name:
+            verdicts[index] = (job.name, _failure_verdict("crop", reason))
+
+
+def _combo_3x4(source: Path, target: Path) -> None:
+    """组合图 3:4：1:1 组合图按旧规则居中放进 900×1200 透明画布（不切画面主体）。"""
+    with Image.open(source) as img:
+        rgba = img.convert("RGBA")
+    width, height = rgba.size
+    crop_w = max(1, round(height * 0.75))
+    box = rgba.getchannel("A").getbbox() or (0, 0, width, height)
+    left, right = box[0], box[2]
+    subject_w = right - left
+    if crop_w >= width:
+        canvas = Image.new("RGBA", (crop_w, height), (255, 255, 255, 0))
+        canvas.paste(rgba, ((crop_w - width) // 2, 0))
+    elif subject_w > crop_w:
+        scale = crop_w / subject_w
+        scaled = rgba.resize((max(1, round(width * scale)),
+                              max(1, round(height * scale))), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (crop_w, height), (255, 255, 255, 0))
+        canvas.paste(scaled, ((crop_w - scaled.width) // 2,
+                              (height - scaled.height) // 2))
+    else:
+        center = (left + right) // 2
+        x0 = min(max(center - crop_w // 2, 0), width - crop_w)
+        canvas = rgba.crop((x0, 0, x0 + crop_w, height))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(target, "PNG", dpi=(300, 300))
+
+
+def _derive(vdir: Path, variants: tuple[str, ...], multi: bool, groups: list,
+            primary: str, assets: list[RefinedAsset], verdicts: list,
+            failures: list[dict], all_jobs: list[_Job]) -> None:
+    refined = vdir / REFINED_DIR
+    dead: set[tuple[str, str]] = set()
+
+    def source_for(variant: str, color: str):
+        if (variant, color) in dead:
+            return None
+        for asset in assets:
+            if asset.kind == "main" and asset.variant == variant and asset.color == color:
+                return asset.path
+        return None
+
+    def fail(variant: str, color: str, prefix: str, exc: Exception, target: Path,
+             combo: bool = False) -> None:
+        target.unlink(missing_ok=True)
+        dead.add((variant, color))
+        job = _main_job_of(all_jobs, variant, color)
+        if job is None:
+            return
+        _record_derive_failure(job, prefix, exc, assets=assets, verdicts=verdicts,
+                               failures=failures, combo=combo)
+
+    for variant in variants:
+        source = source_for(variant, primary)
+        if source is None:
+            continue
+        target = refined / f"白底图-{variant_label(variant)}.png"
+        try:
+            with Image.open(source) as img:
+                _white_png(img.convert("RGBA"), target)
+            assets.append(RefinedAsset("white", variant, target, str(source), primary))
+        except Exception as exc:
+            fail(variant, primary, "白底图生成失败", exc, target)
+
+    for group in groups:
+        for variant in variants:
+            source = source_for(variant, group.name)
+            if source is None:
+                continue
+            stem = (f"规格图-{group.name}-{variant_label(variant)}"
+                    if multi and group.name
+                    else f"规格图-{variant_label(variant)}")
+            target = refined / f"{stem}.jpg"
+            try:
+                with Image.open(source) as img:
+                    _spec_jpg(img.convert("RGBA"), target)
+                assets.append(RefinedAsset("spec", variant, target, str(source),
+                                           group.name))
+            except Exception as exc:
+                fail(variant, group.name, "规格图生成失败", exc, target)
+
+    if multi:
+        for variant in variants:
+            sources = [source_for(variant, group.name) for group in groups]
+            target = refined / f"主图-组合-{variant_label(variant)}.png"
+            tall = refined / MAIN_3X4_DIR / target.name
+            if not all(sources):
+                target.unlink(missing_ok=True)
+                tall.unlink(missing_ok=True)
+                continue
+            try:
+                images = []
+                for path in sources:
+                    with Image.open(path) as img:
+                        images.append(img.convert("RGBA"))
+                _combo_png(images, target)
+                _combo_3x4(target, tall)
+                assets.append(RefinedAsset("combo", variant, target, "", ""))
+            except Exception as exc:
+                tall.unlink(missing_ok=True)
+                fail(variant, primary, "组合图生成失败", exc, target, combo=True)
+
+
+def generate(original_root: Path, selection: Selection, vdir: Path, work_dir: Path,
+             cfg: DoubaoConfig, rules: dict, *, generate_fn: GenerateFn,
+             vision_fn: VisionFn, feedback: str = "", only: list[str] | None = None,
+             variants: tuple[str, ...] = ("iron",),
+             prompts_root: Path | None = None,
+             progress: Callable[[int, int, str], None] | None = None,
+             reuse: bool = False, detail_bg: str = "#EFEFEF",
+             detail_padding: tuple[int, int] = (10, 10),
+             brand_avoid: dict[str, BrandHit] | None = None,
+             verify_rules: dict | None = None) -> RefineResult:
+    vdir = Path(vdir)
+    work_dir = Path(work_dir)
+    original_root = Path(original_root)
+    root = Path(prompts_root) if prompts_root else prompt_store.root_of(cfg)
+    verify_rules = dict(verify_rules or {})
+    all_jobs = _build_jobs(selection, variants, original_root, vdir, brand_avoid)
+    groups = _groups(selection)
+    primary = _primary_name(selection, groups)
+    multi = bool(selection.multi_color and len(groups) > 1)
+    primary_main_name = next(
+        (Path(g.main).name for g in groups if g.name == primary and g.main), "")
+    selected = None if only is None else {Path(n).name for n in only}
+    jobs = [job for job in all_jobs
+            if selected is None or job.name in selected]
+    total = len(jobs)
+    tick = _ticker(progress, total)
+    if progress is not None:
+        progress(0, total, "")
+
+    outcomes: dict[int, _Outcome] = {}
+    pending: list[tuple[int, _Job]] = []
+    for idx, job in enumerate(jobs):
+        if reuse:
+            existing = _existing_assets(job, vdir)
+            if existing is not None:
+                outcomes[idx] = _Outcome(
+                    assets=existing,
+                    verdict=(job.name, verify.Verdict(True, [], [], [])))
+                tick(job.stem)
+                continue
+        pending.append((idx, job))
+
+    worker_kwargs = dict(
+        vdir=vdir, work_dir=work_dir, selection=selection, rules=rules,
+        generate_fn=generate_fn, vision_fn=vision_fn, feedback=feedback,
+        root=root, detail_bg=detail_bg, detail_padding=detail_padding,
+        verify_rules=verify_rules)
+    parallel = _parallel_tasks(cfg)
+    stage1 = [(idx, job) for idx, job in pending if job.stage == 1]
+    stage2 = [(idx, job) for idx, job in pending if job.stage != 1]
+    outcomes.update(_execute_batch(stage1, tick=tick, parallel=parallel,
+                                   worker_kwargs=worker_kwargs))
+    notes: list[str] = []
+    if stage2:
+        ref = (vdir / UNCROPPED_DIR / main_uncropped_name(primary_main_name)
+               if primary_main_name else None)
+        if ref is not None and ref.is_file():
+            for _, job in stage2:
+                job.shape_ref = ref
+                job.visual_ref = ref
+        else:
+            for _, job in stage2:
+                job.shape_ref = None
+                job.visual_ref = None
+            notes.append("主推色主图未通过，非主推色主图已降级为无版型参考生成")
+        outcomes.update(_execute_batch(stage2, tick=tick, parallel=parallel,
+                                       worker_kwargs=worker_kwargs))
+
+    current_failures: list[dict] = []
+    for idx in range(len(jobs)):
+        outcome = outcomes.get(idx)
+        if outcome is not None and outcome.failure is not None:
+            current_failures.append(outcome.failure)
+
+    scope = {job.name for job in jobs}
+    full_rerun = only is None and not reuse
+    if full_rerun:
+        final_failures = current_failures
+    else:
+        by_file: dict = {}
+        for item in _read_failure_list(vdir / FAILURES_FILE):
+            if item.get("file") not in scope:
+                by_file[item.get("file")] = item
+        for item in current_failures:
+            by_file[item["file"]] = item
+        final_failures = list(by_file.values())
+
+    failed_files = {item.get("file") for item in final_failures}
+    executed = {id(jobs[idx]): outcomes[idx]
+                for idx in range(len(jobs)) if idx in outcomes}
+    assets: list[RefinedAsset] = []
+    verdicts: list = []
+    have: set[tuple] = set()
+    for job in all_jobs:
+        outcome = executed.get(id(job))
+        if outcome is not None:
+            job_assets = outcome.assets
+            if outcome.verdict is not None:
+                verdicts.append(outcome.verdict)
+        else:
+            job_assets = ([] if job.name in failed_files
+                          else (_existing_assets(job, vdir) or []))
+            if job_assets:
+                verdicts.append((job.name, verify.Verdict(True, [], [], [])))
+        for asset in job_assets:
+            key = _asset_key(asset)
+            if key in have:
+                continue
+            have.add(key)
+            assets.append(asset)
+
+    _derive(vdir, variants, multi, groups, primary, assets, verdicts,
+            final_failures, all_jobs)
+    notes = list(dict.fromkeys(notes))
+
+    vdir.mkdir(parents=True, exist_ok=True)
+    (vdir / FAILURES_FILE).write_text(
+        json.dumps(final_failures, ensure_ascii=False, indent=2),
+        encoding="utf-8")
+    if notes:
+        (vdir / NOTES_FILE).write_text(
+            json.dumps(notes, ensure_ascii=False, indent=2), encoding="utf-8")
+    elif full_rerun:
+        (vdir / NOTES_FILE).unlink(missing_ok=True)
+    (vdir / MARKER).write_text("1", encoding="utf-8")
+    return RefineResult(
+        main_png=next((a.path for a in assets if a.kind == "main"), None),
+        detail_jpgs=[a.path for a in assets if a.kind == "detail"],
+        failures=final_failures,
+        assets=assets,
+        verdicts=verdicts,
+        notes=notes,
+    )

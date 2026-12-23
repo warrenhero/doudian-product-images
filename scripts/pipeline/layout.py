@@ -12,11 +12,10 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
-import cv2
 import numpy as np
 from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
 
-from pipeline import imaging, segment
+from pipeline import imaging
 from pipeline.refine import RefineResult
 
 # 抠图主体高占比（相对画布高度）
@@ -51,13 +50,6 @@ _DEFAULT_DETAIL_BG = "#EFEFEF"
 _DEFAULT_DETAIL_PADDING = 10
 _DETAIL_PADDING_MAX = 300
 _DETAIL_PADDING_COLOR = imaging.DETAIL_PADDING_COLOR
-# 与 segment/_background_color 一致的四角取色比例
-_CORNER_RATIO = 0.08
-# 统一背景前的均匀性判定：四角中位色与边缘环偏差超过该值视为满幅/紧裁面料，不改色
-_BACKGROUND_UNIFORM_TOLERANCE = 16.0
-_BORDER_RATIO = 0.02
-# 主体掩膜外取背景色时排除的边缘过渡带（像素）
-_BACKGROUND_HALO = 3
 
 
 def pick_background(dominant: tuple[int, int, int], category: str, rule: dict) -> str:
@@ -232,18 +224,11 @@ def _dominant_color(path: Path) -> tuple[int, int, int]:
 
 
 def _subject_rgba(png: Path) -> Image.Image:
-    """抠图 PNG 裁到主体 bbox，掩膜外 alpha 置 0；掩膜为空时以整图（alpha>0）为主体。"""
+    """透明 PNG 裁到 alpha>0 主体 bbox；没有透明信息时按整图处理。"""
     with Image.open(png) as img:
         rgba = img.convert("RGBA")
     arr = np.asarray(rgba)
-    if (arr[:, :, 3] < 250).any():
-        # 已是抠图产物：沿用既有不透明主体 alpha，不再按颜色距离二次抠图，
-        # 避免把主体高光、阴影等受保护像素从 alpha 里清掉。
-        mask = arr[:, :, 3] > 0
-    else:
-        mask = segment.segment_subject(rgba)
-    if not mask.any():
-        mask = arr[:, :, 3] > 0
+    mask = arr[:, :, 3] > 0
     if not mask.any():
         mask = np.ones(rgba.size[::-1], dtype=bool)
     rows = np.flatnonzero(mask.any(axis=1))
@@ -341,93 +326,14 @@ def detail_padding(detail: dict | None) -> tuple[int, int]:
     return _detail_options(detail)[1]
 
 
-def _corner_color(rgb: np.ndarray) -> np.ndarray:
-    """四角小方块的逐通道中位色，作为当前背景色。"""
-    height, width = rgb.shape[:2]
-    bh = max(1, int(height * _CORNER_RATIO))
-    bw = max(1, int(width * _CORNER_RATIO))
-    corners = np.concatenate(
-        [rgb[:bh, :bw], rgb[:bh, -bw:], rgb[-bh:, :bw], rgb[-bh:, -bw:]], axis=0
-    ).reshape(-1, 3)
-    return np.median(corners, axis=0).astype(np.float32)
-
-
-def _uniform_border(rgb: np.ndarray) -> bool:
-    """四角与边缘环颜色足够均匀时返回 True；否则视为满幅/紧裁面料。
-
-    这是是否执行背景统一的守卫条件；实际背景色在主体掩膜之外统计，
-    避免四角/边缘的阴影或局部偏色直接决定整幅背景的平移量。
-    """
-    height, width = rgb.shape[:2]
-    bh = max(1, int(height * _CORNER_RATIO))
-    bw = max(1, int(width * _CORNER_RATIO))
-    corners = [rgb[:bh, :bw], rgb[:bh, -bw:], rgb[-bh:, :bw], rgb[-bh:, -bw:]]
-    medians = np.array([
-        np.median(part.reshape(-1, 3), axis=0) for part in corners
-    ], dtype=np.float32)
-    if float(np.ptp(medians, axis=0).max()) > _BACKGROUND_UNIFORM_TOLERANCE:
-        return False
-    reference = np.median(np.concatenate(
-        [part.reshape(-1, 3) for part in corners], axis=0), axis=0
-    ).astype(np.float32)
-    ring = max(1, int(min(height, width) * _BORDER_RATIO))
-    border = np.concatenate([
-        rgb[:ring, :].reshape(-1, 3), rgb[-ring:, :].reshape(-1, 3),
-        rgb[:, :ring].reshape(-1, 3), rgb[:, -ring:].reshape(-1, 3),
-    ], axis=0).astype(np.float32)
-    deviation = np.abs(border - reference).max(axis=1)
-    return float(np.percentile(deviation, 90)) <= _BACKGROUND_UNIFORM_TOLERANCE
-
-
-def _background_outside_subject(
-    rgb: np.ndarray, mask: np.ndarray
-) -> np.ndarray | None:
-    """主体掩膜外背景像素的逐通道中位色；排除紧邻主体的抗锯齿/光晕过渡带。
-
-    背景候选不足（主体占满画面）时返回 None。
-    """
-    if _BACKGROUND_HALO > 0:
-        kernel = np.ones((_BACKGROUND_HALO * 2 + 1,) * 2, np.uint8)
-        protected = cv2.dilate(mask.astype(np.uint8), kernel) > 0
-    else:
-        protected = mask.astype(bool)
-    background = ~protected
-    if int(background.sum()) < max(64, int(mask.size * 0.02)):
-        return None
-    return np.median(rgb[background], axis=0).astype(np.float32)
-
-
-def _unify_background(img: Image.Image, target: tuple[int, int, int]) -> Image.Image:
-    """把主体外的背景按当前底色整体平移到目标色，保留主体与阴影层次。
-
-    当前底色取主体掩膜外背景像素的中位色（排除主体边缘过渡带）：
-    无主体（满幅面料特写）或边缘颜色不均匀（紧裁衣身/面料）时原样返回，
-    不误改面料像素。
-    """
-    rgb = np.asarray(img.convert("RGB"))
-    if not _uniform_border(rgb):
-        return img.convert("RGB")
-    mask = segment.segment_subject(img)
-    if not mask.any():
-        return img.convert("RGB")
-    current = _background_outside_subject(rgb, mask)
-    if current is None:
-        return img.convert("RGB")
-    delta = np.array(target, dtype=np.float32) - current
-    arr = rgb.astype(np.float32)
-    background = ~mask
-    arr[background] = np.clip(arr[background] + delta, 0.0, 255.0)
-    return Image.fromarray(np.round(arr).astype(np.uint8))
-
-
 def render_detail(src: Path, out: Path, bg: str, watermark: dict, rule: dict,
                   padding: tuple[int, int] = (0, 0),
                   unify_background: bool = True) -> Path:
-    """源图按主体居中裁 1:1 → 统一背景色 → 上下留纯白边 → 叠水印。
+    """源图按画面中心裁 1:1 → 上下留纯白边 → 叠水印。
 
-    细节图精修产物已是 1200×1200 时不做裁切，只统一背景并叠水印；
-    源图不是方形时按主体 bbox 中心取窗口，保证本张要展示的部位不被居中裁掉。
-    unify_background 为假（无背景材质特写）时不改动原图颜色。
+    不再做主体分割取景或按掩膜统一背景色：细节图背景已由提示词要求为纯色，
+    bg / unify_background 参数保留兼容旧调用但不参与处理。
+    细节图精修产物已是 1200×1200 时不做裁切，只留白并叠水印。
     """
     w, h = rule["canvas"]
     pad_top = max(0, int(padding[0]))
@@ -437,17 +343,9 @@ def render_detail(src: Path, out: Path, bg: str, watermark: dict, rule: dict,
         rgb = img.convert("RGB")
     side = min(rgb.size)
     left = (rgb.width - side) // 2
-    mask = segment.segment_subject(rgb)
-    if mask.any():
-        cols = np.flatnonzero(mask.any(axis=0))
-        center_x = (int(cols[0]) + int(cols[-1])) // 2
-        left = min(max(center_x - side // 2, 0), rgb.width - side)
     top = (rgb.height - side) // 2
     square = rgb.crop((left, top, left + side, top + side))
     content = ImageOps.fit(square, (w, content_h), Image.Resampling.LANCZOS)
-    if unify_background:
-        bg_rgb = ImageColor.getrgb(bg)
-        content = _unify_background(content, bg_rgb)
     # 留白边固定纯白，不随细节图背景色变化
     base = imaging.detail_canvas(content, (w, h), (pad_top, pad_bottom))
     _draw_watermark(base, watermark, rule)

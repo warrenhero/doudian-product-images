@@ -56,16 +56,26 @@ def upscale(img: Image.Image, min_long_edge: int) -> Image.Image:
     """长边不足 min_long_edge 时用 ESPCN 放大到够用为止。
 
     已够大原样返回；2 倍够用只跑 x2，否则跑 x4，仍不够再用 Lanczos 补足。
+    RGBA（透明背景主图）只对 RGB 跑 ESPCN，alpha 用 Lanczos 同步放大并保留。
     只用于 Seedream 产物：原图本身是相机分辨率，放大没有意义。
     """
     long_edge = max(img.size)
     if long_edge >= min_long_edge:
         return img
     ratio = min_long_edge / long_edge
-    out = img.convert("RGB")
-    sr = _super_resolve(np.asarray(out), 2 if ratio <= 2 else 4)
+    has_alpha = "A" in img.getbands()
+    rgb = img.convert("RGB")
+    out: Image.Image = img.convert("RGBA") if has_alpha else rgb
+    sr = _super_resolve(np.asarray(rgb), 2 if ratio <= 2 else 4)
     if sr is not None:
-        out = Image.fromarray(sr)
+        sr_img = Image.fromarray(sr)
+        if has_alpha:
+            alpha = img.convert("RGBA").getchannel("A").resize(
+                sr_img.size, Image.Resampling.LANCZOS)
+            sr_img.putalpha(alpha)
+            out = sr_img
+        else:
+            out = sr_img
     if max(out.size) < min_long_edge:
         out = _lanczos(out, min_long_edge)
     return out

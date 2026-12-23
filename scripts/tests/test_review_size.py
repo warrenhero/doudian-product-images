@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from PIL import Image
 
-from pipeline import refine, state
+from pipeline import state
 from pipeline.callbacks import CardAction
 from pipeline.orchestrator import Orchestrator, batch_of
 from pipeline.review_dashboard import build_manifest, media_path
@@ -156,30 +156,3 @@ def test_rerun_scope_combines_product_issue_and_ignores_size_feedback(tmp_path):
     assert feedback == "d.jpg：颜色偏黄"
     store.close()
 
-
-def test_refine_with_empty_scope_keeps_all_existing_assets(tmp_path, monkeypatch):
-    """only=[] 时保持全部已有成品，不调用 Seedream，也不丢细节图。"""
-    work = tmp_path / "work"
-    refined = work / "refined"
-    refined.mkdir(parents=True)
-    Image.new("RGB", (8, 8), (200, 200, 200)).save(refined / "主图-成品图.png")
-    Image.new("RGB", (8, 8), (180, 180, 180)).save(refined / "细节图-1-成品图.jpg")
-    prompts = tmp_path / "prompts"
-    prompts.mkdir()
-    (prompts / "seedream.md").write_text(
-        "{{part}} {{color}} {{background}} {{iron}}", encoding="utf-8")
-
-    def no_call(*_args, **_kwargs):
-        raise AssertionError("only=[] 不应调用 Seedream")
-
-    monkeypatch.setattr(refine.seedream, "generate", no_call)
-    selection = Selection("main.jpg", details=["d.jpg"],
-                          has_background={"d.jpg": True})
-    cfg = SimpleNamespace(work_max_edge=2000, parallel_tasks=1)
-    result = refine.refine_product(
-        tmp_path, selection, work, cfg, {}, run_fn=lambda *_a, **_k: None,
-        variants=("iron",), only=[], prompts_root=prompts)
-
-    assert result.failures == []
-    names = {a.path.name for a in result.assets}
-    assert f"主图-成品图.png" in names and f"细节图-1-成品图.jpg" in names

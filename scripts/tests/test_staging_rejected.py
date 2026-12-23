@@ -25,8 +25,13 @@ def test_single_color_main_key_covers_main_white_and_spec():
         "主图3x4/01_主图.png",
         "白底图/白底图.png",
         "规格图/规格图.jpg",
-        "00_新建文件夹/main.jpg",
+        "00_新建文件夹/main.png",
     ]
+
+
+def test_uncropped_names_maps_main_to_png_and_keeps_others():
+    assert staging.uncropped_names(_selection()) == [
+        "main.png", "d1.jpg", "d2.jpg", "wash1.jpg", "wash2.jpg"]
 
 
 def test_single_color_detail_and_wash_keys():
@@ -89,6 +94,36 @@ def test_size_key_only_when_size_source_present_and_required_excludes_it():
     assert staging.required_finals(without_size, VARIANTS) == required
 
 
+def test_required_finals_default_arguments_match_existing_behaviour():
+    sel = _selection()
+    expected = staging.required_finals(sel, VARIANTS)
+    assert staging.required_finals(sel, VARIANTS, failed_keys=(),
+                                   crop_failed_keys=()) == expected
+
+
+def test_required_finals_skips_combo_when_any_color_main_failed():
+    selection = _selection(
+        main="", multi_color=True, primary_color="红色",
+        colors=[ColorGroup("红色", "red.jpg"), ColorGroup("蓝色", "blue.jpg")],
+    )
+    required = staging.required_finals(selection, ("iron",),
+                                       failed_keys={"main:蓝色"})
+    assert "主图/01_组合图.png" not in required
+    assert "主图3x4/01_组合图.png" not in required
+    assert "主图/02_红色.png" in required
+    assert "00_新建文件夹/red.png" in required
+    assert not any(rel.endswith("blue.png") for rel in required)
+
+
+def test_required_finals_skips_only_uncropped_when_uncropped_failed():
+    sel = _selection()
+    required = staging.required_finals(sel, ("faith",),
+                                       uncropped_failed_keys={"main"})
+    assert "00_新建文件夹/main.png" not in required
+    assert "主图/01_主图.png" in required
+    assert "00_新建文件夹/d1.jpg" in required
+
+
 def test_move_rejected_finals_moves_selected_keeps_unselected_and_overwrites(tmp_path):
     selection = _selection()
     targets = staging.final_targets_by_key(selection, VARIANTS)
@@ -128,7 +163,7 @@ def test_final_targets_behaviour_unchanged():
         ("refined_3x4", "主图-保真版.png", "主图3x4/01_主图.png"),
         ("refined", "白底图-保真版.png", "白底图/白底图.png"),
         ("refined", "规格图-保真版.jpg", "规格图/规格图.jpg"),
-        ("uncropped", "main.jpg", "00_新建文件夹/main.jpg"),
+        ("uncropped", "main.png", "00_新建文件夹/main.png"),
         ("layout", "细节图-1-保真版.jpg", "细节图/01_细节图.jpg"),
         ("detail3x4", "细节图-1-保真版.jpg", "细节图3x4/01_细节图.jpg"),
         ("uncropped", "d1.jpg", "00_新建文件夹/d1.jpg"),

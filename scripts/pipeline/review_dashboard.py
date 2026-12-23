@@ -223,14 +223,41 @@ def _image(token: str, kind: str, path: Path | None) -> dict | None:
 
 
 def _main_3x4_path(vdir: Path, stem: str) -> Path | None:
-    """返回 1:1 主图对应的 3:4 裁切件；源不存在时为 None，源更新则重裁。"""
-    src = vdir / "refined" / f"{stem}.png"
-    if not src.is_file():
-        return None
-    dst = vdir / "refined" / staging_mod.MAIN_3X4_DIR / f"{stem}.png"
-    if not dst.exists() or dst.stat().st_mtime < src.stat().st_mtime:
-        staging_mod.crop_main_3x4(src, dst)
-    return dst
+    """返回单链路直接落盘的 3:4 主图成品；不存在时为 None（不重裁）。"""
+    path = vdir / "refined" / staging_mod.MAIN_3X4_DIR / f"{stem}.png"
+    return path if path.is_file() else None
+
+
+def _failure_map(vdir: Path) -> dict[tuple[str, str], str]:
+    """读取 failures.json 的 (key, variant) -> 失败原因；缺失/损坏返回空。"""
+    try:
+        data = json.loads((Path(vdir) / "failures.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, list):
+        return {}
+    found: dict[tuple[str, str], str] = {}
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()
+        variant = str(item.get("variant") or "").strip()
+        reason = str(item.get("reason") or "").strip()
+        if not key or not reason:
+            continue
+        pair = (key, variant)
+        found[pair] = f"{found[pair]}；{reason}" if pair in found else reason
+    return found
+
+
+def _card_failure(failures: dict[tuple[str, str], str], key: str,
+                  variants) -> str:
+    reasons: list[str] = []
+    for variant in variants:
+        reason = failures.get((key, variant), "")
+        if reason and reason not in reasons:
+            reasons.append(reason)
+    return "；".join(reasons)
 
 
 def _detail_3x4_path(vdir: Path, stem: str) -> Path | None:
@@ -249,6 +276,7 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
     groups = selection.colors if selection.multi_color and selection.colors \
         else [type("G", (), {"name": "", "main": selection.main})()]
     primary = selection.primary_color or (groups[0].name if groups else "")
+    failures = _failure_map(vdir)
 
     cards: list[dict] = []
     for group in groups:
@@ -264,6 +292,7 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
                 "refined": _image(token, "refined", vdir / "refined" / f"{stem}.png"),
                 "main3x4": _image(token, "main3x4", _main_3x4_path(vdir, stem)),
                 "layout": None,
+                "failure": failures.get((key, variant), ""),
             })
         cards.append({
             "key": key,
@@ -272,6 +301,7 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
             "subtitle": "" if not group.name else group.name,
             "original": _image(token, "original", original),
             "items": items,
+            "failure": _card_failure(failures, key, cfg.variants),
             "selected": chosen.get(key, cfg.variants[0]),
         })
 
@@ -291,6 +321,7 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
                                  vdir / "layout" / f"{stem}.jpg"),
                 "layout3x4": _image(token, "detail3x4",
                                     _detail_3x4_path(vdir, stem)),
+                "failure": failures.get((key, variant), ""),
             })
         cards.append({
             "key": key,
@@ -299,6 +330,7 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
             "subtitle": Path(name).name,
             "original": _image(token, "original", original),
             "items": items,
+            "failure": _card_failure(failures, key, cfg.variants),
             "selected": chosen.get(key, cfg.variants[0]),
         })
 
@@ -315,6 +347,7 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
                 "refined": _image(token, "refined",
                                   vdir / "refined" / f"水洗标-{index}-{label}.jpg"),
                 "layout": None,
+                "failure": failures.get((f"wash:{index}", variant), ""),
             })
         cards.append({
             "key": f"wash:{index}",
@@ -323,6 +356,7 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
             "subtitle": Path(name).name,
             "original": _image(token, "original", source / name),
             "items": items,
+            "failure": _card_failure(failures, f"wash:{index}", cfg.variants),
             "selectable": False,
         })
 

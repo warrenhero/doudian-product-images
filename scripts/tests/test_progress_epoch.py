@@ -32,10 +32,10 @@ def _build(tmp_path, monkeypatch):
     )
     selection = Selection("主图原图.png", ["细节原图.png"], category="shirt", material="cotton")
 
-    def refine_fn(*_args, **_kwargs):
+    def generate_fn(*_args, **_kwargs):
         raise RuntimeError("stop-after-progress")
 
-    deps = SimpleNamespace(select_fn=lambda *_a, **_k: selection, refine_fn=refine_fn)
+    deps = SimpleNamespace(select_fn=lambda *_a, **_k: selection, generate_fn=generate_fn)
 
     snapshots: list[dict] = []
     monkeypatch.setattr(progress_file, "write_progress",

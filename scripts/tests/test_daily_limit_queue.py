@@ -32,7 +32,7 @@ def _build(tmp_path, refine):
     deps = SimpleNamespace(
         send_text_fn=texts.append,
         select_fn=lambda product_dir, version: Selection("a.png", [], category="shirt"),
-        refine_fn=refine, layout_fn=lambda *args: [], verify_main_fn=lambda *args: None)
+        generate_fn=refine, layout_fn=lambda *args: [])
     orch = Orchestrator(cfg, store, deps, rules_fp="x", clock=lambda: NIGHT)
     return orch, store, texts
 

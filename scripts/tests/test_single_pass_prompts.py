@@ -1,0 +1,47 @@
+from pathlib import Path
+
+from pipeline import prompts
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_visual_check_has_severe_structure_rules_and_no_old_pairs():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    assert "严重结构错误" in text
+    assert "一只袖子变成两只" in text
+    for word in ("衣袖", "袖口", "领口", "下摆", "口袋", "拉链", "纽扣",
+                 "第二个主体", "重影", "拼接", "passed:false"):
+        assert word in text
+    assert "3:4" not in text and "原图比例" not in text and "同款 1:1 成品" not in text
+    assert "主图背景" in text and "透明" in text
+    assert "纯白" not in text
+
+
+def test_crop_plan_prompt_requires_normalized_json_without_outpaint():
+    text = (ROOT / "assets/prompts/crop_plan.md").read_text(encoding="utf-8")
+    for word in ("{{kind}}", "{{image}}", "crop_1x1", "crop_3x4",
+                 "只输出一个 JSON", "不扩画幅", "0", "1"):
+        assert word in text
+    assert "[x, y, w, h]" in text
+
+
+def test_ensure_prompts_upgrades_unmodified_official_template_but_keeps_edits(tmp_path):
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "visual_check.md").write_text("旧规则\n", encoding="utf-8")
+    root = tmp_path / "work" / "prompts"
+    prompts.ensure_prompts(root, old)
+    assert (root / "visual_check.md").read_text(encoding="utf-8") == "旧规则\n"
+
+    new = tmp_path / "new"
+    new.mkdir()
+    (new / "visual_check.md").write_text("新规则\n", encoding="utf-8")
+    prompts.ensure_prompts(root, new)
+    assert (root / "visual_check.md").read_text(encoding="utf-8") == "新规则\n"
+
+    (root / "visual_check.md").write_text("客户自定义\n", encoding="utf-8")
+    newer = tmp_path / "newer"
+    newer.mkdir()
+    (newer / "visual_check.md").write_text("再新版\n", encoding="utf-8")
+    prompts.ensure_prompts(root, newer)
+    assert (root / "visual_check.md").read_text(encoding="utf-8") == "客户自定义\n"

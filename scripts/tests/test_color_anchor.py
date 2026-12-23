@@ -33,21 +33,51 @@ def test_anchor_color_corrects_cast_brightness_and_contrast_whole_image():
         assert diff.max() < 5, (q, diff)
 
 
-def test_anchor_color_keeps_background_when_subject_masks_are_reliable():
-    background = (230, 230, 230)
-    reference = Image.new("RGB", (200, 200), background)
-    product = Image.new("RGB", (200, 200), background)
-    ImageDraw.Draw(reference).rectangle((60, 50, 140, 150), fill=(170, 100, 80))
-    ImageDraw.Draw(product).rectangle((60, 50, 140, 150), fill=(120, 100, 110))
+def _cutout(color, size=(200, 200)):
+    img = Image.new("RGBA", size, (0, 0, 0, 0))
+    ImageDraw.Draw(img).rectangle((60, 50, 140, 150), fill=(*color, 255))
+    return img
+
+
+def test_anchor_color_uses_alpha_subject_and_keeps_transparent_background():
+    reference = _cutout((170, 100, 80))
+    product = _cutout((120, 100, 110))
 
     out = refine._anchor_color(
         product, reference, subject_only=True,
         tone={"anchor": True, "anchor_strength": 1.0},
     )
 
-    assert out.getpixel((10, 10)) == background
-    r, g, b = out.getpixel((100, 100))
-    assert r > 150 and b < 105, (r, g, b)
+    assert out.mode == "RGBA"
+    assert out.getpixel((10, 10))[3] == 0
+    r, g, b, a = out.getpixel((100, 100))
+    assert a == 255 and r > 150 and b < 105, (r, g, b, a)
+
+
+def test_anchor_color_skips_subject_only_when_reference_is_opaque():
+    """原图没有 alpha 时不再做颜色分割，宁可跳过锚定也不把背景混入主体统计。"""
+    reference = Image.new("RGB", (200, 200), (230, 230, 230))
+    ImageDraw.Draw(reference).rectangle((60, 50, 140, 150), fill=(170, 100, 80))
+    product = _cutout((120, 100, 110))
+
+    out = refine._anchor_color(
+        product, reference, subject_only=True,
+        tone={"anchor": True, "anchor_strength": 1.0},
+    )
+
+    assert np.array_equal(np.asarray(out), np.asarray(product))
+
+
+def test_anchor_color_skips_subject_only_when_product_is_opaque():
+    reference = _cutout((170, 100, 80))
+    product = Image.new("RGB", (200, 200), (239, 239, 239))
+
+    out = refine._anchor_color(
+        product, reference, subject_only=True,
+        tone={"anchor": True, "anchor_strength": 1.0},
+    )
+
+    assert np.array_equal(np.asarray(out), np.asarray(product))
 
 
 def test_anchor_color_can_be_disabled_by_tone_rule():
@@ -78,33 +108,3 @@ def test_anchor_color_clamps_shift_and_handles_missing_reference(tmp_path):
     missing = tmp_path / "missing.jpg"
     same = refine._anchor_color(product, missing, subject_only=False, tone={})
     assert np.array_equal(np.asarray(same), np.asarray(product))
-
-
-def test_anchor_color_skips_when_reference_subject_mask_is_unreliable():
-    """参考图四角不统一（例如衣身占住右侧两角）时跳过锚定，不把背景混入主体统计。"""
-    reference = Image.new("RGB", (200, 200), (198, 198, 198))
-    draw = ImageDraw.Draw(reference)
-    draw.rectangle((100, 0, 199, 199), fill=(150, 170, 200))
-    product = Image.new("RGB", (200, 200), (239, 239, 239))
-    ImageDraw.Draw(product).rectangle((50, 40, 150, 160), fill=(175, 195, 225))
-
-    out = refine._anchor_color(
-        product, reference, subject_only=True,
-        tone={"anchor": True, "anchor_strength": 1.0},
-    )
-
-    assert np.array_equal(np.asarray(out), np.asarray(product))
-
-
-def test_anchor_color_skips_when_product_subject_mask_is_unreliable():
-    """成品主体掩膜不可信时也不做整图拉色，保留 Seedream 原样输出。"""
-    reference = Image.new("RGB", (200, 200), (225, 225, 225))
-    ImageDraw.Draw(reference).rectangle((50, 40, 150, 160), fill=(150, 170, 200))
-    product = Image.new("RGB", (200, 200), (239, 239, 239))  # 无主体，掩膜为空
-
-    out = refine._anchor_color(
-        product, reference, subject_only=True,
-        tone={"anchor": True, "anchor_strength": 1.0},
-    )
-
-    assert np.array_equal(np.asarray(out), np.asarray(product))

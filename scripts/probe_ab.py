@@ -17,7 +17,7 @@ from PIL import Image
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from pipeline import metrics, rules as rules_mod, segment
+from pipeline import metrics, rules as rules_mod
 
 # 纹理比较前两图统一缩放到的长边像素
 _TEXTURE_LONG_EDGE = 2000
@@ -42,6 +42,16 @@ def _resize_long_edge(rgb: np.ndarray) -> np.ndarray:
     size = (max(1, round(width * scale)), max(1, round(height * scale)))
     method = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
     return cv2.resize(rgb, size, interpolation=method)
+
+
+def _subject_mask(img: Image.Image) -> np.ndarray:
+    """仅用真实透明通道作前景掩膜；无透明信息时按整图处理（已移除内置分割）。"""
+    if "A" in img.getbands() or (
+            img.mode == "P" and "transparency" in img.info):
+        alpha = np.asarray(img.convert("RGBA"))[:, :, 3]
+        if int(alpha.min()) < 250:
+            return alpha > 0
+    return np.ones((img.height, img.width), dtype=bool)
 
 
 def _fit_mask(mask: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
@@ -114,13 +124,13 @@ def _failed_metrics(score: dict, rules: dict, category: str) -> list[str]:
 
 def score_pair(original: Path, candidate: Path, rules: dict, category: str) -> dict:
     """候选图相对原图的各项指标；passed 表示全部可算指标都在阈值内。"""
-    orig_img = Image.open(original).convert("RGB")
-    cand_img = Image.open(candidate).convert("RGB")
-    orig_rgb = np.asarray(orig_img)
-    cand_rgb = np.asarray(cand_img)
+    orig_img = Image.open(original)
+    cand_img = Image.open(candidate)
+    orig_rgb = np.asarray(orig_img.convert("RGB"))
+    cand_rgb = np.asarray(cand_img.convert("RGB"))
 
-    orig_mask = segment.segment_subject(orig_img)
-    cand_mask = segment.segment_subject(cand_img)
+    orig_mask = _subject_mask(orig_img)
+    cand_mask = _subject_mask(cand_img)
     cand_comp = metrics.composition(cand_mask)
 
     score = {

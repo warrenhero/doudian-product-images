@@ -8,20 +8,15 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-import cv2
 import numpy as np
 from PIL import Image
 
-from pipeline import imaging, metrics, segment
-from pipeline.refine import _reliable_mask
+from pipeline import imaging, metrics
 
 # 纹理比较的统一长边、拉普拉斯方差下限与主体边缘排除宽度（像素，统一边长下）
 _TEXTURE_EDGE = 2000
 _TEXTURE_EPS = 1e-6
 _TEXTURE_MARGIN = 24
-
-# IoU 比较前各自裁到 bbox 后缩放到的方形边长
-_IOU_EDGE = 512
 
 # 中性区识别：缩略图边长、通道差、亮度窗口（开区间）与最小像素占比
 _NEUTRAL_EDGE = 800
@@ -97,24 +92,6 @@ def _verdict(results: list[MetricResult]) -> Verdict:
     return Verdict(passed=not failed, results=results, failed=failed, skipped=skipped)
 
 
-def _iou_threshold(category: str, rules: dict) -> float | None:
-    """只对 iou_min 中显式声明的品类比对结构，未声明返回 None（记 skipped）。
-
-    标定依据：20261201 美工成品里领带 0.488、包 0.333–0.492，本体/相机角度变化本身就
-    超出形状比对的可比范围，回退到 knit 阈值会把人工标准判成不合格；平铺针织类
-    0.86–0.97 稳定可用。
-    """
-    table = rules.get("iou_min") or {}
-    if category not in table:
-        return None
-    return float(table[category])
-
-
-def _as_mask(mask: np.ndarray) -> np.ndarray:
-    """统一成 bool 掩膜。"""
-    return np.asarray(mask).astype(bool)
-
-
 def _thumb(img: Image.Image, edge: int) -> Image.Image:
     """转 RGB 副本，长边超过 edge 时等比缩到 edge（不放大）。"""
     rgb = img.convert("RGB")
@@ -123,50 +100,29 @@ def _thumb(img: Image.Image, edge: int) -> Image.Image:
     return rgb
 
 
-def _normalized_mask(mask: np.ndarray, edge: int = _IOU_EDGE) -> np.ndarray:
-    """裁到前景 bbox 后最近邻缩放到 edge×edge，消除成品缩放与平移的影响。"""
-    rows = np.flatnonzero(np.any(mask, axis=1))
-    cols = np.flatnonzero(np.any(mask, axis=0))
-    crop = mask[rows[0] : rows[-1] + 1, cols[0] : cols[-1] + 1]
-    resized = Image.fromarray(crop.astype(np.uint8) * 255).resize(
-        (edge, edge), Image.Resampling.NEAREST
-    )
-    return np.asarray(resized) > 0
+def _rgb_on_white(img: Image.Image) -> Image.Image:
+    """带 alpha 的图先合成到白底再转 RGB，避免透明区域 RGB 变黑影响指标。"""
+    if "A" in img.getbands() or (
+            img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        base = Image.new("RGB", rgba.size, (255, 255, 255))
+        base.paste(rgba, (0, 0), rgba)
+        return base
+    return img.convert("RGB")
 
 
-def _texture_variance(img: Image.Image, mask: np.ndarray) -> float | None:
-    """掩膜内部（四邻域均在掩膜内）的拉普拉斯响应方差，无可用像素返回 None。
-
-    无论大图小图，长边都统一缩放到 2000（升采样与降采样都做），保证主图与
-    细节图的纹理尺度可比；只用完全落在掩膜内的像素，避开主体与背景交界处
-    由 alpha/背景色差异造成的假纹理。
-    """
-    rgb = img.convert("RGB")
-    m = _as_mask(mask)
-    if m.shape != (rgb.height, rgb.width):
-        raise ValueError(f"掩膜尺寸 {m.shape} 与图像尺寸 {rgb.size} 不一致")
-
+def _texture_variance(img: Image.Image) -> float | None:
+    """整图拉普拉斯响应方差；不再按主体掩膜裁剪。无可用像素返回 None。"""
+    rgb = _rgb_on_white(img)
     scale = _TEXTURE_EDGE / max(rgb.size)
     size = (
         max(1, round(rgb.width * scale)),
         max(1, round(rgb.height * scale)),
     )
     rgb = rgb.resize(size, Image.Resampling.LANCZOS)
-    m = np.asarray(
-        Image.fromarray(m.astype(np.uint8) * 255).resize(
-            size, Image.Resampling.NEAREST
-        )
-    ) > 0
-    # LANCZOS 重采样在主体边缘产生振铃，向内腐蚀一圈（大于其核支撑）后再取纹理
-    m = cv2.erode(
-        m.astype(np.uint8),
-        np.ones((2 * _TEXTURE_MARGIN + 1,) * 2, np.uint8),
-    ) > 0
-
     gray = np.asarray(rgb.convert("L"), dtype=np.float64)
     if gray.shape[0] < 3 or gray.shape[1] < 3:
         return None
-
     lap = (
         gray[:-2, 1:-1]
         + gray[2:, 1:-1]
@@ -174,41 +130,27 @@ def _texture_variance(img: Image.Image, mask: np.ndarray) -> float | None:
         + gray[1:-1, 2:]
         - 4.0 * gray[1:-1, 1:-1]
     )
-    inner = (
-        m[1:-1, 1:-1]
-        & m[:-2, 1:-1]
-        & m[2:, 1:-1]
-        & m[1:-1, :-2]
-        & m[1:-1, 2:]
-    )
-    if not inner.any():
-        return None
-    return float(lap[inner].var())
+    return float(lap.var())
 
 
 def _texture_result(
     product_img: Image.Image,
-    product_mask: np.ndarray,
     original_img: Image.Image,
-    original_mask: np.ndarray,
     rules: dict,
 ) -> MetricResult:
-    """纹理相对差。跳过仅两种情况：原图方差为 0（不可比较），或成品无可测像素。
-
-    成品被抹平成纯色（方差 0）而原图有纹理时，相对差为 1.0，必须判 fail。
-    """
+    """纹理相对差（整图口径）。原图方差为 0 或成品无像素时 skipped。"""
     limit = rules.get("texture_delta_max")
     if limit is None:
         return MetricResult("texture", None, None, "规则缺 texture_delta_max")
     limit = float(limit)
 
-    original_var = _texture_variance(original_img, original_mask)
+    original_var = _texture_variance(original_img)
     if original_var is None or original_var < _TEXTURE_EPS:
         return MetricResult("texture", None, None, "原图纹理不足，跳过")
 
-    product_var = _texture_variance(product_img, product_mask)
+    product_var = _texture_variance(product_img)
     if product_var is None:
-        return MetricResult("texture", None, None, "成品无可测主体，跳过")
+        return MetricResult("texture", None, None, "成品无可测像素，跳过")
 
     relative = abs(product_var - original_var) / original_var
     ok = bool(relative <= limit)
@@ -381,52 +323,6 @@ def _compose_result(
     return MetricResult("compose", float(comp.height_ratio), passed, detail)
 
 
-def _iou_result(
-    product_mask: np.ndarray,
-    original_mask: np.ndarray,
-    category: str,
-    rules: dict,
-) -> MetricResult:
-    """两侧掩膜各自裁到 bbox 并缩到同一方形后算 IoU；任一为空或阈值缺失记 skipped。"""
-    threshold = _iou_threshold(category, rules)
-    if threshold is None:
-        return MetricResult("iou", None, None, f"品类 {category} 未配置 IoU 阈值，跳过结构比对")
-    if not product_mask.any() or not original_mask.any():
-        return MetricResult("iou", None, None, "掩膜为空，无法比较结构")
-    if category == "tie":
-        # 领带链路会把主体旋正 90°，比较时取四个朝向里的最大 IoU
-        value = max(
-            float(metrics.iou(_normalized_mask(np.rot90(product_mask, k)),
-                              _normalized_mask(original_mask)))
-            for k in range(4)
-        )
-    else:
-        value = float(
-            metrics.iou(_normalized_mask(product_mask), _normalized_mask(original_mask))
-        )
-    ok = bool(value >= threshold)
-    return MetricResult(
-        "iou", value, ok, f"bbox 归一 IoU {value:.3f}（下限 {threshold:.2f}）"
-    )
-
-
-def _parts_result(
-    product_mask: np.ndarray, original_mask: np.ndarray
-) -> MetricResult:
-    """成品与原文的部件数（面积 ≥64 的连通域）一致；原图无主体时 skipped。"""
-    if not original_mask.any():
-        return MetricResult("parts", None, None, "原图无主体，无法比较部件数")
-    original_count = metrics.component_count(original_mask)
-    product_count = metrics.component_count(product_mask)
-    ok = bool(product_count == original_count)
-    return MetricResult(
-        "parts",
-        float(product_count),
-        ok,
-        f"成品 {product_count} 个 vs 原图 {original_count} 个",
-    )
-
-
 def _corner_result(product_img: Image.Image, rules: dict) -> MetricResult:
     """细节图四角均值必须落在 corner_range 闭区间内，上下限都判失败。
 
@@ -522,34 +418,11 @@ def _ab_result(product_img: Image.Image, rules: dict) -> MetricResult:
     return MetricResult("ab", value, ok, detail)
 
 
-def _subject_color(
-    rgb: np.ndarray, mask: np.ndarray
-) -> tuple[int, int, int]:
-    """主体中位色；掩膜为空时按整图处理，与 refine 的回退口径一致。"""
-    if not mask.any():
-        mask = np.ones(rgb.shape[:2], dtype=bool)
-    return metrics.dominant_color(rgb, mask)
-
-
-def _detail_texture_masks(
-    product_img: Image.Image,
-    product_mask: np.ndarray,
-    original_img: Image.Image,
-    original_mask: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """细节图纹理掩膜：任一侧腐蚀后无可测像素（含掩膜为空）即两侧都回退整图。
-
-    两侧口径必须一致，否则一侧整图、一侧主体掩膜的方差不可比；回退整图可避免
-    纯色成品或无主体/噪点掩膜原图静默跳过。
-    """
-    if (
-        _texture_variance(product_img, product_mask) is None
-        or _texture_variance(original_img, original_mask) is None
-    ):
-        return np.ones(product_mask.shape, dtype=bool), np.ones(
-            original_mask.shape, dtype=bool
-        )
-    return product_mask, original_mask
+def _median_color(img: Image.Image) -> tuple[int, int, int]:
+    """整图中位色（不再按主体掩膜取色）。"""
+    arr = np.asarray(_rgb_on_white(img), dtype=np.int32)
+    median = np.median(arr.reshape(-1, 3), axis=0)
+    return tuple(int(v) for v in median)
 
 
 def _delta_e_result(
@@ -558,28 +431,16 @@ def _delta_e_result(
     rules: dict,
     tone: dict | None = None,
 ) -> MetricResult:
-    """主体主色 ΔE：直接比较成品主体中位色与原图主体中位色。
+    """整图中位色 ΔE；没有主体分割后口径简化为整图比较。
 
-    tone 参数仅保留旧调用签名兼容，不再参与颜色预测；原图无主体时两侧都按整图
-    取中位色，成品掩膜为空时也回退整图。
+    tone 参数仅保留旧调用签名兼容，不参与颜色预测。
     """
     delta_max = rules.get("delta_e_max")
     if delta_max is None:
         return MetricResult("delta_e", None, None, "规则缺 delta_e_max")
 
-    product_rgb = np.asarray(product_img.convert("RGB"))
-    product_thumb = _thumb(product_img, _NEUTRAL_EDGE)
-    thumb = _thumb(original_img, _NEUTRAL_EDGE)
-    original_rgb = np.asarray(thumb)
-    original_mask = segment.segment_subject(thumb)
-    product_mask = segment.segment_subject(product_img)
-    if not _reliable_mask(thumb, original_mask):
-        original_mask = np.ones(original_rgb.shape[:2], dtype=bool)
-    if not _reliable_mask(product_thumb, product_mask):
-        product_mask = np.ones(product_rgb.shape[:2], dtype=bool)
-    product_color = _subject_color(product_rgb, product_mask)
-    original_color = _subject_color(original_rgb, original_mask)
-
+    product_color = _median_color(product_img)
+    original_color = _median_color(original_img)
     value = float(metrics.delta_e(product_color, original_color))
     if not np.isfinite(value):
         return MetricResult("delta_e", None, False, "ΔE 为 NaN")
@@ -587,7 +448,7 @@ def _delta_e_result(
     ok = bool(value <= delta_max)
     detail = (
         f"ΔE {value:.2f}（上限 {delta_max:.1f}）；"
-        f"成品主体 {product_color} vs 原图主体 {original_color}"
+        f"成品 {product_color} vs 原图 {original_color}"
     )
     return MetricResult("delta_e", value, ok, detail)
 
@@ -599,10 +460,7 @@ def verify_main(
     category: str,
     reference: Path | None = None,
 ) -> Verdict:
-    """主图验收：尺寸、透明底、构图、结构 IoU、部件计数、纹理。
-
-    `reference` 预留给参考图对比，当前不参与判定。
-    """
+    """主图验收（旧接口）：尺寸、透明边比例、构图与纹理；不再做掩膜结构比对。"""
     product = Path(product)
     original = Path(original)
 
@@ -613,17 +471,11 @@ def verify_main(
 
     alpha = np.asarray(product_img.convert("RGBA"))[:, :, 3]
     product_mask = alpha > 0
-    original_mask = segment.segment_subject(original_img)
-
     results = [
         _size_main(product, product_img, rules, category),
         _halo_result(product_img),
         _compose_result(metrics.composition(product_mask), rules, category),
-        _iou_result(product_mask, original_mask, category, rules),
-        _parts_result(product_mask, original_mask),
-        _texture_result(
-            product_img, product_mask, original_img, original_mask, rules
-        ),
+        _texture_result(product_img, original_img, rules),
     ]
     return _verdict(results)
 
@@ -631,26 +483,14 @@ def verify_main(
 def _detail_metric_results(
     product_img: Image.Image, original_img: Image.Image, rules: dict
 ) -> list[MetricResult]:
-    """细节图共有阻断项：曝光、高光、四角、色偏、ΔE、纹理、部件计数。"""
-    original_mask = segment.segment_subject(original_img)
-    product_mask = segment.segment_subject(product_img)
-    texture_product_mask, texture_original_mask = _detail_texture_masks(
-        product_img, product_mask, original_img, original_mask
-    )
+    """细节图共有阻断项：曝光、高光、四角、色偏、ΔE、纹理（无主体掩膜）。"""
     return [
         _exposure_result(product_img, original_img),
         _highlight_result(product_img, original_img),
         _corner_result(product_img, rules),
         _ab_result(product_img, rules),
         _delta_e_result(product_img, original_img, rules),
-        _texture_result(
-            product_img,
-            texture_product_mask,
-            original_img,
-            texture_original_mask,
-            rules,
-        ),
-        _parts_result(product_mask, original_mask),
+        _texture_result(product_img, original_img, rules),
     ]
 
 
@@ -711,14 +551,84 @@ def verify_uncropped(product: Path,
     return _verdict(results)
 
 
-def verify_static(path: Path, min_side: int = 800) -> Verdict:
-    """组合图/白底图/规格图的基础检查：能打开、1:1、最小边达标。"""
+def verify_main_original(product: Path, original: Path, rules: dict,
+                         category: str) -> Verdict:
+    """原比例主图程序验收：只查可读、曝光与高光废片，不做透明底/掩膜结构拦截。
+
+    透明背景由提示词要求（模型返回不透明图也照常通过）；结构/部件/颜色保真
+    由视觉自检负责。规则参数保留用于兼容调用签名。
+    """
+    product, original = Path(product), Path(original)
+    try:
+        with Image.open(product) as img:
+            product_img = img.copy()
+        with Image.open(original) as img:
+            original_img = img.copy()
+    except (OSError, ValueError) as exc:
+        return Verdict(False, [MetricResult("size", None, False, str(exc))],
+                       ["size"], [])
+    product_view = _rgb_on_white(product_img)
+    results = [
+        _exposure_result(product_view, original_img),
+        _highlight_result(product_view, original_img),
+    ]
+    return _verdict(results)
+
+
+def verify_detail_original(product: Path, original: Path, rules: dict) -> Verdict:
+    """原比例细节图程序验收：不查固定尺寸/比例，只查画面指标。"""
+    product, original = Path(product), Path(original)
+    try:
+        with Image.open(product) as img:
+            product_img = img.copy()
+        with Image.open(original) as img:
+            original_img = img.copy()
+    except (OSError, ValueError) as exc:
+        return Verdict(False, [MetricResult("size", None, False, str(exc))],
+                       ["size"], [])
+    return _verdict(_detail_metric_results(product_img, original_img, rules))
+
+
+def verify_format(path: Path, size: tuple[int, int],
+                  suffixes: tuple[str, ...], *, alpha: bool = False) -> Verdict:
+    """派生/裁切成品格式校验：可读、后缀允许、精确尺寸、可选 alpha 通道。"""
+    path = Path(path)
+    detail = ""
+    ok = False
+    try:
+        with Image.open(path) as img:
+            width, height = img.size
+            bands = img.getbands()
+        if path.suffix.lower() not in {s.lower() for s in suffixes}:
+            detail = f"后缀 {path.suffix} 不在允许集合 {suffixes}"
+        elif (width, height) != tuple(size):
+            detail = f"尺寸 {width}x{height}，要求 {size[0]}x{size[1]}"
+        elif alpha and "A" not in bands:
+            detail = f"缺少 alpha 通道（bands={bands}）"
+        else:
+            ok = True
+            detail = f"{width}x{height} {path.suffix}"
+    except (OSError, ValueError) as exc:
+        detail = str(exc)
+    result = MetricResult("size", 1.0 if ok else 0.0, ok, detail)
+    return _verdict([result])
+
+
+def verify_static(path: Path, min_side: int = 800, *,
+                  square: bool = True) -> Verdict:
+    """基础检查：能打开、基础尺寸达标；默认要求 1:1（组合图/白底图/规格图）。
+
+    square=False 用于原比例水洗标：不要求方形，只要求长边达到 min_side。
+    """
     try:
         with Image.open(path) as img:
             width, height = img.size
     except (OSError, ValueError) as exc:
         return Verdict(False, [MetricResult("size", None, False, str(exc))], ["size"], [])
-    ok = width == height and min(width, height) >= min_side
+    if square:
+        ok = width == height and min(width, height) >= min_side
+    else:
+        ok = max(width, height) >= min_side
     detail = f"{width}x{height}"
     return Verdict(ok, [MetricResult("size", 1.0 if ok else 0.0, ok, detail)],
                    [] if ok else ["size"], [])

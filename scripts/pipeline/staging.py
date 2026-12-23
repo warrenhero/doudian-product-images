@@ -9,10 +9,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
 from PIL import Image
-
-from pipeline import segment
 
 VERSION_SUBDIRS = ("work", "out", "refined", "layout", "detail3x4",
                    "uncropped", "preview", "size")
@@ -189,113 +186,6 @@ MAIN_3X4_RATIO = 0.75
 MAIN_3X4_DIR = "main3x4"
 
 
-def crop_main_3x4(src: Path, out: Path) -> Path:
-    """把 1:1 主图（1200×1200）裁成 3:4（900×1200）：保持全高，从主体中心取宽度。
-
-    主体按 alpha 求 bbox；主体比裁切窗口宽时整体等比缩小后居中，
-    保证左右不切掉主体（模板要求 3:4 不得切画面主体）。
-    """
-    src = Path(src)
-    out = Path(out)
-    with Image.open(src) as img:
-        rgba = img.convert("RGBA")
-    width, height = rgba.size
-    crop_w = max(1, round(height * MAIN_3X4_RATIO))
-    alpha = rgba.getchannel("A")
-    box = alpha.getbbox()
-    if not box:
-        box = (0, 0, width, height)
-    left, right = box[0], box[2]
-    subject_w = right - left
-
-    if crop_w >= width:
-        canvas = Image.new("RGBA", (crop_w, height), (255, 255, 255, 0))
-        canvas.paste(rgba, ((crop_w - width) // 2, 0))
-    elif subject_w > crop_w:
-        scale = crop_w / subject_w
-        scaled = rgba.resize((max(1, round(width * scale)),
-                              max(1, round(height * scale))), Image.LANCZOS)
-        canvas = Image.new("RGBA", (crop_w, height), (255, 255, 255, 0))
-        canvas.paste(scaled, ((crop_w - scaled.width) // 2,
-                              (height - scaled.height) // 2))
-    else:
-        center = (left + right) // 2
-        x0 = min(max(center - crop_w // 2, 0), width - crop_w)
-        canvas = rgba.crop((x0, 0, x0 + crop_w, height))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out, "PNG", dpi=(300, 300))
-    return out
-
-
-DETAIL_3X4_RATIO = 0.75
-DETAIL_3X4_BG = (220, 219, 213)
-
-
-def _corner_color(rgb: Image.Image) -> tuple[int, int, int]:
-    """四角小方块各自缩成 1 像素后取中位色，作为补齐画布的背景色。"""
-    width, height = rgb.size
-    size = max(1, min(width, height) // 50)
-    boxes = (
-        (0, 0, size, size),
-        (width - size, 0, width, size),
-        (0, height - size, size, height),
-        (width - size, height - size, width, height),
-    )
-    samples = [rgb.crop(box).resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))
-               for box in boxes]
-    return tuple(sorted(sample[channel] for sample in samples)[1]
-                 for channel in range(3))
-
-
-def _subject_span(mask: np.ndarray) -> tuple[int, int] | None:
-    """主体掩膜的最左、最右列（含端点）；掩膜为空返回 None。"""
-    cols = np.flatnonzero(np.any(mask, axis=0))
-    if cols.size == 0:
-        return None
-    return int(cols[0]), int(cols[-1])
-
-
-def crop_detail_3x4(src: Path, out: Path) -> Path:
-    """把 1:1 细节图裁成 3:4（900×1200）：保持全高，按主体位置取宽。
-
-    背景色距离法自动识别主体：主体比裁切窗口窄时窗口对准主体中心，保证
-    关键展示部位完整；主体比窗口宽且未贴边时整图等比缩小、上下补背景色，
-    不硬裁主体；铺满画面的贴边特写照常居中裁切，不缩成带边框的小图。
-    """
-    src = Path(src)
-    out = Path(out)
-    with Image.open(src) as img:
-        rgb = img.convert("RGB")
-    width, height = rgb.size
-    crop_w = max(1, round(height * DETAIL_3X4_RATIO))
-    bg = _corner_color(rgb)
-    if crop_w >= width:
-        canvas = Image.new("RGB", (crop_w, height), bg)
-        canvas.paste(rgb, ((crop_w - width) // 2, 0))
-    else:
-        span = _subject_span(segment.segment_subject(rgb))
-        left, right = span if span is not None else (0, width - 1)
-        subject_w = right - left + 1
-        touches_edge = left <= 1 or right >= width - 2
-        if subject_w > crop_w and not touches_edge:
-            scale = crop_w / subject_w
-            scaled = rgb.resize(
-                (max(1, round(width * scale)), max(1, round(height * scale))),
-                Image.Resampling.LANCZOS,
-            )
-            x0 = min(max(round(left * scale), 0), max(0, scaled.width - crop_w))
-            window = scaled.crop((x0, 0, x0 + crop_w, scaled.height))
-            canvas = Image.new("RGB", (crop_w, height), bg)
-            canvas.paste(window, (0, (height - scaled.height) // 2))
-        else:
-            center = (left + right + 1) // 2
-            x0 = min(max(center - crop_w // 2, 0), width - crop_w)
-            canvas = rgb.crop((x0, 0, x0 + crop_w, height))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out, "JPEG", quality=95, dpi=(300, 300))
-    return out
-
-
 # 尺码表按画幅分目录：1:1 方图进 `模特尺码图/`，3:4 长图进 `模特尺码图3x4/`；
 # 没有识别结果时文件不存在，自动跳过
 SIZE_FINAL_TARGETS = (
@@ -310,12 +200,18 @@ def _has_size(selection) -> bool:
                for purpose in (selection.purposes or {}).values())
 
 
+def main_uncropped_name(name: str) -> str:
+    """主图原比例归档文件名：去掉原后缀，改存透明 PNG。"""
+    raw = Path(name).name
+    return f"{Path(raw).stem}.png"
+
+
 def uncropped_names(selection) -> list[str]:
-    """需要生成原图同比例不裁剪版本的原图文件名（每色主图、细节图、水洗标）。"""
+    """原图同比例不裁剪版的文件名（主图去后缀存 .png，细节图/水洗标保留原名）。"""
     groups = (selection.colors
               if selection.multi_color and selection.colors
               else [type("G", (), {"name": "", "main": selection.main})()])
-    names = [Path(group.main).name for group in groups if group.main]
+    names = [main_uncropped_name(group.main) for group in groups if group.main]
     names += [Path(name).name for name in selection.details]
     names += sorted(Path(name).name for name, purpose
                     in (selection.purposes or {}).items()
@@ -343,7 +239,7 @@ def _final_items(selection, variants: tuple[str, ...],
     items: list[tuple[str, str, str, str]] = []
 
     def add_main(key: str, src_name: str, rel: str) -> None:
-        """1:1 主图 + 同名 3:4（3:4 由 1:1 成品裁切，随所选版本）。"""
+        """1:1 主图 + 同名 3:4（3:4 直接取 refined/main3x4/ 成品，随所选版本）。"""
         items.append((key, "refined", src_name, rel))
         items.append((key, "refined_3x4", src_name, f"主图3x4/{Path(rel).name}"))
 
@@ -378,12 +274,12 @@ def _final_items(selection, variants: tuple[str, ...],
             items.append(("main", "refined", f"规格图-{label}.jpg",
                           "规格图/规格图.jpg"))
 
-    # 原图同比例不裁剪版本：独立目录，按原文件名归档
+    # 原图同比例不裁剪版本：主图透明 PNG 去原后缀，细节图/水洗标保留原文件名
     for group in groups:
         if not group.main:
             continue
         key = f"main:{group.name}" if group.name else "main"
-        src_name = Path(group.main).name
+        src_name = main_uncropped_name(group.main)
         items.append((key, UNCROPPED_SUBDIR, src_name,
                       f"{UNCROPPED_FINAL_SUBDIR}/{src_name}"))
 
@@ -392,8 +288,7 @@ def _final_items(selection, variants: tuple[str, ...],
         label = label_of[pick(key)]
         items.append((key, "layout", f"细节图-{index}-{label}.jpg",
                       f"细节图/{index:02d}_细节图.jpg"))
-        # 3:4 由 Seedream 同一轮基于提示词生成（保留主体完整构图），
-        # 代码校验比例后缩放至 900×1200；与 细节图/ 同名同序
+        # 3:4 使用单链路从原比例成品按框裁切并加留白的 detail3x4/ 成品；与 细节图/ 同名同序
         items.append((key, "detail3x4", f"细节图-{index}-{label}.jpg",
                       f"细节图3x4/{index:02d}_细节图.jpg"))
         src_name = Path(_name).name
@@ -454,11 +349,42 @@ def final_targets_by_key(selection,
     return targets
 
 
-def required_finals(selection, variants: tuple[str, ...]) -> list[str]:
-    """除尺码图外的必需成品相对路径；用于自动归档完整性校验。"""
+def combo_targets(selection) -> list[str]:
+    """多色组合图的 03_成图 相对路径；单色或无多色分组时为空。"""
+    if not (selection.multi_color and selection.colors
+            and len(selection.colors) > 1):
+        return []
+    return ["主图/01_组合图.png", "主图3x4/01_组合图.png"]
+
+
+def required_finals(selection, variants: tuple[str, ...],
+                     failed_keys: Iterable[str] = (),
+                     crop_failed_keys: Iterable[str] = (),
+                     uncropped_failed_keys: Iterable[str] = ()) -> list[str]:
+    """除尺码图外的必需成品相对路径；用于自动归档完整性校验。
+
+    failed_keys 跳过该键全部目标；crop_failed_keys 只保留原比例归档目标；
+    uncropped_failed_keys 只跳过原比例归档目标；任一主图颜色键失败时组合图不要求。
+    """
     default = variants[0]
-    return [rel for key, _sub, _src_name, rel in _final_items(
-        selection, variants, lambda _key: default) if key != "size"]
+    failed = set(failed_keys)
+    crop_failed = set(crop_failed_keys)
+    uncropped_failed = set(uncropped_failed_keys)
+    any_main_failed = any(k == "main" or k.startswith("main:")
+                          for k in failed | crop_failed)
+    result: list[str] = []
+    for key, sub, src_name, rel in _final_items(
+            selection, variants, lambda _key: default):
+        if key == "size" or key in failed:
+            continue
+        if src_name.startswith("主图-组合-") and any_main_failed:
+            continue
+        if key in crop_failed and sub != UNCROPPED_SUBDIR:
+            continue
+        if key in uncropped_failed and sub == UNCROPPED_SUBDIR:
+            continue
+        result.append(rel)
+    return result
 
 
 def move_rejected_finals(product_dir: Path,
@@ -501,10 +427,10 @@ def archive_finals(staging_dir: Path, product_dir: Path, backup_dir: Path,
     report = ArchiveReport(copied=[], kept=[], backed_up=[])
     for sub, src_name, rel in final_targets(selection, selected, variants):
         if sub == "refined_3x4":
-            source = staging_dir / "refined" / src_name
+            source = staging_dir / "refined" / MAIN_3X4_DIR / src_name
             if not source.is_file():
                 continue
-            src = crop_main_3x4(source, staging_dir / sub / src_name)
+            src = source
         elif sub == "detail3x4":
             # 直接使用模型同次生成的 3:4 成品，不再从 1:1 排版图裁切派生
             src = staging_dir / "detail3x4" / src_name

@@ -44,6 +44,10 @@ class DailyLimitReached(RuntimeError):
     """今天的出图次数已达 doubao.daily_task_limit；不是某张图的毛病，调用方应整款中止。"""
 
 
+class DoubaoOccupied(RuntimeError):
+    """豆包连续被占用、选图放弃；该款记 failed，原因 doubao_occupied，计入连续失败暂停。"""
+
+
 def is_occupied(output: str) -> bool:
     """输出同时包含 internal_error 与 无法启动主任务 才算占用，缺一不算。
 

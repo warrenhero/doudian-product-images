@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import Callable
 
 from pipeline import (audit, classify, doubao_sessions, feishu, intake, layout,
-                      progress as progress_file, refine, size_chart, staging, state,
-                      verify, visual_verify)
+                      progress as progress_file, single_pass, size_chart, staging,
+                      state, visual_verify)
 from pipeline import prompts as prompt_store
 from pipeline.callbacks import CardAction, available, handle_action
 from pipeline.config import Config
@@ -149,19 +149,23 @@ def fingerprint(product_dir: Path, rules_fp: str, input_subdir: str = "") -> str
     return digest.hexdigest()
 
 
-def _reason(verdict: Verdict) -> str:
-    """未通过原因的中文短句；视觉自检直接带出模型给出的具体问题，便于反馈重做。"""
-    if verdict.failed and verdict.failed[0] == "visual":
-        detail = next((r.detail for r in verdict.results
-                       if r.name == "visual" and r.detail), "")
-        return f"视觉自检：{detail}" if detail else "视觉自检未通过"
-    return summarize([verdict]).split("：", 1)[-1]
-
-
 def _refined_names(refined: RefineResult) -> list[str]:
     paths = [a.path for a in refined.assets] or (
         ([refined.main_png] if refined.main_png is not None else []) + list(refined.detail_jpgs))
     return [p.name for p in paths]
+
+
+def _read_failures(vdir: Path) -> list[str]:
+    """读取暂存目录的 failures.json，转成「原图文件：原因」文本列表。"""
+    try:
+        items = json.loads(
+            (Path(vdir) / single_pass.FAILURES_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(items, list):
+        return []
+    return [f"{item.get('file', '')}：{item.get('reason', '')}"
+            for item in items if isinstance(item, dict)]
 
 
 def _purpose_names(selection: Selection, purpose: str) -> list[str]:
@@ -719,38 +723,43 @@ class Orchestrator:
         names, feedback = self._rerun_scope(tid, version, selection)
         if fresh:
             names, feedback = None, None  # 重新处理：忽略局部重跑范围，整款重做
+        # 旧版暂存目录没有单链路标记：续跑/局部重跑都退化为整款重跑，避免混用旧产物
+        if (resume or names is not None) and not (vdir / single_pass.MARKER).is_file():
+            resume, names, feedback = False, None, None
         refined_dir = vdir / "refined"
         if names is None and not resume:
             shutil.rmtree(refined_dir, ignore_errors=True)  # 整款重跑：清空上次产物
             _fresh_dir(Path(vdir) / "detail3x4")
             _fresh_dir(Path(vdir) / staging.UNCROPPED_SUBDIR)
+            (vdir / single_pass.FAILURES_FILE).unlink(missing_ok=True)
+            (vdir / single_pass.NOTES_FILE).unlink(missing_ok=True)
         elif names is not None:
             self._delete_refined_products(vdir, selection, names)
+        vdir.mkdir(parents=True, exist_ok=True)
 
-        refine_kwargs = {"feedback": feedback, "only": names,
-                         "progress": refine_progress, "reuse": resume}
+        generate_kwargs = {"feedback": feedback, "only": names,
+                           "progress": refine_progress, "reuse": resume}
         if brand_avoid:
-            refine_kwargs["brand_avoid"] = brand_avoid
-        result = self.deps.refine_fn(product_dir, selection, version, **refine_kwargs)
-        refined, issues = self._stage_refined(result, vdir, selection)
-        uncropped_fn = getattr(self.deps, "uncropped_fn", None)
-        uncropped_result = None
-        if uncropped_fn is not None:
-            uncropped_kwargs = {"feedback": feedback, "only": names,
-                                "reuse": resume, "refined": refined}
-            if brand_avoid:
-                uncropped_kwargs["brand_avoid"] = brand_avoid
-            uncropped_result = uncropped_fn(product_dir, selection, version,
-                                            **uncropped_kwargs)
-            extra_assets, extra_issues = self._stage_uncropped(
-                uncropped_result, vdir, selection)
-            refined = replace(refined, assets=[*refined.assets, *extra_assets])
-            issues += extra_issues
-        audit.append(product_dir, batch_of(version), task.product, "refine", {
+            generate_kwargs["brand_avoid"] = brand_avoid
+        result = self.deps.generate_fn(product_dir, selection, version, **generate_kwargs)
+        failures = list(getattr(result, "failures", None) or [])
+        notes = list(getattr(result, "notes", None) or [])
+        (vdir / single_pass.FAILURES_FILE).write_text(
+            json.dumps(failures, ensure_ascii=False, indent=2), encoding="utf-8")
+        if notes:
+            (vdir / single_pass.NOTES_FILE).write_text(
+                json.dumps(notes, ensure_ascii=False, indent=2), encoding="utf-8")
+        else:
+            (vdir / single_pass.NOTES_FILE).unlink(missing_ok=True)
+        if not result.assets:
+            raise RuntimeError("全部图片生成失败：" + "；".join(
+                f"{item.get('file', '')}：{item.get('reason', '')}" for item in failures))
+        refined = result
+        audit.append(product_dir, batch_of(version), task.product, "generate", {
             "outputs": _refined_names(refined),
             "variants": sorted({a.variant for a in refined.assets}),
-            "failures": result.failures + (uncropped_result.failures
-                                           if uncropped_result is not None else []),
+            "failures": failures,
+            "notes": notes,
         })
 
         self._move(tid, state.LAYING_OUT, now)
@@ -776,22 +785,9 @@ class Orchestrator:
         self._move(tid, state.VERIFYING, now)
         flush(stage=state.VERIFYING, current="")
 
-        verdicts = self._verify(product_dir, selection, refined, vdir, version)
-        audit.append(product_dir, batch_of(version), task.product, "verify", {
-            "verdicts": {name: verdict.passed for name, verdict in verdicts},
-        })
-        issues += [{"file": name, "reason": _reason(verdict)}
-                   for name, verdict in verdicts if not verdict.passed]
-        if issues:
-            self._event(tid, "verify_failed", now, {
-                "version": version,
-                "category": prompt_store.canonical(selection.category),
-                "issues": issues,
-            })
-            self._failed_round(task, selection, vdir, verdicts, issues, now)
-        else:
-            self._review(task, selection, verdicts, vdir, now,
-                         size_outputs, size_error)
+        verdicts = list(getattr(result, "verdicts", None) or [])
+        self._review(task, selection, verdicts, vdir, now,
+                     size_outputs, size_error, notes=notes)
 
     def _size_signature(self, product_dir: Path, selection: Selection) -> str:
         """尺码表输入签名：手写原图内容 + 规则/提示词指纹；任一变化才需要重新识别。"""
@@ -909,110 +905,15 @@ class Orchestrator:
                 for pattern in patterns:
                     for path in folder.glob(pattern):
                         path.unlink(missing_ok=True)
-            uncropped_name = Path(name).name
+            main3x4 = Path(vdir) / "refined" / staging.MAIN_3X4_DIR
+            for pattern in patterns:
+                for path in main3x4.glob(pattern):
+                    path.unlink(missing_ok=True)
+            uncropped_name = (staging.main_uncropped_name(name)
+                              if name in by_main else Path(name).name)
             if uncropped_name in staging.uncropped_names(selection):
                 (Path(vdir) / staging.UNCROPPED_SUBDIR / uncropped_name).unlink(
                     missing_ok=True)
-
-    def _verify(self, product_dir: Path, selection: Selection,
-                refined: RefineResult, vdir: Path | None = None,
-                version: int = 1) -> list[tuple[str, Verdict]]:
-        results: list[tuple[str, Verdict]] = []
-        source = input_root(product_dir, self.cfg.input_dir)
-        if refined.assets:
-            for asset in refined.assets:
-                original = source / asset.original if asset.original else None
-                if asset.kind == "main" and original is not None:
-                    results.append((asset.original, self.deps.verify_main_fn(
-                        asset.path, original, selection.category)))
-                elif asset.kind == "detail" and original is not None:
-                    results.append((asset.original,
-                                    self.deps.verify_detail_fn(asset.path, original)))
-                elif asset.kind == "detail3x4" and original is not None:
-                    detail_cfg = getattr(self.cfg, "detail", None)
-                    detail_options = (asdict(detail_cfg)
-                                      if detail_cfg is not None else None)
-                    results.append((f"{asset.original or asset.path.name}"
-                                    f"{visual_verify.SUFFIX_3X4}",
-                                    verify.verify_detail_3x4(
-                                        asset.path, original, self.cfg.verify,
-                                        padding=layout.detail_padding(detail_options))))
-                elif asset.kind == "uncropped" and original is not None:
-                    results.append((f"{asset.original or asset.path.name}"
-                                    f"{UNCROPPED_SUFFIX}",
-                                    verify.verify_uncropped(asset.path)))
-                elif asset.kind == "wash":
-                    # 水洗标是干净的 1:1 成品，只做基础尺寸/画幅检查
-                    results.append((asset.original or asset.path.name,
-                                    verify.verify_static(asset.path)))
-                else:
-                    results.append((asset.path.name, verify.verify_static(asset.path)))
-        else:
-            if refined.main_png is not None:
-                main_name = Path(selection.main).name
-                results.append((main_name, self.deps.verify_main_fn(
-                    refined.main_png, source / main_name, selection.category)))
-            by_name = {p.name: p for p in refined.detail_jpgs}
-            for index, name in enumerate(selection.details, start=1):
-                target = by_name.get(f"细节图-{index}.jpg")
-                if target is None:  # 缺产物的图已在 issues 中
-                    continue
-                detail_name = Path(name).name
-                results.append((detail_name, self.deps.verify_detail_fn(
-                    target, source / detail_name)))
-        visual_fn = getattr(self.deps, "visual_verify_fn", None)
-        if visual_fn is not None and vdir is not None and results:
-            try:
-                failures = visual_fn(product_dir, selection, refined,
-                                     Path(vdir) / "visual_check", version)
-            except Exception as exc:
-                self._log(f"视觉自检跳过：{type(exc).__name__}: {exc}")
-                failures = {}
-            if failures:
-                results = [(name, verify.with_visual_failure(
-                    verdict, failures.get(Path(name).name, "")))
-                    for name, verdict in results]
-        return results
-
-    def _failed_round(self, task: Task, selection: Selection, vdir: Path,
-                      verdicts: list[tuple[str, Verdict]], issues: list[dict], now: float) -> None:
-        tid, version = task.task_id, task.version
-        failures = [f"{item['file']}：{item['reason']}" for item in issues]
-        rounds = self._retry_count(tid, version)
-        self._preserve_rejected(task, vdir, f"round-{rounds + 1}")
-        if rounds < RETRY_LIMIT:
-            self._write_report(vdir, self._report(task, selection, verdicts, failures, rounds,
-                                                  "retrying", now))
-            self._event(tid, "retry", now, {"version": version, "round": rounds + 1,
-                                            "failures": failures, "issues": issues})
-            if self._current_immediate:
-                # 立即处理已在 _process 开头消费；重试要继续越窗，否则卡到下个运行窗口
-                self._event(tid, "run_now", now, {"version": version})
-            self._move(tid, state.RETRYING, now)
-            return
-
-        if task.staging_only:
-            self._finish_staging(task, selection, verdicts, failures, rounds, vdir, now)
-            return
-        self._write_report(vdir, self._report(task, selection, verdicts, failures, rounds,
-                                              "blocked", now))
-        review_round = self._next_round(tid)
-        self._write_round(tid, review_round)  # 发卡前落盘：轮次一旦用于发卡即不复用
-        try:
-            self._call(self.deps.notify_fn, build_blocked_card(
-                task.product, version, failures, tid,
-                review_round=review_round, console_url=self._console_url(),
-                callbacks=self._feishu_callbacks()))
-        except Exception as exc:
-            # 飞书发送失败只记事件，不能把已跑完三轮的款误置为 failed
-            self._event(tid, "notify_failed", now, {
-                "version": version, "round": review_round,
-                "error": f"{type(exc).__name__}: {exc}",
-            })
-            self._log(f"待处理通知失败 {tid}: {exc!r}")
-        self._move(tid, state.AWAITING_REVIEW, now)
-        # 必须是本轮最后一条事件：测试与排障以此判断已进入待处理
-        self._event(tid, "blocked", now, {"version": version, "failures": failures, "issues": issues})
 
     def _preserve_rejected(self, task: Task, vdir: Path, tag: str) -> None:
         """把当前版本的产物复制到 04_存档/驳回/<批次>/<tag>/；失败只记日志，不阻断主流程。"""
@@ -1038,11 +939,12 @@ class Orchestrator:
     def _review(self, task: Task, selection: Selection,
                 verdicts: list[tuple[str, Verdict]], vdir: Path,
                 now: float, size_outputs: list[Path] | None = None,
-                size_error: str = "") -> None:
+                size_error: str = "", notes: list[str] | None = None) -> None:
         tid, version = task.task_id, task.version
         product_dir = Path(task.dir)
+        failures = _read_failures(vdir)
         if task.staging_only:
-            self._finish_staging(task, selection, verdicts, [], 0, vdir, now)
+            self._finish_staging(task, selection, verdicts, failures, 0, vdir, now)
             return
 
         source = input_root(product_dir, self.cfg.input_dir)
@@ -1054,12 +956,16 @@ class Orchestrator:
         # 水洗标原图一并送审，方便逐字核对文字有没有被改写
         originals += [source / Path(name).name for name in _purpose_names(selection, "wash_label")]
         # 每轮送审都是全量：成品取磁盘上的全部产物，而不是本次重跑的子集
-        refined_files = sorted(p for p in (vdir / "refined").iterdir() if p.is_file())
+        refined_dir = vdir / "refined"
+        refined_files = (sorted(p for p in refined_dir.iterdir() if p.is_file())
+                         if refined_dir.is_dir() else [])
         extras = [*(size_outputs or []),
                   *(p for p in refined_files
                     if p.name.startswith(("主图", "白底图", "规格图", "水洗标")))]
-        layout_files = sorted(p for p in (vdir / "layout").iterdir()
-                              if p.is_file() and p.suffix.lower() in staging.IMAGE_SUFFIXES)
+        layout_dir = vdir / "layout"
+        layout_files = (sorted(p for p in layout_dir.iterdir()
+                               if p.is_file() and p.suffix.lower() in staging.IMAGE_SUFFIXES)
+                        if layout_dir.is_dir() else [])
 
         stats = {"orig": len(_inputs(product_dir, self.cfg.input_dir)), "refined": len(refined_files),
                  "douyin": len(layout_files),
@@ -1067,8 +973,8 @@ class Orchestrator:
         review_round = self._next_round(tid)
         self._write_round(tid, review_round)  # 发卡前落盘：轮次一旦用于发卡即不复用
         review_url = self._review_url(task, review_round)
-        self._write_report(vdir, self._report(task, selection, verdicts, [], 0,
-                                              "awaiting_review", now))
+        self._write_report(vdir, self._report(task, selection, verdicts, failures, 0,
+                                              "awaiting_review", now, notes=notes))
 
         # 自动归档：复核链接发出前先落盘到 03_成图，任务此时即可视为「已完成·可复核」。
         # 归档成功后即便预览/发卡失败也不回退状态，用户仍可从控制台复核。
@@ -1479,17 +1385,40 @@ class Orchestrator:
         sources = {rel: (sub, src) for sub, src, rel
                    in staging.final_targets(selection, selected, self.cfg.variants)}
         missing: list[str] = []
-        required = staging.required_finals(selection, self.cfg.variants)
-        if getattr(self.deps, "uncropped_fn", None) is None:
-            prefix = f"{staging.UNCROPPED_FINAL_SUBDIR}/"
-            required = [rel for rel in required if not rel.startswith(prefix)]
+        failed_keys: set[str] = set()
+        crop_failed_keys: set[str] = set()
+        uncropped_failed_keys: set[str] = set()
+        try:
+            items = json.loads((vdir / single_pass.FAILURES_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            items = []
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                key = str(item.get("key") or "")
+                if not key:
+                    continue
+                if item.get("stage") == "generate":
+                    failed_keys.add(key)
+                elif item.get("stage") == "crop":
+                    crop_failed_keys.add(key)
+                if item.get("uncropped_failed"):
+                    uncropped_failed_keys.add(key)
+        required = staging.required_finals(selection, self.cfg.variants,
+                                           failed_keys=failed_keys,
+                                           crop_failed_keys=crop_failed_keys,
+                                           uncropped_failed_keys=uncropped_failed_keys)
         for rel in required:
             pair = sources.get(rel)
             if pair is None:
                 missing.append(rel)
                 continue
             sub, src_name = pair
-            src = vdir / sub / src_name
+            if sub == "refined_3x4":
+                src = vdir / "refined" / staging.MAIN_3X4_DIR / src_name
+            else:
+                src = vdir / sub / src_name
             dst = finals / rel
             if (not src.is_file() or not dst.is_file()
                     or staging.md5(src) != staging.md5(dst)):
@@ -1501,6 +1430,16 @@ class Orchestrator:
                               keys, review_round: int) -> list[str]:
         """把本轮不合格图的成品从 03_成图 移到 04_存档/不合格/<批次>-r<轮次>/。"""
         by_key = staging.final_targets_by_key(selection, self.cfg.variants)
+        keys = list(keys)
+        combo = staging.combo_targets(selection)
+        if combo and any(str(key).startswith("main:") for key in keys):
+            primary = selection.primary_color or (
+                selection.colors[0].name if selection.colors else "")
+            primary_key = f"main:{primary}"
+            if primary_key not in keys:
+                by_key = dict(by_key)
+                by_key["combo"] = combo
+                keys.append("combo")
         dest = (Path(task.dir) / "04_存档" / "不合格"
                 / f"{batch_of(task.version)}-r{review_round}")
         return staging.move_rejected_finals(Path(task.dir), by_key, keys, dest)
@@ -1633,19 +1572,6 @@ class Orchestrator:
                 continue
             return dict(payload.get("selections") or {})
         return {}
-
-    def _retry_count(self, tid: str, version: int) -> int:
-        """本版本自上次 retry_reset（继续重跑）以来的重试次数。"""
-        count = 0
-        for event in self.store.list_events(tid):
-            payload = json.loads(event.payload)
-            if payload.get("version") != version:
-                continue
-            if event.kind == "retry_reset":
-                count = 0
-            elif event.kind == "retry":
-                count += 1
-        return count
 
     def _pending_issues(self, tid: str, version: int) -> list[dict]:
         """本版本最近一次 retry/blocked/reject_items 记下的未通过项；无则为空（整款重跑）。
@@ -1821,108 +1747,9 @@ class Orchestrator:
         except Exception as exc:
             self._log(f"飞书文本发送失败: {exc!r} {text!r}")
 
-    def _stage_refined(self, result: RefineResult, vdir: Path,
-                       selection: Selection) -> tuple[RefineResult, list[dict]]:
-        """把本次精修产物复制进 vdir/refined/，再与已有产物合并，返回 (合并结果, 未通过项)。
-
-        合并后仍缺的图（本次未失败也无产物）补记为未通过，保证不会静默漏图。
-        """
-        dest = vdir / "refined"
-        dest.mkdir(parents=True, exist_ok=True)
-        if result.assets:
-            copied = []
-            tall_dest = vdir / "detail3x4"
-            tall_dest.mkdir(parents=True, exist_ok=True)
-            for asset in result.assets:
-                if asset.kind == "detail3x4":
-                    # 3:4 由模型同次生成：按 1:1 细节图同名落 detail3x4/，不做裁切
-                    tall_name = (f"细节图-{asset.index}-{variant_label(asset.variant)}.jpg"
-                                 if asset.index else asset.path.name.replace("-3x4", ""))
-                    target = tall_dest / tall_name
-                else:
-                    target = dest / asset.path.name
-                if asset.path.resolve() != target.resolve():
-                    shutil.copy2(asset.path, target)
-                copied.append(replace(asset, path=target))
-            issues = [dict(item) for item in result.failures]
-            failed = {(Path(item["file"]).name, item.get("variant", "")) for item in issues}
-            groups = selection.colors if selection.multi_color and selection.colors \
-                else [type("G", (), {"name": "", "main": selection.main})()]
-            for group in groups:
-                for variant in self.cfg.variants:
-                    stem = (f"主图-{variant_label(variant)}" if not group.name
-                            else f"主图-{group.name}-{variant_label(variant)}")
-                    if not (dest / f"{stem}.png").exists() \
-                            and (Path(group.main).name, variant) not in failed:
-                        issues.append({"file": Path(group.main).name, "variant": variant,
-                                       "reason": "主图精修产物缺失"})
-            for index, name in enumerate(selection.details, start=1):
-                for variant in self.cfg.variants:
-                    flat_name = f"细节图-{index}-{variant_label(variant)}.jpg"
-                    if (Path(name).name, variant) in failed:
-                        continue
-                    if not (dest / flat_name).exists():
-                        issues.append({"file": Path(name).name, "variant": variant,
-                                       "reason": "精修产物缺失"})
-                    if not (tall_dest / flat_name).exists():
-                        issues.append({"file": Path(name).name, "variant": variant,
-                                       "reason": "细节图3:4产物缺失"})
-            for index, name in enumerate(_purpose_names(selection, "wash_label"), start=1):
-                for variant in self.cfg.variants:
-                    if not (dest / f"水洗标-{index}-{variant_label(variant)}.jpg").exists() \
-                            and (Path(name).name, variant) not in failed:
-                        issues.append({"file": Path(name).name, "variant": variant,
-                                       "reason": "水洗标产物缺失"})
-            main_png = next((a.path for a in copied if a.kind == "main"), None)
-            detail_jpgs = [a.path for a in copied if a.kind == "detail"]
-            return RefineResult(main_png, detail_jpgs, issues, copied), issues
-
-        for src in [result.main_png, *result.detail_jpgs]:
-            if src is None:
-                continue
-            target = dest / Path(src).name
-            if Path(src).resolve() != target.resolve():
-                shutil.copy2(src, target)
-
-        issues = [dict(item) for item in result.failures]
-        failed = {item["file"] for item in issues}
-        main_target = dest / MAIN_OUTPUT
-        main = main_target if main_target.exists() else None
-        main_name = Path(selection.main).name
-        if main is None and main_name not in failed:
-            issues.insert(0, {"file": main_name, "reason": "主图精修失败"})
-
-        details: list[Path] = []
-        for index, name in enumerate(selection.details, start=1):
-            target = dest / f"细节图-{index}.jpg"
-            if target.exists():
-                details.append(target)
-            elif Path(name).name not in failed:
-                issues.append({"file": Path(name).name, "reason": "精修产物缺失"})
-        return RefineResult(main, details, issues), issues
-
-    def _stage_uncropped(self, result: RefineResult, vdir: Path,
-                         selection: Selection) -> tuple[list, list[dict]]:
-        """把原图比例成品落到 vdir/uncropped/ 并检查缺失，返回 (产物, 未通过项)。"""
-        dest = Path(vdir) / staging.UNCROPPED_SUBDIR
-        dest.mkdir(parents=True, exist_ok=True)
-        assets = []
-        for asset in result.assets:
-            target = dest / asset.path.name
-            if asset.path.resolve() != target.resolve():
-                shutil.copy2(asset.path, target)
-            assets.append(replace(asset, path=target))
-        issues = [dict(item) for item in result.failures]
-        failed = {Path(item["file"]).name for item in issues}
-        for name in staging.uncropped_names(selection):
-            if name in failed:
-                continue
-            if not (dest / name).is_file():
-                issues.append({"file": name, "reason": "原图比例成品缺失"})
-        return assets, issues
-
     def _report(self, task: Task, selection: Selection, verdicts: list[tuple[str, Verdict]],
-                failures: list[str], rounds: int, status: str, now: float) -> dict:
+                failures: list[str], rounds: int, status: str, now: float,
+                notes: list[str] | None = None) -> dict:
         return {
             "task_id": task.task_id,
             "product": task.product,
@@ -1938,6 +1765,7 @@ class Orchestrator:
             "duplicates": selection.duplicates,
             "retry_rounds": rounds,
             "failures": failures,
+            "notes": list(notes or []),
             "verdicts": [
                 {"image": name, "passed": v.passed, "failed": v.failed, "skipped": v.skipped,
                  "metrics": [asdict(r) for r in v.results]}

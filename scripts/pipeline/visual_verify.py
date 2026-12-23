@@ -24,16 +24,11 @@ SUFFIX_UNCROPPED = "（原图比例）"
 def build_prompt(template: str, category: str, pairs: list[dict]) -> str:
     """替换 {{category}} 与 {{pairs}}；pairs 每项含 file/kind/original/generated。
 
-    optional reference（参考 1:1 成品）存在时一并列出，供 3:4 对照颜色与细节。
+    optional reference 仅用于多色主图的「版型基准成品」。
     """
     lines = []
     for index, item in enumerate(pairs, start=1):
-        if item["kind"] == "主图":
-            ref_label = "版型基准成品"
-        elif item["kind"] == "原图比例":
-            ref_label = "同款1:1成品"
-        else:
-            ref_label = "1:1成品"
+        ref_label = "版型基准成品"
         line = (
             f"{index}. 原图文件名：{item['file']}｜类型：{item['kind']}｜"
             f"原图：{item['original']}｜"
@@ -66,14 +61,15 @@ def _iter_json_objects(text: str):
         index = text.find("{", end)
 
 
-def parse_results(raw: str, expected_files: list[str]) -> dict[str, list[str]]:
+def parse_results(raw: str, expected_files: list[str]) -> dict[str, list[str]] | None:
     """解析模型输出，返回 {原图文件名: [问题描述]}，只含未通过的图。
 
-    找不到 results 数组时返回 {}（视为未检出问题，不阻断交付）。
+    找不到含 results 数组的 JSON、缺少任一期望文件、passed 非布尔值均返回 None，
+    由调用方决定重试或判该图失败，不得静默当作通过。
     """
     text = (raw or "").strip()
     text = _FENCE_RE.sub("", text).strip()
-    expected = {str(name) for name in expected_files}
+    expected = [str(name) for name in expected_files]
     candidates = []
     try:
         candidates.append(json.loads(text))
@@ -83,14 +79,19 @@ def parse_results(raw: str, expected_files: list[str]) -> dict[str, list[str]]:
     for data in candidates:
         if not isinstance(data, dict) or not isinstance(data.get("results"), list):
             continue
-        failures: dict[str, list[str]] = {}
+        by_name: dict[str, dict] = {}
         for item in data["results"]:
             if not isinstance(item, dict):
-                continue
+                return None
             name = str(item.get("file") or "").strip()
-            if name not in expected:
-                continue
-            if item.get("passed") is True:
+            if name in expected:
+                by_name[name] = item
+        failures: dict[str, list[str]] = {}
+        for name in expected:
+            item = by_name.get(name)
+            if item is None or not isinstance(item.get("passed"), bool):
+                return None
+            if item["passed"] is True:
                 continue
             issues = item.get("issues")
             if isinstance(issues, str):
@@ -100,7 +101,7 @@ def parse_results(raw: str, expected_files: list[str]) -> dict[str, list[str]]:
                 cleaned = ["视觉自检未通过，请对照参考图修正"]
             failures[name] = cleaned
         return failures
-    return {}
+    return None
 
 
 def prepare_pair(original: Path, generated: Path, dest_dir: Path, index: int,

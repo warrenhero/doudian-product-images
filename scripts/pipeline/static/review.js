@@ -15,8 +15,8 @@ function toast(text) {
   toast.timer = setTimeout(() => el.classList.remove('show'), 3200);
 }
 
-function shot(ref, tag) {
-  if (!ref) return `<div class="shot"><div class="missing">暂无</div><div class="tag">${esc(tag)}</div></div>`;
+function shot(ref, tag, hint) {
+  if (!ref) return `<div class="shot"><div class="missing">${esc(hint || '暂无')}</div><div class="tag">${esc(tag)}</div></div>`;
   return `<div class="shot" data-full="${esc(ref.full)}" data-cap="${esc(tag)}">
     <img loading="lazy" src="${esc(ref.thumb)}" alt="${esc(tag)}">
     <div class="tag">${esc(tag)}</div>
@@ -25,10 +25,10 @@ function shot(ref, tag) {
 
 function groupCard(g) {
   const itemHtml = g.items.map(it => [
-    shot(it.refined, it.label),
-    it.main3x4 ? shot(it.main3x4, `主图3:4 · ${it.label}`) : '',
-    it.layout ? shot(it.layout, `抖音排版 · ${it.label}`) : '',
-    it.layout3x4 ? shot(it.layout3x4, `抖音排版·${it.label}3x4`) : ''
+    shot(it.refined, it.label, it.failure || g.failure),
+    g.kind === 'main' ? shot(it.main3x4, `主图3:4 · ${it.label}`, it.failure || g.failure) : '',
+    g.kind === 'detail' ? shot(it.layout, `抖音排版 · ${it.label}`, it.failure || g.failure) +
+      shot(it.layout3x4, `抖音排版·${it.label}3x4`, it.failure || g.failure) : ''
   ].join('')).join('');
   const only = g.items.length === 1 ? g.items[0] : null;
   const radios = g.items.map(it => {
@@ -69,7 +69,7 @@ function washSection(list) {
   return `<div class="section-title"><h2>水洗标</h2><span>原图 / 美化成品；文字不合适可标为不合格重做</span></div>` +
     list.map(g => `<section class="card" data-key="${esc(g.key)}">
       <div class="card-head"><h3>${esc(g.title)}</h3><span class="sub">${esc(g.subtitle || '')}</span></div>
-      <div class="grid">${shot(g.original, '原图')}${g.items.map(it => shot(it.refined, it.label)).join('')}</div>
+      <div class="grid">${shot(g.original, '原图')}${g.items.map(it => shot(it.refined, it.label, it.failure || g.failure)).join('')}</div>
       <div class="choose">
         <label class="reject-toggle"><input type="checkbox" class="reject-box"> 本图不合格</label>
       </div>
