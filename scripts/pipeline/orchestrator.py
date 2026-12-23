@@ -37,6 +37,7 @@ from pipeline.state_paths import state_root
 
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
+UNCROPPED_SUFFIX = visual_verify.SUFFIX_UNCROPPED
 RETRY_LIMIT = 2
 APPROVED_RETRY_SECONDS = 300
 FAIL_PAUSE = 3
@@ -170,10 +171,11 @@ def _purpose_names(selection: Selection, purpose: str) -> list[str]:
 
 
 def _issue_base_name(name: str) -> str:
-    """验收问题里的展示名还原成原图文件名（去掉 3:4 细节图自检标识后缀）。"""
+    """验收问题里的展示名还原成原图文件名（去掉 3:4 / 原图比例自检标识后缀）。"""
     base = Path(str(name or "")).name
-    if base.endswith(visual_verify.SUFFIX_3X4):
-        return base[:-len(visual_verify.SUFFIX_3X4)]
+    for suffix in (visual_verify.SUFFIX_3X4, UNCROPPED_SUFFIX):
+        if base.endswith(suffix):
+            return base[:-len(suffix)]
     return base
 
 
@@ -721,6 +723,7 @@ class Orchestrator:
         if names is None and not resume:
             shutil.rmtree(refined_dir, ignore_errors=True)  # 整款重跑：清空上次产物
             _fresh_dir(Path(vdir) / "detail3x4")
+            _fresh_dir(Path(vdir) / staging.UNCROPPED_SUBDIR)
         elif names is not None:
             self._delete_refined_products(vdir, selection, names)
 
@@ -730,10 +733,24 @@ class Orchestrator:
             refine_kwargs["brand_avoid"] = brand_avoid
         result = self.deps.refine_fn(product_dir, selection, version, **refine_kwargs)
         refined, issues = self._stage_refined(result, vdir, selection)
+        uncropped_fn = getattr(self.deps, "uncropped_fn", None)
+        uncropped_result = None
+        if uncropped_fn is not None:
+            uncropped_kwargs = {"feedback": feedback, "only": names,
+                                "reuse": resume, "refined": refined}
+            if brand_avoid:
+                uncropped_kwargs["brand_avoid"] = brand_avoid
+            uncropped_result = uncropped_fn(product_dir, selection, version,
+                                            **uncropped_kwargs)
+            extra_assets, extra_issues = self._stage_uncropped(
+                uncropped_result, vdir, selection)
+            refined = replace(refined, assets=[*refined.assets, *extra_assets])
+            issues += extra_issues
         audit.append(product_dir, batch_of(version), task.product, "refine", {
             "outputs": _refined_names(refined),
             "variants": sorted({a.variant for a in refined.assets}),
-            "failures": result.failures,
+            "failures": result.failures + (uncropped_result.failures
+                                           if uncropped_result is not None else []),
         })
 
         self._move(tid, state.LAYING_OUT, now)
@@ -892,6 +909,10 @@ class Orchestrator:
                 for pattern in patterns:
                     for path in folder.glob(pattern):
                         path.unlink(missing_ok=True)
+            uncropped_name = Path(name).name
+            if uncropped_name in staging.uncropped_names(selection):
+                (Path(vdir) / staging.UNCROPPED_SUBDIR / uncropped_name).unlink(
+                    missing_ok=True)
 
     def _verify(self, product_dir: Path, selection: Selection,
                 refined: RefineResult, vdir: Path | None = None,
@@ -916,6 +937,10 @@ class Orchestrator:
                                     verify.verify_detail_3x4(
                                         asset.path, original, self.cfg.verify,
                                         padding=layout.detail_padding(detail_options))))
+                elif asset.kind == "uncropped" and original is not None:
+                    results.append((f"{asset.original or asset.path.name}"
+                                    f"{UNCROPPED_SUFFIX}",
+                                    verify.verify_uncropped(asset.path)))
                 elif asset.kind == "wash":
                     # 水洗标是干净的 1:1 成品，只做基础尺寸/画幅检查
                     results.append((asset.original or asset.path.name,
@@ -993,7 +1018,8 @@ class Orchestrator:
         """把当前版本的产物复制到 04_存档/驳回/<批次>/<tag>/；失败只记日志，不阻断主流程。"""
         dest = Path(task.dir) / "04_存档" / "驳回" / batch_of(task.version) / tag
         try:
-            for sub in ("refined", "layout", "detail3x4", "preview", "size"):
+            for sub in ("refined", "layout", "detail3x4",
+                        staging.UNCROPPED_SUBDIR, "preview", "size"):
                 src_dir = Path(vdir) / sub
                 if not src_dir.is_dir():
                     continue
@@ -1453,7 +1479,11 @@ class Orchestrator:
         sources = {rel: (sub, src) for sub, src, rel
                    in staging.final_targets(selection, selected, self.cfg.variants)}
         missing: list[str] = []
-        for rel in staging.required_finals(selection, self.cfg.variants):
+        required = staging.required_finals(selection, self.cfg.variants)
+        if getattr(self.deps, "uncropped_fn", None) is None:
+            prefix = f"{staging.UNCROPPED_FINAL_SUBDIR}/"
+            required = [rel for rel in required if not rel.startswith(prefix)]
+        for rel in required:
             pair = sources.get(rel)
             if pair is None:
                 missing.append(rel)
@@ -1870,6 +1900,26 @@ class Orchestrator:
             elif Path(name).name not in failed:
                 issues.append({"file": Path(name).name, "reason": "精修产物缺失"})
         return RefineResult(main, details, issues), issues
+
+    def _stage_uncropped(self, result: RefineResult, vdir: Path,
+                         selection: Selection) -> tuple[list, list[dict]]:
+        """把原图比例成品落到 vdir/uncropped/ 并检查缺失，返回 (产物, 未通过项)。"""
+        dest = Path(vdir) / staging.UNCROPPED_SUBDIR
+        dest.mkdir(parents=True, exist_ok=True)
+        assets = []
+        for asset in result.assets:
+            target = dest / asset.path.name
+            if asset.path.resolve() != target.resolve():
+                shutil.copy2(asset.path, target)
+            assets.append(replace(asset, path=target))
+        issues = [dict(item) for item in result.failures]
+        failed = {Path(item["file"]).name for item in issues}
+        for name in staging.uncropped_names(selection):
+            if name in failed:
+                continue
+            if not (dest / name).is_file():
+                issues.append({"file": name, "reason": "原图比例成品缺失"})
+        return assets, issues
 
     def _report(self, task: Task, selection: Selection, verdicts: list[tuple[str, Verdict]],
                 failures: list[str], rounds: int, status: str, now: float) -> dict:

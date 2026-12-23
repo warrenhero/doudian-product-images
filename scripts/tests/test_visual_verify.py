@@ -243,6 +243,73 @@ def test_deps_visual_verify_includes_detail_3x4_with_1to1_reference(tmp_path, mo
     assert (captured["cwd"] / "in" / "02_gen.jpg").is_file()
 
 
+def test_deps_visual_verify_includes_uncropped_assets(tmp_path, monkeypatch):
+    product = tmp_path / "watch" / "2026-12-19" / "p1"
+    source = product / "01_原始资料"
+    source.mkdir(parents=True)
+    Image.new("RGB", (64, 48), (230, 230, 230)).save(source / "main.jpg")
+    Image.new("RGB", (48, 64), (230, 230, 230)).save(source / "d1.jpg")
+    Image.new("RGB", (48, 48), (230, 230, 230)).save(source / "w1.jpg")
+    main = tmp_path / "main.png"
+    detail = tmp_path / "detail.jpg"
+    full_main = tmp_path / "full_main.jpg"
+    full_detail = tmp_path / "full_detail.jpg"
+    full_wash = tmp_path / "full_wash.jpg"
+    Image.new("RGB", (64, 64), (200, 210, 200)).save(main)
+    Image.new("RGB", (64, 64), (200, 210, 200)).save(detail)
+    Image.new("RGB", (64, 48), (200, 210, 220)).save(full_main)
+    Image.new("RGB", (48, 64), (200, 210, 220)).save(full_detail)
+    Image.new("RGB", (48, 48), (240, 240, 240)).save(full_wash)
+    refined = RefineResult(assets=[
+        RefinedAsset(kind="main", variant="iron", path=main, original="main.jpg"),
+        RefinedAsset(kind="detail", variant="iron", path=detail,
+                     original="d1.jpg", index=1),
+        RefinedAsset(kind="uncropped", variant="iron", path=full_main,
+                     original="main.jpg", purpose="main"),
+        RefinedAsset(kind="uncropped", variant="iron", path=full_detail,
+                     original="d1.jpg", index=1, purpose="detail"),
+        RefinedAsset(kind="uncropped", variant="iron", path=full_wash,
+                     original="w1.jpg", index=1, purpose="wash"),
+    ])
+    selection = Selection(main="main.jpg", details=["d1.jpg"], category="top",
+                          purposes={"w1.jpg": "wash_label"})
+    cfg = _cfg(tmp_path)
+    limit = DailyLimit(tmp_path / "daily.json", limit=5, day_fn=lambda now: "20261219")
+    deps = build_deps(cfg, limit=limit)
+    captured = {}
+    suffix = visual_verify.SUFFIX_UNCROPPED
+    assert suffix == "（原图比例）"
+
+    def fake_exec(cmd, cwd, timeout, on_occupied, stdin_text=None, limit=None):
+        captured["prompt"] = stdin_text
+        captured["cwd"] = cwd
+        return 0, json.dumps({"results": [
+            {"file": "main.jpg", "passed": True, "issues": []},
+            {"file": f"main.jpg{suffix}", "passed": False, "issues": ["颜色偏黄"]},
+            {"file": f"d1.jpg{suffix}", "passed": True, "issues": []},
+        ]}, ensure_ascii=False)
+
+    monkeypatch.setattr(deps_mod, "_exec_doubao", fake_exec)
+
+    failures = deps.visual_verify_fn(product, selection, refined,
+                                     tmp_path / "vdir" / "visual_check", 1)
+
+    assert failures == {f"main.jpg{suffix}": "颜色偏黄"}
+    prompt = captured["prompt"]
+    assert f"main.jpg{suffix}" in prompt
+    assert f"d1.jpg{suffix}" in prompt
+    assert "w1.jpg" not in prompt
+    assert prompt.count("类型：原图比例") == 2
+    assert prompt.count("同款1:1成品：") == 2
+    for index in ("01", "02", "03", "04"):
+        assert (captured["cwd"] / "in" / f"{index}_orig.jpg").is_file()
+        assert (captured["cwd"] / "in" / f"{index}_gen.jpg").is_file()
+    for index in ("03", "04"):
+        assert (captured["cwd"] / "in" / f"{index}_ref.jpg").is_file()
+    assert not (captured["cwd"] / "in" / "01_ref.jpg").exists()
+    assert not (captured["cwd"] / "in" / "02_ref.jpg").exists()
+
+
 def test_deps_visual_verify_can_be_disabled(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path, visual_check=False)
     limit = DailyLimit(tmp_path / "daily.json", limit=5, day_fn=lambda now: "20261219")

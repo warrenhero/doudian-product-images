@@ -16,11 +16,12 @@ from pathlib import Path
 from typing import Callable
 
 from pipeline import (audit, brands, classify, feishu, imaging, intake, layout,
-                      refine, size_chart, staging, verify, visual_verify)
+                      refine, size_chart, staging, uncropped, verify, visual_verify)
 from pipeline import prompts as prompt_store
 from pipeline.config import Config
 from pipeline.doubao import (DailyLimit, DailyLimitReached, _default_exec, command,
-                             is_occupied, is_quota_exhausted, run_task)
+                             is_occupied, is_quota_exhausted,
+                             is_service_unavailable, run_task)
 from pipeline.refine import RefineResult
 from pipeline.rules import load_rule
 from pipeline.select import Selection, parse_selection, render_prompt
@@ -59,18 +60,29 @@ def _fresh_dir(path: Path) -> Path:
     return path
 
 
+def _failure_detail(output: str) -> str:
+    """把 CLI 输出首行附在报错后，便于判断是暂时故障还是配置问题。"""
+    line = next((ln.strip() for ln in (output or "").splitlines() if ln.strip()), "")
+    return f"：{line[:200]}" if line else ""
+
+
 def _exec_doubao(cmd: list[str], cwd: Path, timeout: int, remind: Callable[[], None],
                  stdin_text: str | None = None,
                  limit: DailyLimit | None = None) -> tuple[int, str]:
-    """调用豆包；被占用则等待 10 秒重试，共 3 次仍占用则提醒群并抛 DoubaoOccupied。
+    """调用豆包；被占用或共享服务超时则等待 10 秒重试，共 3 次。
 
+    被占用 3 次仍占用则提醒群并抛 DoubaoOccupied；共享服务超时 3 次仍失败则
+    返回最后一次 (code, output)，由调用方报错（属暂时故障，不触发群提醒）。
     limit 非空时先取一个当日额度，今天的出图次数已用完则抛 DailyLimitReached。
     """
     if limit is not None and not limit.take():
         raise DailyLimitReached("今天的出图次数已达上限")
     for attempt in range(1, OCCUPIED_ATTEMPTS + 1):
         code, output = _default_exec(cmd, cwd, timeout, stdin_text)
-        if not is_occupied(output):
+        if is_service_unavailable(output):
+            if attempt == OCCUPIED_ATTEMPTS:
+                return code, output
+        elif not is_occupied(output):
             return code, output
         if attempt < OCCUPIED_ATTEMPTS:
             time.sleep(OCCUPIED_WAIT_SECONDS)
@@ -115,6 +127,9 @@ class Deps:
     """visual_verify_fn(product_dir, selection, refined, work_dir, version) -> {原图文件: 问题描述}"""
     brand_fn: Callable[..., dict[str, brands.BrandHit]] | None = None
     """brand_fn(product_dir, selection, version) -> {细节原图文件名: 品牌命中}；未命中为空"""
+    uncropped_fn: Callable[..., RefineResult] | None = None
+    """uncropped_fn(product_dir, selection, version, *, feedback, only, progress, reuse,
+    brand_avoid, refined) -> RefineResult：原图同比例不裁剪版本（03_成图/00_新建文件夹）"""
 
 
 def build_deps(cfg: Config, rules_root: Path | None = None,
@@ -188,7 +203,7 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
             raw_path = work / f"classify-attempt-{attempt}.txt"
             raw_path.write_text(output, encoding="utf-8")
             if code != 0:
-                raise RuntimeError(f"分类调用失败（code={code}）")
+                raise RuntimeError(f"分类调用失败（code={code}）{_failure_detail(output)}")
             if is_quota_exhausted(output):
                 raise RuntimeError("豆包额度用尽，分类无法完成")
             try:
@@ -298,7 +313,7 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
             (work / f"brand-attempt-{attempt}.txt").write_text(
                 output or "", encoding="utf-8")
             if code != 0:
-                raise RuntimeError(f"品牌识别调用失败（code={code}）")
+                raise RuntimeError(f"品牌识别调用失败（code={code}）{_failure_detail(output)}")
             if is_quota_exhausted(output):
                 raise RuntimeError("豆包额度用尽，品牌识别无法完成")
             parsed = brands.parse_results(output, expected, library)
@@ -353,6 +368,26 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
                                                        "#EFEFEF"),
                                      detail_padding=layout.detail_padding(detail_options),
                                      brand_avoid=brand_avoid)
+
+    def uncropped_fn(product_dir: Path, selection: Selection, version: int, *,
+                     feedback: str | None = None, only: list[str] | None = None,
+                     progress: Callable[[int, int, str], None] | None = None,
+                     reuse: bool = False,
+                     brand_avoid: dict[str, brands.BrandHit] | None = None,
+                     refined: RefineResult | None = None
+                     ) -> RefineResult:
+        vdir = Path(cfg.staging_root) / product_key(product_dir) / f"v{version}"
+        out_dir = vdir / staging.UNCROPPED_SUBDIR
+        work = _fresh_dir(Path(cfg.staging_root) / "_work" / product_key(product_dir)
+                          / f"v{version}-uncropped")
+        rule = select_rules.get(selection.category, {})
+        detail_cfg = getattr(cfg, "detail", None)
+        return uncropped.generate(
+            input_root(product_dir, cfg.input_dir), selection, out_dir, work,
+            cfg.doubao, rule, run_fn=limited, feedback=feedback or "", only=only,
+            variants=cfg.variants, prompts_root=prompts_root, progress=progress,
+            reuse=reuse, detail_bg=getattr(detail_cfg, "background", "#EFEFEF"),
+            brand_avoid=brand_avoid, refined=refined)
 
     def size_fn(product_dir: Path, selection: Selection, out_dir: Path) -> list[Path]:
         """识别手写尺码表并按模板渲染；没有 model_size 原图时直接返回空。"""
@@ -422,6 +457,19 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
             if primary not in color_names:
                 primary = color_names[0] if color_names else ""
             multi = bool(selection.multi_color and len(color_names) > 1)
+            wash_names = {
+                Path(name).name for name, purpose
+                in (selection.purposes or {}).items() if purpose == "wash_label"
+            }
+            main_names = {Path(g.main).name for g in selection.colors if g.main} \
+                if selection.colors else set()
+            if selection.main:
+                main_names.add(Path(selection.main).name)
+            one_refs = {
+                (asset.kind, asset.variant, Path(asset.original).name): asset.path
+                for asset in refined.assets
+                if asset.kind in ("main", "detail", "wash") and asset.original
+            }
             primary_mains = {
                 asset.variant: asset.path for asset in refined.assets
                 if asset.kind == "main" and asset.color == primary
@@ -443,6 +491,18 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
                         source / asset.original, asset.path,
                         reference=detail_1x1.get((asset.variant, base)),
                         brand_avoid=avoid)
+                elif asset.kind == "uncropped" and asset.original:
+                    base = Path(asset.original).name
+                    purpose = getattr(asset, "purpose", "")
+                    is_wash = purpose == "wash" or (not purpose and base in wash_names)
+                    if not is_wash:  # 水洗标沿用基础验收，不做画面视觉自检
+                        is_main = purpose == "main" or (
+                            not purpose and base in main_names)
+                        ref = one_refs.get(
+                            ("main" if is_main else "detail", asset.variant, base))
+                        add(f"{base}{visual_verify.SUFFIX_UNCROPPED}", "原图比例",
+                            source / asset.original, asset.path,
+                            reference=ref, brand_avoid=avoid)
         else:
             if refined.main_png is not None and selection.main:
                 add(selection.main, "主图", source / Path(selection.main).name,
@@ -522,6 +582,7 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
         select_fn=select_fn,
         brand_fn=brand_fn,
         refine_fn=refine_fn,
+        uncropped_fn=uncropped_fn,
         verify_main_fn=verify_main_fn,
         verify_detail_fn=verify_detail_fn,
         visual_verify_fn=visual_verify_fn,

@@ -25,6 +25,7 @@ def test_single_color_main_key_covers_main_white_and_spec():
         "主图3x4/01_主图.png",
         "白底图/白底图.png",
         "规格图/规格图.jpg",
+        "00_新建文件夹/main.jpg",
     ]
 
 
@@ -33,13 +34,15 @@ def test_single_color_detail_and_wash_keys():
     assert targets["detail:1"] == [
         "细节图/01_细节图.jpg",
         "细节图3x4/01_细节图.jpg",
+        "00_新建文件夹/d1.jpg",
     ]
     assert targets["detail:2"] == [
         "细节图/02_细节图.jpg",
         "细节图3x4/02_细节图.jpg",
+        "00_新建文件夹/d2.jpg",
     ]
-    assert targets["wash:1"] == ["水洗标/01_水洗标.jpg"]
-    assert targets["wash:2"] == ["水洗标/02_水洗标.jpg"]
+    assert targets["wash:1"] == ["水洗标/01_水洗标.jpg", "00_新建文件夹/wash1.jpg"]
+    assert targets["wash:2"] == ["水洗标/02_水洗标.jpg", "00_新建文件夹/wash2.jpg"]
 
 
 def test_multi_color_one_key_per_color_and_combo_on_primary():
@@ -125,12 +128,17 @@ def test_final_targets_behaviour_unchanged():
         ("refined_3x4", "主图-保真版.png", "主图3x4/01_主图.png"),
         ("refined", "白底图-保真版.png", "白底图/白底图.png"),
         ("refined", "规格图-保真版.jpg", "规格图/规格图.jpg"),
+        ("uncropped", "main.jpg", "00_新建文件夹/main.jpg"),
         ("layout", "细节图-1-保真版.jpg", "细节图/01_细节图.jpg"),
         ("detail3x4", "细节图-1-保真版.jpg", "细节图3x4/01_细节图.jpg"),
+        ("uncropped", "d1.jpg", "00_新建文件夹/d1.jpg"),
         ("layout", "细节图-2-保真版.jpg", "细节图/02_细节图.jpg"),
         ("detail3x4", "细节图-2-保真版.jpg", "细节图3x4/02_细节图.jpg"),
+        ("uncropped", "d2.jpg", "00_新建文件夹/d2.jpg"),
         ("refined", "水洗标-1-保真版.jpg", "水洗标/01_水洗标.jpg"),
+        ("uncropped", "wash1.jpg", "00_新建文件夹/wash1.jpg"),
         ("refined", "水洗标-2-保真版.jpg", "水洗标/02_水洗标.jpg"),
+        ("uncropped", "wash2.jpg", "00_新建文件夹/wash2.jpg"),
         ("size", "尺码图_方图.jpg", "模特尺码图/尺码图.jpg"),
         ("size", "尺码图.jpg", "模特尺码图3x4/尺码图.jpg"),
     ]

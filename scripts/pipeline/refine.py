@@ -137,6 +137,7 @@ class RefinedAsset:
     index: int = 0
     has_background: bool = True
     brand_avoid: bool = False
+    purpose: str = ""  # 原图比例版标记 main/detail/wash；普通产物为空
 
 
 @dataclass

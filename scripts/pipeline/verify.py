@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from pipeline import metrics, segment
+from pipeline import imaging, metrics, segment
 from pipeline.refine import _reliable_mask
 
 # 纹理比较的统一长边、拉普拉斯方差下限与主体边缘排除宽度（像素，统一边长下）
@@ -688,6 +688,27 @@ def summarize(verdicts: list[Verdict]) -> str:
             name = verdict.failed[0]
             return f"第{index}张未通过：{_CN_NAMES.get(name, name)}"
     return "全部通过"
+
+
+UNCROPPED_MIN_LONG_EDGE = 4096
+
+
+def verify_uncropped(product: Path,
+                     min_long_edge: int = UNCROPPED_MIN_LONG_EDGE) -> Verdict:
+    """原图比例不裁剪版验收：可读、长边达到 4K（输出比例仅由提示词约束，不硬检）。"""
+    try:
+        with Image.open(product) as img:
+            width, height = img.size
+    except (OSError, ValueError) as exc:
+        return Verdict(False, [MetricResult("size", None, False, str(exc))],
+                       ["size"], [])
+    long_edge = max(width, height)
+    ok = bool(long_edge >= min_long_edge)
+    results = [
+        MetricResult("size", float(long_edge), ok,
+                     f"{width}x{height}（长边要求 ≥{min_long_edge}）"),
+    ]
+    return _verdict(results)
 
 
 def verify_static(path: Path, min_side: int = 800) -> Verdict:

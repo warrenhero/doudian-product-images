@@ -17,6 +17,94 @@ from pipeline.doubao import DailyLimitReached, RunResult
 
 RunFn = Callable[..., RunResult]
 
+_PREAMBLE = (
+    "你现在的任务是调用 Seedream 生图模型（图生图）处理商品图。Seedream 的输出分辨率由模型默认决定"
+    "（通常 1–2K），**不要要求 4K，也不要为了像素数放大、重绘或重跑**；细节图按「执行方式」与"
+    "「画幅」同次直接输出 1:1 与 3:4 两张成品，模型负责画幅构图（含扩画幅区域的主体细节补齐），"
+    "目标像素尺寸由内部脚本等比缩放。"
+)
+_UNCROPPED_PREAMBLE = (
+    "你现在的任务是调用 Seedream 生图模型（图生图）优化商品图。本次必须要求 Seedream 使用最高像素输出"
+    "（最高分辨率、最高质量档），只输出 1 张成品，并严格保持参考图原始宽高比与取景范围："
+    "不裁切、不扩画幅、不加边、不拉伸、不改变主体位置。"
+)
+_EXECUTION_NOTES = (
+    "- 输出不是 4K 是正常的；细节图的 1:1 方形与 3:4 竖版两张画幅按下一节直接生成，"
+    "像素尺寸由内部脚本缩放。白底软键、logo 等构图后处理由本技能内置脚本统一完成，不需要你额外操作。\n"
+    "- 尺寸与比例校验规则已经固化在技能里（检查图像比例、落规格、留白、校验），"
+    "**不要自行编写或运行脚本**做放大、拼接、裁切、抠图、调色、像素/JPEG 校验；"
+    "需要重做时流水线会带反馈再次调用，重复做只会拖慢任务甚至超时。\n"
+    "- 生成结束立即返回；不要自行缩放、裁切、二次生成或为了凑尺寸再跑一次。"
+)
+_UNCROPPED_EXECUTION_NOTES = (
+    "- 调用 Seedream 时使用最高像素输出（最高分辨率与最高质量档）；保持参考图原始宽高比，"
+    "不裁切、不扩画幅。\n"
+    "- 禁止调用任何工具、禁止联网搜索、禁止编写或运行任何程序或脚本；生成后不要执行任何后续动作"
+    "（包括二次缩放、裁切、拼接、抠图、调色、校验、压缩或重跑），直接返回 Seedream 原始输出。\n"
+    "- 生成结束立即返回。"
+)
+_WASH_PREAMBLE = "输出分辨率由模型默认决定，不要要求 4K 或固定像素尺寸。"
+_UNCROPPED_WASH_PREAMBLE = (
+    "本次必须使用最高像素输出；保持参考图原始宽高比，不裁切、不扩画幅、不加边。"
+)
+_WASH_EXECUTION_NOTES = (
+    "- 输出不是 4K 是正常的：画布尺寸、比例裁切、留白由本技能内置脚本统一完成，不需要你处理。\n"
+    "- 尺寸与比例校验规则已经固化在技能里（裁切、留白、校验），"
+    "**不要自行编写或运行脚本**做放大、拼接、抠图、调色、像素/JPEG 校验；"
+    "流水线会做这些，重复做只会拖慢任务甚至超时。\n"
+    "- 生成结束立即返回；不要检查成品像素尺寸，也不要为了凑尺寸再跑一次。"
+)
+
+_UNCROPPED_CANVAS = {
+    "main": (
+        "保持参考图原始宽高比与取景范围，不裁切、不扩画幅、不加边、不拉伸；"
+        "主体位置与画面占比和参考图一致，使用最高像素直接输出。"
+    ),
+    "detail": (
+        "保持参考图原始宽高比与取景范围，不裁切、不扩画幅、不加边、不拉伸；"
+        "只输出 1 张成品，展示部位、主体位置与画面占比和参考图一致，使用最高像素直接输出。"
+    ),
+    "wash": (
+        "保持参考图原始宽高比与取景范围，不裁切、不扩画幅、不加边、不拉伸；"
+        "标签位置与画面占比和参考图一致，使用最高像素直接输出。"
+    ),
+}
+_UNCROPPED_OUTPUT_MODE = (
+    "- 只调用一次 Seedream 图生图，使用最高像素输出，直接产出 1 张成品；"
+    "不要反复生成、择优或换参数重试。"
+)
+_UNCROPPED_CANVAS_RULE = (
+    "直接按参考图原始宽高比和构图输出，不自行裁切、加边、拉伸或改变比例；"
+    "一次性用最高像素输出到位。"
+)
+_UNCROPPED_COMPOSITION = {
+    "main": (
+        "4. 构图与主体占比、取景范围与参考图完全一致，不缩放、不换角度、不裁切、不扩画幅。"
+    ),
+    "detail": (
+        "4. 构图与主体占比、取景范围与参考图完全一致，不裁切、不扩画幅、不改变原始宽高比；"
+        "面料纹理、褶皱、缝线与部件原样保留。"
+    ),
+    "wash": "4. 标签位置、朝向与画面占比和参考图一致，不缩放、不旋转、不裁切、不扩画幅。",
+}
+_UNCROPPED_OVERRIDE = """## 本次输出硬约束（最高优先级，覆盖前文任何冲突要求）
+
+- 必须使用 Seedream 最高像素输出；只输出 1 张成品，保持原图原始宽高比与比例，不裁切、不扩画幅、不加边、不拉伸、不改变构图与取景范围。
+- 禁止调用任何工具、联网搜索、编写或运行任何程序或脚本；生成后禁止对成图执行任何后续动作（缩放、裁切、拼接、抠图、调色、校验、压缩、重跑等），生成结束立即返回 Seedream 原始结果。"""
+_UNCROPPED_REFERENCE = """## 与同款 1:1 成品一致性（最高优先级，与上述硬约束同时遵守）
+
+- `in/成品参考.jpg` 是同一张图的普通 1:1 成品，仅用于锁定材质与织法纹理、缝线/走线（位置、走向、针距、粗细、数量与颜色）、拉链/纽扣/门襟/口袋等部件结构、颜色与整体质感；成品的这些内容必须与它保持一致，避免同一原图出现两套材质或走线。
+- 构图、取景范围、原始宽高比、主体位置与画面占比仍严格以 `in/参考图.jpg` 原图为准；不要复制 `in/成品参考.jpg` 的方形或竖版画幅、裁切范围、缩放比例、居中留白或摆放位置，也不要为了迁就它而改变原图中的结构。"""
+_UNCROPPED_BRAND_REFERENCE_NOTE = "- `in/成品参考.jpg` 可能已按品牌避让规则调整过取景或局部细节：只参考其材质、缝线、拉链/纽扣等细节与颜色质感，不要复制它的裁切/避让构图；品牌避让仍按 `in/参考图.jpg` 原构图与上面的品牌避让规则处理。"
+_UNCROPPED_WASH_REFERENCE = """## 与水洗标 1:1 成品一致性（最高优先级，与上述硬约束同时遵守）
+
+- `in/成品参考.jpg` 是同一张水洗标的普通 1:1 成品：标签上的文字、字母、数字、符号、分行与版式、朝向、干净浅色背景处理以它为准，两者必须逐字一致。
+- 构图、取景范围、原始宽高比和标签占比仍严格以 `in/参考图.jpg` 原图为准；不要复制 `in/成品参考.jpg` 的 1:1 白底画布、四周留白或缩放比例。"""
+_UNCROPPED_MULTI_COLOR_MAIN = """## 多色主图一致性（原图比例版）
+
+- `in/版型参考.jpg` 是主推色「{base_color}」的原图比例成品，作为服装版型、衣长/袖长等长短比例、轮廓、袖型与下摆形状、褶皱整理、摆放角度与部件结构的基准；成品这些内容必须与它一致。
+- 取景范围、原始宽高比、主体位置与画面占比仍以本颜色 `in/参考图.jpg` 为准；颜色以本颜色 `in/参考图.jpg` 为准，只把主推色版型的颜色换成该颜色，不沿用主推色颜色，也不要复制 `in/版型参考.jpg` 的取景。
+- `in/成品参考.jpg` 是本颜色的普通 1:1 成品，只用于锁定材质、缝线与细节质感，不复制其 1:1 构图。"""
 _WHITE_BG = (
     "背景是纯白（RGB 255,255,255）平涂：任何位置颜色一致，不要渐变、亮斑、光晕、"
     "反光、脏点、纹理。它用于后续软键去背景，衣服外不要画投影，也不要画地面。"
@@ -135,6 +223,14 @@ _BRAND_AVOID_PROMPT = """## 品牌标志避让（最高优先级，覆盖前文�
 - 除被避让的标志外，画面其余部件（包括拉链齿、拉链外侧挡布/门襟布、拉头、拉片及其上的图案、字母、数字、刻纹）必须按参考图原样保留，不省略、不磨平、不改字、不替换成素面；面料纹理、褶皱、缝线与展示部位仍按前文保真要求原样保留。"""
 
 
+_BRAND_AVOID_UNCROPPED = """## 品牌标志避让（最高优先级，覆盖前文关于保留纽扣、部件数量与完整参考图的要求）
+
+- 参考图原始宽高比、取景范围、主体位置与画面占比必须原样保持，不裁切、不放大、不移动构图。
+- 参考图中带有品牌标志的纽扣不得出现在成品里：保持画面完整与服装原始结构不变，将该纽扣呈现为无任何文字、字母、logo、商标图案的素面纽扣。
+- 被避让部位不得出现任何品牌标志、字母 logo、商标图案或带商标的纽扣；不要补画参考图上看不清或不存在的结构。
+- 除被避让的标志外，画面其余部件（包括拉链齿、拉链外侧挡布/门襟布、拉头、拉片及其上的图案、字母、数字、刻纹）必须按参考图原样保留，不省略、不磨平、不改字、不替换成素面；面料纹理、褶皱、缝线与展示部位仍按前文保真要求原样保留。"""
+
+
 def _detail_bg_text(color: str) -> str:
     """细节图背景纯色说明；颜色非法时回落默认 #EFEFEF。"""
     value = str(color or "").strip()
@@ -189,23 +285,52 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
                  iron: bool, color: str = "",
                  detail_bg: str = DEFAULT_DETAIL_BG,
                  brand_avoid: str = "",
-                 color_ref: bool = False, base_color: str = "") -> str:
+                 color_ref: bool = False, base_color: str = "",
+                 uncropped: bool = False,
+                 consistency_ref: bool = False, shape_ref: bool = False) -> str:
     avoid_mode = brand_avoid if (kind == "detail" and
                                  brand_avoid in ("crop", "prompt")) else ""
-    canvas = _CANVAS.get(kind, "")
-    if kind == "detail" and avoid_mode:
-        # 品牌标志避让时不要求保留带标志的纽扣，其余部位仍保留
-        canvas = canvas.replace("、纽扣", "")
+    if uncropped:
+        canvas = _UNCROPPED_CANVAS.get(kind, _UNCROPPED_CANVAS["main"])
+        canvas_rule = _UNCROPPED_CANVAS_RULE
+        composition = _UNCROPPED_COMPOSITION.get(
+            kind, _UNCROPPED_COMPOSITION["main"])
+        output_mode = _UNCROPPED_OUTPUT_MODE
+        preamble = _UNCROPPED_PREAMBLE
+        execution_notes = _UNCROPPED_EXECUTION_NOTES
+    else:
+        canvas = _CANVAS.get(kind, "")
+        if kind == "detail" and avoid_mode:
+            # 品牌标志避让时不要求保留带标志的纽扣，其余部位仍保留
+            canvas = canvas.replace("、纽扣", "")
+        canvas_rule = _CANVAS_RULE.get(kind, _CANVAS_RULE["main"])
+        composition = _COMPOSITION.get(kind, _COMPOSITION["main"])
+        output_mode = _OUTPUT_MODE.get(kind, "")
+        preamble = _PREAMBLE
+        execution_notes = _EXECUTION_NOTES
     if kind == "wash":
         # 水洗标走专用分支：只做摆正、去反光与干净背景，文字必须原样保留
-        return (_wash_template(template)
-                .replace("{{part}}", part)
-                .replace("{{color}}", color or "")
-                .replace("{{output_mode}}", _OUTPUT_MODE["wash"])
-                .replace("{{canvas}}", canvas)
-                .replace("{{canvas_rule}}", _CANVAS_RULE["wash"])
-                .replace("{{composition}}", _COMPOSITION["wash"])
-                .replace("{{background}}", background_text(kind, has_background)))
+        rendered = (_wash_template(template)
+                    .replace("{{preamble}}", preamble)
+                    .replace("{{execution_notes}}", execution_notes)
+                    .replace("{{wash_preamble}}",
+                             _UNCROPPED_WASH_PREAMBLE if uncropped else _WASH_PREAMBLE)
+                    .replace("{{wash_execution_notes}}",
+                             _UNCROPPED_EXECUTION_NOTES if uncropped
+                             else _WASH_EXECUTION_NOTES)
+                    .replace("{{part}}", part)
+                    .replace("{{color}}", color or "")
+                    .replace("{{output_mode}}", output_mode)
+                    .replace("{{canvas}}", canvas)
+                    .replace("{{canvas_rule}}", canvas_rule)
+                    .replace("{{composition}}", composition)
+                    .replace("{{background}}", background_text(kind, has_background)))
+        if uncropped:
+            blocks = [_UNCROPPED_OVERRIDE]
+            if consistency_ref:
+                blocks.append(_UNCROPPED_WASH_REFERENCE)
+            rendered = f"{rendered.rstrip()}\n\n" + "\n\n".join(blocks) + "\n"
+        return rendered
     iron_text = (
         "先看款式和版型再动图：允许适度美化，但要保留款式识别度。明显的褶皱、压痕必须熨平；"
         "正面平铺、拍到完整衣服时，尽量把左右调对称——袖长、领口、门襟、兜帽、下摆等版型细节"
@@ -230,54 +355,83 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
     # 细节图（尤其材质特写）：先保材质纹理与部件数量不变，再做折痕/背景整理；主图/水洗标不追加
     detail_text = ""
     if kind == "detail":
-        fidelity = (
-            "- 材质保真（最高优先级）：面料材质、织法纹理（平纹/斜纹/针织/绒面等）、"
-            "纹理粗细与走向、颗粒感、光泽与颜色必须与参考图完全一致，原样保留；"
-            "不得重绘、替换或强化面料纹理，不得把一种织纹改成另一种，"
-            "不得新增参考图没有的纹理、压纹、格纹或滤镜感。\n"
-            "- 部件与构图保真：严格按参考图还原画面中出现的部件（袖筒、袖口、领口、拉链、"
-            "纽扣等）的数量、位置、朝向与遮挡关系，一个部位只出现一次；"
-            "不得复制、镜像、拼接或新增部件（例如把一只袖子生成两只）；"
-            "不得为了保留多余背景或空白而缩小主体，主体应饱满铺展画面。\n"
-            + _STITCH_ZIPPER_RULES + "\n"
-            "- 扩画幅补齐：参考图已裁去多余空白，1:1 在不截断关键展示部位的前提下自然构图；"
-            "3:4 竖版扩大的画幅区域，必须用同一件衣物/面料的连续细节补齐"
-            "（延续原有织纹走向、褶皱、缝线、罗纹、拉链或纽扣等已有结构），"
-            "不得只填充纯色背景、空白或生成空白条带；只有主体轮廓之外的原背景区域才保持干净纯色。\n"
-            "- 双画幅构图（同次输出两张）：1:1 方形与 3:4 竖版都围绕同一视觉主体；"
-            "3:4 独立组织竖版画面，主体居中、完整、饱满，"
-            "不得从 1:1 图裁切、截取或简单缩小得到，也不得只输出其中一张。\n"
-        )
-        if avoid_mode:
-            fidelity = (fidelity
-                        .replace("拉链、纽扣等", "拉链等")
-                        .replace("拉链或纽扣等已有结构", "拉链等已有结构"))
         background = ("背景、画面边缘和不重要的角落做平整、柔化处理，"
                       "不留杂乱褶皱、阴影、线头与杂物，整体干净整洁。")
-        if iron and not has_background:
-            detail_text = (fidelity +
-                "- 材质特写专项：参考图已预先旋转到目标角度，请保持当前朝向与构图，"
-                "不要再次旋转、镜像或反向转回。\n"
-                "- 折痕先看参考原图：保留原图中为展示材质细节人工特意做的折痕/造型褶皱"
-                "（最多保留最突出的一两处），不要熨平、弱化或删除，也不要额外新增原图没有的"
-                "褶皱与碎褶；主折痕走向为斜对角 45 度（从左下到右上），"
-                "主折痕完整、清晰、顺畅、居中，真实质感、配色高级、光影通透。\n"
-                "- 参考图旋转与裁切后缺失的四角/边缘，以及 3:4 上下扩出的画幅，"
-                "都按现有面料纹理、颜色、走向与折痕连续自然补全并铺满画面，"
-                "不得留白、填充纯色背景或出现生硬扩边，不改变面料材质、织纹与颜色。\n"
+        if uncropped:
+            fidelity = (
+                "- 材质保真（最高优先级）：面料材质、织法纹理（平纹/斜纹/针织/绒面等）、"
+                "纹理粗细与走向、颗粒感、光泽与颜色必须与参考图完全一致，原样保留；"
+                "不得重绘、替换或强化面料纹理，不得把一种织纹改成另一种，"
+                "不得新增参考图没有的纹理、压纹、格纹或滤镜感。\n"
+                "- 部件与构图保真：严格按参考图还原画面中出现的部件（袖筒、袖口、领口、拉链、"
+                "纽扣等）的数量、位置、朝向与遮挡关系，一个部位只出现一次；"
+                "不得复制、镜像、拼接或新增部件（例如把一只袖子生成两只）；"
+                "主体位置与画面占比和参考图一致，不裁切、不扩画幅。\n"
+                + _STITCH_ZIPPER_RULES + "\n"
             )
-        elif iron:
-            detail_text = (fidelity +
-                "- 折痕先看参考原图：衣物本身的褶皱保持参考图原样，不额外熨平或新增褶皱；"
-                f"{background}真实质感、配色高级、光影通透。\n"
-            )
+            if avoid_mode:
+                fidelity = fidelity.replace("拉链、纽扣等", "拉链等")
+            if iron and not has_background:
+                detail_text = (fidelity +
+                    "- 材质特写专项：保持参考图原始朝向、构图、宽高比与取景范围，"
+                    "不旋转、不裁切、不扩画幅。\n"
+                    "- 折痕先看参考原图：保留原图中为展示材质细节人工特意做的折痕/造型褶皱"
+                    "（最多保留最突出的一两处），不要熨平、弱化或删除，也不要额外新增原图没有的"
+                    "褶皱与碎褶；真实质感、配色高级、光影通透。\n"
+                )
+            elif iron:
+                detail_text = (fidelity +
+                    "- 折痕先看参考原图：衣物本身的褶皱保持参考图原样，不额外熨平或新增褶皱；"
+                    f"{background}真实质感、配色高级、光影通透。\n"
+                )
+            else:
+                detail_text = (fidelity +
+                    f"- 背景与边角平整：{background}衣物本身的褶皱保持参考图原样，不额外熨平。"
+                )
         else:
-            detail_text = (fidelity +
-                f"- 背景与边角平整：{background}衣物本身的褶皱保持参考图原样，不额外熨平。"
+            fidelity = (
+                "- 材质保真（最高优先级）：面料材质、织法纹理（平纹/斜纹/针织/绒面等）、"
+                "纹理粗细与走向、颗粒感、光泽与颜色必须与参考图完全一致，原样保留；"
+                "不得重绘、替换或强化面料纹理，不得把一种织纹改成另一种，"
+                "不得新增参考图没有的纹理、压纹、格纹或滤镜感。\n"
+                "- 部件与构图保真：严格按参考图还原画面中出现的部件（袖筒、袖口、领口、拉链、"
+                "纽扣等）的数量、位置、朝向与遮挡关系，一个部位只出现一次；"
+                "不得复制、镜像、拼接或新增部件（例如把一只袖子生成两只）；"
+                "不得为了保留多余背景或空白而缩小主体，主体应饱满铺展画面。\n"
+                + _STITCH_ZIPPER_RULES + "\n"
+                "- 扩画幅补齐：参考图已裁去多余空白，1:1 在不截断关键展示部位的前提下自然构图；"
+                "3:4 竖版扩大的画幅区域，必须用同一件衣物/面料的连续细节补齐"
+                "（延续原有织纹走向、褶皱、缝线、罗纹、拉链或纽扣等已有结构），"
+                "不得只填充纯色背景、空白或生成空白条带；只有主体轮廓之外的原背景区域才保持干净纯色。\n"
+                "- 双画幅构图（同次输出两张）：1:1 方形与 3:4 竖版都围绕同一视觉主体；"
+                "3:4 独立组织竖版画面，主体居中、完整、饱满，"
+                "不得从 1:1 图裁切、截取或简单缩小得到，也不得只输出其中一张。\n"
             )
-    output_mode = _OUTPUT_MODE.get(kind, "")
-    canvas_rule = _CANVAS_RULE.get(kind, _CANVAS_RULE["main"])
-    composition = _COMPOSITION.get(kind, _COMPOSITION["main"])
+            if avoid_mode:
+                fidelity = (fidelity
+                            .replace("拉链、纽扣等", "拉链等")
+                            .replace("拉链或纽扣等已有结构", "拉链等已有结构"))
+            if iron and not has_background:
+                detail_text = (fidelity +
+                    "- 材质特写专项：参考图已预先旋转到目标角度，请保持当前朝向与构图，"
+                    "不要再次旋转、镜像或反向转回。\n"
+                    "- 折痕先看参考原图：保留原图中为展示材质细节人工特意做的折痕/造型褶皱"
+                    "（最多保留最突出的一两处），不要熨平、弱化或删除，也不要额外新增原图没有的"
+                    "褶皱与碎褶；主折痕走向为斜对角 45 度（从左下到右上），"
+                    "主折痕完整、清晰、顺畅、居中，真实质感、配色高级、光影通透。\n"
+                    "- 参考图旋转与裁切后缺失的四角/边缘，以及 3:4 上下扩出的画幅，"
+                    "都按现有面料纹理、颜色、走向与折痕连续自然补全并铺满画面，"
+                    "不得留白、填充纯色背景或出现生硬扩边，不改变面料材质、织纹与颜色。\n"
+                )
+            elif iron:
+                detail_text = (fidelity +
+                    "- 折痕先看参考原图：衣物本身的褶皱保持参考图原样，不额外熨平或新增褶皱；"
+                    f"{background}真实质感、配色高级、光影通透。\n"
+                )
+            else:
+                detail_text = (fidelity +
+                    f"- 背景与边角平整：{background}衣物本身的褶皱保持参考图原样，不额外熨平。"
+                )
     if kind == "detail":
         fallback = ""
         if "{{output_mode}}" not in template:
@@ -292,6 +446,8 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
     # 多色主图时 in/参考图.jpg 实际是主推色成品，占位符颜色也要写主推色，目标色见后文一致性段
     color_text = (base_color or color or "主推色") if color_ref else (color or "该颜色")
     rendered = (_without_wash(template)
+                .replace("{{preamble}}", preamble)
+                .replace("{{execution_notes}}", execution_notes)
                 .replace("{{part}}", part)
                 .replace("{{color}}", color_text)
                 .replace("{{output_mode}}", output_mode)
@@ -306,12 +462,23 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
                 .replace("{{main}}", main_text))
     if main_text and "{{main}}" not in template:
         rendered = f"{rendered.rstrip()}\n\n{main_text}\n"
-    if kind == "main" and color_ref:
+    if kind == "main" and color_ref and not uncropped:
         rendered = (f"{rendered.rstrip()}\n\n"
                     + _MULTI_COLOR_MAIN.format(base_color=base_color or "主推色",
                                                color=color or "目标色")
                     + "\n")
-    if avoid_mode:
+    if uncropped:
+        blocks = [_BRAND_AVOID_UNCROPPED if avoid_mode else _UNCROPPED_OVERRIDE]
+        if shape_ref and kind == "main":
+            blocks.append(_UNCROPPED_MULTI_COLOR_MAIN.format(
+                base_color=base_color or "主推色"))
+        if consistency_ref:
+            ref_text = _UNCROPPED_REFERENCE
+            if avoid_mode:
+                ref_text = f"{ref_text}\n{_UNCROPPED_BRAND_REFERENCE_NOTE}"
+            blocks.append(ref_text)
+        rendered = f"{rendered.rstrip()}\n\n" + "\n\n".join(blocks) + "\n"
+    elif avoid_mode:
         override = (_BRAND_AVOID_CROP if avoid_mode == "crop"
                     else _BRAND_AVOID_PROMPT)
         rendered = f"{rendered.rstrip()}\n\n{override}\n"
@@ -377,16 +544,26 @@ def _run_seedream(original: Path, work_dir: Path, prompt: str, cfg: DoubaoConfig
 def generate(original: Path, work_dir: Path, prompt: str, cfg: DoubaoConfig,
              run_fn: RunFn, tag: str, max_edge: int = 4000,
              rotate: float = 0.0,
-             color_reference: Path | None = None) -> Path:
+             color_reference: Path | None = None,
+             reference: Path | None = None,
+             shape_reference: Path | None = None) -> Path:
     """生成一张成品并返回路径；失败抛 RuntimeError。
 
     rotate 非 0 时先把参考图旋转并裁成方形再交给模型（材质特写校正折痕走向）。
-    color_reference 非空时额外放入 `in/颜色参考.jpg`（多色主图只取目标颜色）。
+    color_reference 非空时额外放入 `in/颜色参考.jpg`（多色主图只取目标颜色）；
+    reference 放入 `in/成品参考.jpg`（同款 1:1 成品，只锁细节不改取景）；
+    shape_reference 放入 `in/版型参考.jpg`（多色原图比例版的主推色版型基准）。
     """
-    extra = ([("颜色参考.jpg", Path(color_reference))]
-             if color_reference is not None else None)
+    extra: list[tuple[str, Path]] = []
+    if color_reference is not None:
+        extra.append(("颜色参考.jpg", Path(color_reference)))
+    if reference is not None:
+        extra.append(("成品参考.jpg", Path(reference)))
+    if shape_reference is not None:
+        extra.append(("版型参考.jpg", Path(shape_reference)))
     result = _run_seedream(original, work_dir, prompt, cfg, run_fn, tag,
-                           max_edge=max_edge, rotate=rotate, extra_refs=extra)
+                           max_edge=max_edge, rotate=rotate,
+                           extra_refs=extra or None)
     # out/ 里可能同时有预览图、蒙版或参考图副本：先排除名字像参考图的，再按体积取最大
     return _pick_product(result.products)
 

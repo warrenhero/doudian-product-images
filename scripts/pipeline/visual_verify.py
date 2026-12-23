@@ -16,8 +16,9 @@ from pipeline import imaging
 
 _IMAGE_EDGE = 1280
 _FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
-# 3:4 细节图视觉自检项在原图文件名后加后缀，避免与 1:1 结果重名
+# 3:4 细节图 / 原图比例不裁剪版视觉自检项在原图文件名后加后缀，避免重名
 SUFFIX_3X4 = "（3:4）"
+SUFFIX_UNCROPPED = "（原图比例）"
 
 
 def build_prompt(template: str, category: str, pairs: list[dict]) -> str:
@@ -27,7 +28,12 @@ def build_prompt(template: str, category: str, pairs: list[dict]) -> str:
     """
     lines = []
     for index, item in enumerate(pairs, start=1):
-        ref_label = "版型基准成品" if item["kind"] == "主图" else "1:1成品"
+        if item["kind"] == "主图":
+            ref_label = "版型基准成品"
+        elif item["kind"] == "原图比例":
+            ref_label = "同款1:1成品"
+        else:
+            ref_label = "1:1成品"
         line = (
             f"{index}. 原图文件名：{item['file']}｜类型：{item['kind']}｜"
             f"原图：{item['original']}｜"

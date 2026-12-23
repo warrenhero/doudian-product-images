@@ -52,6 +52,11 @@ def is_occupied(output: str) -> bool:
     return "internal_error" in output and "无法启动主任务" in output
 
 
+def is_service_unavailable(output: str) -> bool:
+    """输出含 service_unavailable：豆包 CLI 连接共享服务超时（退出码 3），属暂时故障。"""
+    return "service_unavailable" in output
+
+
 def is_quota_exhausted(output: str) -> bool:
     """输出来自豆包额度用尽提示（free_quota_exhausted / total_quota_limit）。
 

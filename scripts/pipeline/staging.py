@@ -14,8 +14,11 @@ from PIL import Image
 
 from pipeline import segment
 
-VERSION_SUBDIRS =("work", "out", "refined", "layout", "detail3x4", "preview", "size")
+VERSION_SUBDIRS = ("work", "out", "refined", "layout", "detail3x4",
+                   "uncropped", "preview", "size")
 FINALS_SUBDIR = "03_成图"
+UNCROPPED_SUBDIR = "uncropped"
+UNCROPPED_FINAL_SUBDIR = "00_新建文件夹"
 PRODUCT_SUBDIR = "新建文件夹"
 DOUYIN_SUBDIR = "抖音"
 PRODUCT_LONG_SIDE = 1200
@@ -307,6 +310,19 @@ def _has_size(selection) -> bool:
                for purpose in (selection.purposes or {}).values())
 
 
+def uncropped_names(selection) -> list[str]:
+    """需要生成原图同比例不裁剪版本的原图文件名（每色主图、细节图、水洗标）。"""
+    groups = (selection.colors
+              if selection.multi_color and selection.colors
+              else [type("G", (), {"name": "", "main": selection.main})()])
+    names = [Path(group.main).name for group in groups if group.main]
+    names += [Path(name).name for name in selection.details]
+    names += sorted(Path(name).name for name, purpose
+                    in (selection.purposes or {}).items()
+                    if purpose == "wash_label")
+    return list(dict.fromkeys(names))
+
+
 def _final_items(selection, variants: tuple[str, ...],
                  pick: Callable[[str], str]) -> list[tuple[str, str, str, str]]:
     """(review 键, 暂存子目录, 暂存文件名, 03_成图 相对路径) 清单。
@@ -362,6 +378,15 @@ def _final_items(selection, variants: tuple[str, ...],
             items.append(("main", "refined", f"规格图-{label}.jpg",
                           "规格图/规格图.jpg"))
 
+    # 原图同比例不裁剪版本：独立目录，按原文件名归档
+    for group in groups:
+        if not group.main:
+            continue
+        key = f"main:{group.name}" if group.name else "main"
+        src_name = Path(group.main).name
+        items.append((key, UNCROPPED_SUBDIR, src_name,
+                      f"{UNCROPPED_FINAL_SUBDIR}/{src_name}"))
+
     for index, _name in enumerate(selection.details, start=1):
         key = f"detail:{index}"
         label = label_of[pick(key)]
@@ -371,14 +396,19 @@ def _final_items(selection, variants: tuple[str, ...],
         # 代码校验比例后缩放至 900×1200；与 细节图/ 同名同序
         items.append((key, "detail3x4", f"细节图-{index}-{label}.jpg",
                       f"细节图3x4/{index:02d}_细节图.jpg"))
+        src_name = Path(_name).name
+        items.append((key, UNCROPPED_SUBDIR, src_name,
+                      f"{UNCROPPED_FINAL_SUBDIR}/{src_name}"))
 
     # 水洗标：美化成品直接按 01_水洗标.jpg 归档（只使用首个版本）
     wash_names = sorted(Path(name).name for name, purpose in selection.purposes.items()
                         if purpose == "wash_label")
-    for index, _name in enumerate(wash_names, start=1):
+    for index, name in enumerate(wash_names, start=1):
         items.append((f"wash:{index}", "refined",
                       f"水洗标-{index}-{label_of[default]}.jpg",
                       f"水洗标/{index:02d}_水洗标.jpg"))
+        items.append((f"wash:{index}", UNCROPPED_SUBDIR, name,
+                      f"{UNCROPPED_FINAL_SUBDIR}/{name}"))
 
     for src_name, rel in SIZE_FINAL_TARGETS:
         items.append(("size", "size", src_name, rel))

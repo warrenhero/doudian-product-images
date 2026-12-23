@@ -158,3 +158,43 @@ def test_brand_fn_falls_back_to_brand_name_when_logo_missing(tmp_path, monkeypat
     assert "品牌ID：nologobrand" in captured["prompt"]
     assert "无（按品牌名称识别）" in captured["prompt"]
     assert hits["细节1.jpg"].brand_name == "NoLogoBrand"
+
+
+def test_brand_fn_retries_when_shared_service_unavailable(tmp_path, monkeypatch):
+    """豆包共享服务偶发超时（code=3）属暂时故障，等待后重试，不直接判整款失败。"""
+    product = _product(tmp_path)
+    deps = _deps(tmp_path)
+    selection = Selection(main="", details=["细节1.jpg"], category="top")
+    outputs = [
+        (3, "service_unavailable: 连接共享服务超时，请稍后重试"),
+        (0, json.dumps({"results": [
+            {"file": "细节1.jpg", "brand_id": "none", "boxes": []}]},
+            ensure_ascii=False)),
+    ]
+    calls = []
+
+    def fake_default_exec(cmd, cwd, timeout, stdin_text=None):
+        calls.append(1)
+        return outputs.pop(0)
+
+    monkeypatch.setattr(deps_mod, "_default_exec", fake_default_exec)
+    monkeypatch.setattr(deps_mod.time, "sleep", lambda _: None)
+
+    assert deps.brand_fn(product, selection, 1) == {}
+    assert len(calls) == 2
+
+
+def test_brand_fn_reports_cli_output_when_shared_service_stays_unavailable(
+        tmp_path, monkeypatch):
+    product = _product(tmp_path)
+    deps = _deps(tmp_path)
+    selection = Selection(main="", details=["细节1.jpg"], category="top")
+
+    monkeypatch.setattr(deps_mod, "_default_exec", lambda *a, **k: (
+        3, "service_unavailable: 连接共享服务超时，请稍后重试"))
+    monkeypatch.setattr(deps_mod.time, "sleep", lambda _: None)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        deps.brand_fn(product, selection, 1)
+    assert "品牌识别调用失败（code=3）" in str(excinfo.value)
+    assert "service_unavailable" in str(excinfo.value)

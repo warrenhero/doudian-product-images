@@ -76,8 +76,8 @@ MAX_FONT_BODY = 40 * 1024 * 1024  # 自定义字体上传：30MB 字体经 base6
 MAX_BRAND_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_BRAND_BODY = 12 * 1024 * 1024  # 品牌商标上传：8MB 图片经 base64 后约 11MB
 FINALS_SUBDIR = "03_成图"
-CATEGORY_ORDER = ("主图", "主图3x4", "白底图", "细节图", "细节图3x4", "模特尺码图",
-                  "模特尺码图3x4", "规格图", "水洗标")
+CATEGORY_ORDER = ("00_新建文件夹", "主图", "主图3x4", "白底图", "细节图", "细节图3x4",
+                  "模特尺码图", "模特尺码图3x4", "规格图", "水洗标")
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 THUMB_MAX_WIDTH = 640
 THUMB_CACHE_SIZE = 900
