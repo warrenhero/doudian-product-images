@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
-from pipeline import staging, state
+from pipeline import staging, state, verify
 from pipeline.callbacks import CardAction
 from pipeline.console_server import ConsoleServer
 from pipeline.orchestrator import Orchestrator, batch_of
@@ -292,3 +292,20 @@ def test_run_all_unfinished_queues_open_tasks(tmp_path):
         assert any(e.kind == "run_now" for e in store.list_events(tid))
     assert store.get_task("done").status == state.ARCHIVED
     store.close()
+
+
+def test_review_card_summarizes_failed_verdict_pair(tmp_path):
+    """verdicts 是 (文件名, Verdict) 列表，summarize 不能对 tuple 取 .passed。"""
+    orch, store, product, vdir, _texts = _build(tmp_path)
+    selection = _selection()
+    store.append_event("t1", "selected", json.dumps(
+        {"version": 1, "selection": selection.__dict__}), 1.0)
+    verdict = verify.Verdict(False, [
+        verify.MetricResult("exposure", 19.5, False, "均值 19.5")], ["exposure"], [])
+    orch._review(store.get_task("t1"), selection, [("主图.png", verdict)], vdir, 1000.0)
+
+    kinds = [e.kind for e in store.list_events("t1")]
+    assert "notify_failed" not in kinds
+    assert len(orch.deps.cards) == 1
+    body = orch.deps.cards[0]["elements"][0]["text"]["content"]
+    assert "第1张未通过：整体亮度" in body

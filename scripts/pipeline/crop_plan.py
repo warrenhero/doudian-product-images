@@ -92,21 +92,33 @@ def normalize_box(box: Sequence[float], ratio: float, *,
     return CropBox(x2, y2, w2, h2)
 
 
+def _iter_json_objects(text: str):
+    """扫描文本里的所有 JSON 对象，跳过前后的 CLI 元数据/日志行。"""
+    decoder = json.JSONDecoder()
+    index = 0
+    while True:
+        start = text.find("{", index)
+        if start < 0:
+            return
+        try:
+            obj, end = decoder.raw_decode(text[start:])
+        except ValueError:
+            index = start + 1
+            continue
+        if isinstance(obj, dict):
+            yield obj
+        index = start + end
+
+
 def _extract_json(raw: str) -> dict:
     text = str(raw or "").strip()
-    if "```" in text:
-        parts = text.split("```")
-        text = "\n".join(part.strip() for part in parts if "{" in part).strip()
-    start = text.find("{")
-    if start < 0:
+    objects = list(_iter_json_objects(text))
+    if not objects:
         raise CropPlanError("未找到 JSON 对象")
-    try:
-        obj, _ = json.JSONDecoder().raw_decode(text[start:])
-    except ValueError as exc:
-        raise CropPlanError(f"JSON 解析失败：{exc}") from exc
-    if not isinstance(obj, dict):
-        raise CropPlanError("输出必须是 JSON 对象")
-    return obj
+    for obj in objects:
+        if CROP_1X1 in obj or CROP_3X4 in obj:
+            return obj
+    raise CropPlanError("未找到包含裁切框的 JSON 对象")
 
 
 def parse_plan(raw: str, *, need_3x4: bool = True,

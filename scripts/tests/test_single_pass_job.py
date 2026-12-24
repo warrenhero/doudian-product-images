@@ -44,11 +44,12 @@ def _run(tmp_path, prod, **kw):
                     details=[name] if kw.pop("detail", False) else [],
                     purposes={name: "wash_label"} if kw.pop("wash", False) else {},
                     category="top", material="cotton", has_background={name: True})
-    calls = {"gen": 0, "vision": [], "shape": []}
+    calls = {"gen": 0, "vision": [], "shape": [], "prompts": []}
 
     def generate_fn(original, work_dir, prompt, tag, shape_reference=None):
         calls["gen"] += 1
         calls["shape"].append(shape_reference)
+        calls["prompts"].append(prompt)
         return kw.get("output") or original
 
     def vision_fn(prompt, images, work_dir):
@@ -274,3 +275,18 @@ def test_crop_plan_retry_and_failure_keeps_uncropped_only(tmp_path):
     assert (vdir2 / "uncropped/m.png").is_file()
     assert not (vdir2 / "refined/主图-成品图.png").exists()
     assert result2.assets[0].kind == "uncropped"
+
+
+def test_main_exposure_retry_feeds_back_transparency_requirement(tmp_path):
+    orig = _image(tmp_path / "src" / "m.jpg")
+    dark = tmp_path / "dark.jpg"
+    Image.new("RGB", (800, 600), (10, 10, 10)).save(dark)
+
+    result, calls, _ = _run(tmp_path, lambda r: orig, name="m.jpg", main=True,
+                            output=dark)
+
+    assert len(calls["prompts"]) == 4
+    assert "主图透明背景必须为真实 alpha=0 透明" in calls["prompts"][1]
+    assert "不得用黑色或深色不透明底填充" in calls["prompts"][1]
+    assert "主图透明背景必须为真实 alpha=0 透明" not in calls["prompts"][0]
+    assert result.failures and result.failures[0]["stage"] == "generate"

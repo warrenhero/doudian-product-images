@@ -968,7 +968,7 @@ class Orchestrator:
                         if layout_dir.is_dir() else [])
 
         stats = {"orig": len(_inputs(product_dir, self.cfg.input_dir)), "refined": len(refined_files),
-                 "douyin": len(layout_files),
+                 "douyin": len(layout_files), "failed": len(failures),
                  "size": _size_status(vdir, bool(size_outputs), size_error)}
         review_round = self._next_round(tid)
         self._write_round(tid, review_round)  # 发卡前落盘：轮次一旦用于发卡即不复用
@@ -980,40 +980,47 @@ class Orchestrator:
         # 归档成功后即便预览/发卡失败也不回退状态，用户仍可从控制台复核。
         archived = False
         if self.cfg.review.auto_archive:
-            chosen = self._load_review_selection(tid, version, review_round)
-            try:
-                report = self._archive_current(task, selection, chosen)
-                self._validate_archived(task, selection, chosen)
-            except Exception as exc:
+            if failures and not refined_files:
+                error = "没有可归档的成品（全部生成/裁切失败），未自动归档"
                 self._event(tid, "auto_archive_failed", now, {
-                    "version": version, "round": review_round,
-                    "error": f"{type(exc).__name__}: {exc}",
+                    "version": version, "round": review_round, "error": error,
                 })
-                self._log(f"自动归档失败 {tid}: {exc!r}")
+                self._log(f"自动归档跳过 {tid}: {error}")
             else:
-                archived = True
-                (product_dir / ".status").write_text("archived", encoding="utf-8")
-                report_path = vdir / "report.json"
-                data = (json.loads(report_path.read_text(encoding="utf-8"))
-                        if report_path.exists() else {})
-                data.update(task_id=tid, status="archived", archived_at=now,
-                            auto_archived=True)
-                self._write_report(vdir, data)
-                audit.append(product_dir, batch_of(version), task.product, "auto_archive", {
-                    "round": review_round,
-                    "copied": getattr(report, "copied", []),
-                    "backed_up": getattr(report, "backed_up", []),
-                })
-                self._move(tid, state.ARCHIVED, now)
-                self._event(tid, "auto_archived", now, {
-                    "version": version, "round": review_round,
-                    "copied": getattr(report, "copied", []),
-                    "backed_up": getattr(report, "backed_up", []),
-                })
+                chosen = self._load_review_selection(tid, version, review_round)
+                try:
+                    report = self._archive_current(task, selection, chosen)
+                    self._validate_archived(task, selection, chosen)
+                except Exception as exc:
+                    self._event(tid, "auto_archive_failed", now, {
+                        "version": version, "round": review_round,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
+                    self._log(f"自动归档失败 {tid}: {exc!r}")
+                else:
+                    archived = True
+                    (product_dir / ".status").write_text("archived", encoding="utf-8")
+                    report_path = vdir / "report.json"
+                    data = (json.loads(report_path.read_text(encoding="utf-8"))
+                            if report_path.exists() else {})
+                    data.update(task_id=tid, status="archived", archived_at=now,
+                                auto_archived=True)
+                    self._write_report(vdir, data)
+                    audit.append(product_dir, batch_of(version), task.product, "auto_archive", {
+                        "round": review_round,
+                        "copied": getattr(report, "copied", []),
+                        "backed_up": getattr(report, "backed_up", []),
+                    })
+                    self._move(tid, state.ARCHIVED, now)
+                    self._event(tid, "auto_archived", now, {
+                        "version": version, "round": review_round,
+                        "copied": getattr(report, "copied", []),
+                        "backed_up": getattr(report, "backed_up", []),
+                    })
 
         try:
             card = build_review_card(
-                task.product, version, stats, summarize(verdicts),
+                task.product, version, stats, summarize([v for _, v in verdicts]),
                 review_url=review_url, console_url=self._console_url(),
                 archived=archived)
             message_id = self._call(self.deps.notify_fn, card)
@@ -1765,6 +1772,7 @@ class Orchestrator:
             "duplicates": selection.duplicates,
             "retry_rounds": rounds,
             "failures": failures,
+            "incomplete": bool(failures),
             "notes": list(notes or []),
             "verdicts": [
                 {"image": name, "passed": v.passed, "failed": v.failed, "skipped": v.skipped,

@@ -142,7 +142,10 @@ def test_partial_failures_archive_skips_failed_targets_and_reports(tmp_path):
     assert not (product_dir / "03_成图/细节图/01_细节图.jpg").exists()
     assert (product_dir / "03_成图/00_新建文件夹/main.png").is_file()
     report = json.loads((vdir / "report.json").read_text(encoding="utf-8"))
+    assert report["incomplete"] is True
     assert any("袖口复制" in f for f in report["failures"])
+    body = cards[0]["elements"][0]["text"]["content"]
+    assert "成品不完整：本次有 1 张图未通过或未生成" in body
 
 
 def test_crop_failure_archives_only_uncropped(tmp_path):
@@ -157,18 +160,25 @@ def test_crop_failure_archives_only_uncropped(tmp_path):
     sel = Selection(main="main.jpg", details=[])
     store.append_event("t1", "selected", json.dumps(
         {"version": 1, "selection": sel.__dict__}), 0.0)
+    cards = []
     deps = SimpleNamespace(
         archive_finals_fn=lambda sd, pd, bd, s, chosen: staging.archive_finals(
             sd, pd, bd, s, chosen, ("iron",)),
-        notify_fn=lambda card: "m", send_text_fn=lambda text: "ok")
+        notify_fn=lambda card: cards.append(card) or "m", send_text_fn=lambda text: "ok")
     orch = Orchestrator(_cfg(tmp_path, auto_archive=True), store, deps, rules_fp="x",
                         clock=lambda: 0.0)
 
     orch._review(store.get_task("t1"), sel, [], vdir, 0.0)
 
-    assert store.get_task("t1").status == state.ARCHIVED
-    assert (product_dir / "03_成图/00_新建文件夹/main.png").is_file()
+    assert store.get_task("t1").status == state.AWAITING_REVIEW
+    assert not (product_dir / "03_成图/00_新建文件夹/main.png").exists()
     assert not (product_dir / "03_成图/主图/01_主图.png").exists()
+    kinds = [e.kind for e in store.list_events("t1")]
+    assert "auto_archive_failed" in kinds and "auto_archived" not in kinds
+    report = json.loads((vdir / "report.json").read_text(encoding="utf-8"))
+    assert report["incomplete"] is True
+    body = cards[0]["elements"][0]["text"]["content"]
+    assert "成品不完整" in body and "未自动归档" in body
 
 
 def test_non_primary_color_failure_skips_combo_auto_archive(tmp_path):

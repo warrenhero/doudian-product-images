@@ -91,3 +91,12 @@ def test_crop_to_upscales_only_the_crop_block_when_smaller_than_target():
 def test_build_prompt_replaces_placeholders():
     text = cp.build_prompt("{{kind}}|{{image}}|crop_1x1", "主图", "in/a.jpg")
     assert text == "主图|in/a.jpg|crop_1x1"
+
+
+def test_parse_plan_skips_cli_session_metadata_before_crop_json():
+    """豆包 CLI 会在正文前输出 session 元数据行，必须跳到真正的裁切 JSON。"""
+    raw = ('{"type":"session","session_id":"38461813241403906"}\n'
+           '```json\n' + RAW + '\n```\n')
+    boxes = cp.parse_plan(raw)
+    assert boxes["crop_1x1"].w == pytest.approx(0.5)
+    assert boxes["crop_3x4"].w == pytest.approx(0.5)

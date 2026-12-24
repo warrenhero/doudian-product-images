@@ -278,6 +278,9 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
         if not verdict.passed:
             last_verdict = verdict
             last_feedback = _verdict_feedback(verdict)
+            if job.kind == "main" and "exposure" in verdict.failed:
+                last_feedback = ("主图透明背景必须为真实 alpha=0 透明，不得用黑色或深色不透明底填充；"
+                                 + last_feedback)
             continue
 
         if check_visual:

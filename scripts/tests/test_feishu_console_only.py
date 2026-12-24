@@ -20,6 +20,21 @@ def test_review_card_is_notification_only_with_links():
     assert "审核只走控制台逐图审核页；卡片仅作通知。" in text
 
 
+def test_review_card_warns_incomplete_products_and_archive_state():
+    archived = build_review_card("p", 1, {"orig": 1, "refined": 2, "douyin": 3,
+                                          "failed": 2}, "summary", archived=True)
+    text = archived["elements"][0]["text"]["content"]
+    assert "成品不完整：本次有 2 张图未通过或未生成" in text
+    assert "已自动归档到 03_成图" in text
+
+    awaiting = build_review_card("p", 1, {"orig": 1, "refined": 0, "douyin": 0,
+                                          "failed": 2}, "summary", archived=False)
+    text = awaiting["elements"][0]["text"]["content"]
+    assert "成品不完整：本次有 2 张图未通过或未生成" in text
+    assert "未自动归档" in text
+    assert "已完成，请审核。" not in text
+
+
 def test_send_text_omits_as_when_identity_empty():
     calls = []
 

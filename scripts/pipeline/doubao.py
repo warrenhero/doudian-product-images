@@ -15,20 +15,29 @@
 - ``daily_limit``：今天的调用次数已达 ``doubao.daily_task_limit``，没有发起调用
 """
 
+import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+from PIL import Image
 
 from pipeline.config import DoubaoConfig
 from pipeline.proc import no_window, resolve_cli
 
 # exec_fn(cmd, cwd, timeout, stdin_text) -> (returncode, 合并后的输出)
 ExecFn = Callable[..., tuple[int, str]]
+# fetch_fn(url, out_dir) -> 下载后的本地图片路径
+FetchFn = Callable[[str, Path], Path]
+_MAX_IMAGE_BYTES = 60 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -256,6 +265,67 @@ def _collect_products(work_dir: Path) -> list[Path]:
     return []
 
 
+def _image_urls(output: str) -> list[str]:
+    """从 CLI 输出提取豆包 CDN 的图片链接；其他域名不下载。"""
+    urls: list[str] = []
+    for match in re.finditer(r"\[Image[^\]]*\]\((https://[^)\s]+)\)", output or ""):
+        url = match.group(1).replace("&amp;", "&")
+        host = (urlparse(url).hostname or "").lower()
+        if (host == "byteimg.com" or host.endswith(".byteimg.com")) and url not in urls:
+            urls.append(url)
+    return urls
+
+
+def _download_image(url: str, out_dir: Path) -> Path:
+    """下载并校验一张 Seedream 成图，落到工作目录 out/ 下。"""
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urlopen(request, timeout=60) as response:
+        data = response.read(_MAX_IMAGE_BYTES + 1)
+    if len(data) > _MAX_IMAGE_BYTES:
+        raise ValueError("图片过大")
+    with Image.open(io.BytesIO(data)) as img:
+        fmt = img.format
+        img.verify()
+    if fmt == "PNG":
+        suffix, payload = ".png", data
+    elif fmt == "JPEG":
+        suffix, payload = ".jpg", data
+    else:
+        with Image.open(io.BytesIO(data)) as img:
+            buffer = io.BytesIO()
+            img.save(buffer, "PNG")
+            payload = buffer.getvalue()
+        suffix = ".png"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    index = 1
+    while True:
+        name = "成品图" + (suffix if index == 1 else f"_{index}{suffix}")
+        target = out_dir / name
+        if not target.exists():
+            break
+        index += 1
+    target.write_bytes(payload)
+    return target
+
+
+def _fetch_products(work_dir: Path, output: str, fetch_fn: FetchFn | None) -> list[Path]:
+    """当 CLI 只返回 [Image](url) 而不落盘时，下载成图到 out/ 作为兜底。"""
+    urls = _image_urls(output)
+    if not urls:
+        return []
+    out_dir = Path(work_dir) / "out"
+    fetch = fetch_fn or _download_image
+    products: list[Path] = []
+    for url in urls:
+        try:
+            target = Path(fetch(url, out_dir))
+        except Exception:  # 下载失败按无产物处理，交给上层重试
+            continue
+        if target.is_file():
+            products.append(target)
+    return products
+
+
 def command(work_dir: Path, cfg: DoubaoConfig) -> list[str]:
     """构造单次任务命令；模型与思考深度取配置，None/空值表示交给客户端默认。"""
     cmd = [resolve_cli(cfg.cli), "-C", str(work_dir)]
@@ -276,6 +346,7 @@ def run_task(
     sleep_fn: Callable[[float], None] = time.sleep,
     kill_fn: Callable[[], None] | None = None,
     limit: DailyLimit | None = None,
+    fetch_fn: FetchFn | None = None,
 ) -> RunResult:
     """执行一次豆包任务，按占用额度重试，可选在结束后强杀客户端补跑一次。
 
@@ -303,6 +374,8 @@ def run_task(
         if returncode != 0:
             return result(False, [], "crashed")
         products = _collect_products(work_dir)
+        if not products:
+            products = _fetch_products(work_dir, output, fetch_fn)
         if not products:
             return result(False, [], "no_products")
         return result(True, products, None)

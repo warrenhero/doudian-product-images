@@ -16,7 +16,7 @@ def test_all_placeholders_are_replaced_and_original_ratio_only():
         assert "{{" not in prompt
         assert "最高像素输出" in prompt
         assert "不裁切、不扩画幅" in prompt
-        assert "禁止调用任何工具" in prompt
+        assert "禁止调用其他工具" in prompt
         assert "只输出 1 张成品" in prompt
         assert "1:1 方形与 3:4 竖版" not in prompt
         assert "in/成品参考.jpg" not in prompt
@@ -153,3 +153,21 @@ def test_multicolor_main_prompt_keeps_logos_and_prints_from_own_original():
     for text in ("商标", "logo", "三角标", "印花", "品牌标志",
                  "禁止复制到成品上", "一律以本颜色 `in/参考图.jpg` 为准"):
         assert text in shaped, text
+
+
+def test_prompt_requires_saving_final_image_to_out():
+    for kind, part in (("main", "主图"), ("detail", "细节图"), ("wash", "水洗标")):
+        prompt = _build(kind, part)
+        assert "out/" in prompt
+        assert "保存" in prompt
+        assert "只返回图片链接不算完成" in prompt
+        assert "禁止调用其他工具" in prompt
+
+
+def test_main_prompt_requires_real_alpha_transparency_not_opaque_dark_fill():
+    main = _build("main", "主图")
+    for text in ("alpha=0", "不是用黑色、白色或灰色不透明底填充",
+                 "不得输出全不透明的黑底/暗底图"):
+        assert text in main, text
+    detail = _build("detail", "细节图")
+    assert "不得输出全不透明的黑底/暗底图" not in detail

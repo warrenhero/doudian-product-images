@@ -118,8 +118,16 @@ def build_review_card(product: str, version: int, stats: dict, summary: str,
         lines.append(f"尺码表：{stats['size']}")
     if summary:
         lines.append(summary)
+    failed = stats.get("failed", 0)
+    if failed:
+        lines.append(f"成品不完整：本次有 {failed} 张图未通过或未生成。")
     if archived:
-        lines.append("成品已自动归档到 03_成图；请复核，标为不合格的图会移出成图并重做。")
+        if failed:
+            lines.append("部分成品已自动归档到 03_成图；请复核，标为不合格的图会移出成图并重做。")
+        else:
+            lines.append("成品已自动归档到 03_成图；请复核，标为不合格的图会移出成图并重做。")
+    elif failed:
+        lines.append("存在未通过的图片，未自动归档；请到控制台查看失败原因并审核。")
     else:
         lines.append("已完成，请审核。")
     if review_url:

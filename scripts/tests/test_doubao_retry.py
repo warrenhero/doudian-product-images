@@ -57,3 +57,48 @@ def test_product_in_work_root_is_accepted(tmp_path: Path):
     assert result.ok
     assert result.error is None
     assert result.products[0].name == "平铺商品图.jpg"
+
+
+def test_markdown_image_url_is_downloaded_when_out_is_empty(tmp_path, monkeypatch):
+    """CLI 只返回 [Image](url) 不落盘时，应下载到 out/ 而不是误判 no_products。"""
+    out = tmp_path / "out"
+    out.mkdir()
+    seen = []
+
+    def fetch(url, dest_dir):
+        seen.append((url, Path(dest_dir)))
+        dest = Path(dest_dir) / "成品图.png"
+        dest.write_bytes(b"png")
+        return dest
+
+    output = (
+        '{"type":"session","session_id":"1"}\n'
+        'Seedream 图生图已完成\n'
+        '[Image](https://p3-flow-imagex-sign.byteimg.com/rc_gen_image/a.png?x=1&y=2)'
+    )
+    result = run_task(tmp_path, "prompt", _cfg(0),
+                      exec_fn=lambda *a, **k: (0, output),
+                      sleep_fn=lambda _: None, fetch_fn=fetch)
+
+    assert result.ok and result.error is None
+    assert result.products[0].name == "成品图.png"
+    assert seen and seen[0][0].startswith("https://p3-flow-imagex-sign.byteimg.com/")
+    assert seen[0][1] == out
+
+
+def test_non_cdn_image_url_is_not_downloaded(tmp_path):
+    called = []
+    out = tmp_path / "out"
+    out.mkdir()
+
+    def fetch(url, dest_dir):
+        called.append(url)
+        return Path(dest_dir) / "x.png"
+
+    output = "[Image](https://evil.example.com/a.png)"
+    result = run_task(tmp_path, "prompt", _cfg(0),
+                      exec_fn=lambda *a, **k: (0, output),
+                      sleep_fn=lambda _: None, fetch_fn=fetch)
+
+    assert not result.ok and result.error == "no_products"
+    assert called == []
