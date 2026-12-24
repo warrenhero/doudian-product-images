@@ -7,7 +7,9 @@ from types import SimpleNamespace
 
 from pipeline import state
 from pipeline.console_server import ConsoleServer
-from pipeline.review_dashboard import resolve_token
+from urllib.parse import quote, unquote
+
+from pipeline.review_dashboard import resolve_review_target, resolve_token
 from pipeline.store import Store, Task
 
 
@@ -281,19 +283,20 @@ def test_reviewed_archived_task_appears_in_history_and_is_reviewable_again(tmp_p
     assert item["product"] == "done"
     assert item["decision_label"] == "已通过"
     assert item["round"] == 1
-    assert item["url"].startswith("/r/")
+    assert item["url"] == "/r/done?round=1"
     assert data["days"] == [{"date": "2026-12-12", "count": 1}]
 
     again = server.review_again("done")
 
     assert again["round"] == 2
+    assert again["url"] == "/r/done"
     store = Store(db)
     try:
         task = store.get_task("done")
         assert task.review_round == 2
         assert store.get_decision("done", 1, review_round=2) is None
-        token = again["url"].rsplit("/r/", 1)[1]
-        resolved, payload, error = resolve_token(store, token)
+        ident = unquote(again["url"].rsplit("/r/", 1)[1])
+        resolved, payload, error = resolve_review_target(store, ident)
     finally:
         store.close()
     assert error == ""
@@ -362,7 +365,8 @@ def test_reject_submission_stays_in_history_while_task_is_requeued(tmp_path):
     assert item["status_label"] == "排队中"
     assert item["round"] == 3
     assert item["can_reopen"] is False
-    assert item["url"].startswith("/r/")
+    assert item["url"] == "/r/requeued?round=3"
+    assert "token" not in item["url"]
     assert data["days"] == [{"date": "2026-12-12", "count": 1}]
 
 
@@ -398,3 +402,54 @@ def test_console_js_keeps_iframe_panel_and_history_status_consistent():
     assert "list.hidden = frameOpen;" in js
     assert "empty.hidden = frameOpen || items.length + history.length > 0;" in js
     assert "it.can_reopen" in js
+
+
+def test_fixed_review_url_uses_product_name_and_current_round(tmp_path):
+    """审核页固定地址 /r/<款名> 不带 token：默认打开当前轮次，可查历史轮次。"""
+    from dataclasses import asdict
+
+    from pipeline.select import Selection
+
+    server, db = _make(tmp_path)
+    server.cfg.variants = ["iron"]
+    now = time.time() - time.timezone
+    tid = "商品素材库_拉达双面穿羽绒外套"
+    product = "拉达双面穿羽绒外套"
+    store = Store(db)
+    try:
+        store.upsert_task(Task(tid, product, "dir", state.AWAITING_REVIEW, 1, "fp", now,
+                               review_round=2))
+        store.put_selection(
+            "selected", tid, 1,
+            asdict(Selection("a.png", [], category="top", material="cotton")), now)
+    finally:
+        store.close()
+
+    items = server.reviews()["items"]
+    assert items[0]["url"] == f"/r/{quote(product, safe='')}"
+    assert "token" not in items[0]["url"]
+
+    body, error = server.review_page(product)
+    assert error == "" and body is not None
+
+    manifest, error = server.review_manifest(product)
+    assert error == "" and manifest["round"] == 2 and manifest["product"] == product
+
+    old, error = server.review_manifest(product, round_no=1)
+    assert error == "" and old["round"] == 1 and old["can_submit"] is False
+
+
+def test_resolve_review_target_accepts_legacy_token(tmp_path):
+    """旧版已发出的 /r/<一次性token> 链接仍然能解析到对应任务。"""
+    _server, db = _make(tmp_path)
+    store = Store(db)
+    try:
+        store.upsert_task(Task("t1", "p1", "dir", state.AWAITING_REVIEW, 1, "fp", 0.0,
+                               review_round=1))
+        store.append_event("t1", "review_link", json.dumps({
+            "version": 1, "round": 1, "token": "old-token",
+            "expires_at": time.time() + 3600}), 0.0)
+        task, payload, error = resolve_review_target(store, "old-token")
+    finally:
+        store.close()
+    assert error == "" and task.task_id == "t1" and payload["round"] == 1

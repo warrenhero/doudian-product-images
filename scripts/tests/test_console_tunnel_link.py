@@ -25,25 +25,25 @@ def _server(tmp_path, *, running: bool, url: str) -> ConsoleServer:
     return server
 
 
-def test_tunnel_status_carries_access_token(tmp_path):
-    """隧道在跑时，页面拿到的 access_url 必须是带口令的公网地址，而不是裸地址。"""
+def test_tunnel_status_url_has_no_token(tmp_path):
+    """隧道在跑时，页面拿到的 access_url 是公网地址，不带 token。"""
     server = _server(tmp_path, running=True, url="https://abc.tunnelmole.net/")
 
     status = server.tunnel_status()
 
-    assert status["access_url"] == "https://abc.tunnelmole.net/?token=tok-abc"
+    assert status["access_url"] == "https://abc.tunnelmole.net/"
 
 
 def test_tunnel_status_without_running_has_no_link(tmp_path):
-    """隧道没跑时不要给出带口令的链接，免得分享出去打不开。"""
+    """隧道没跑时不要给出链接，免得分享出去打不开。"""
     server = _server(tmp_path, running=False, url="")
 
     assert server.tunnel_status()["access_url"] == ""
 
 
 def test_pinned_domain_works_without_tunnel(tmp_path):
-    """配了固定域名就不依赖隧道：隧道停着，分享链接照样可用。"""
+    """配了固定域名就不依赖隧道：隧道停着，分享链接照样可用且不带 token。"""
     server = _server(tmp_path, running=False, url="")
     server.cfg.review.base_url = "https://images.example.com"
 
-    assert server.tunnel_status()["access_url"] == "https://images.example.com/?token=tok-abc"
+    assert server.tunnel_status()["access_url"] == "https://images.example.com/"

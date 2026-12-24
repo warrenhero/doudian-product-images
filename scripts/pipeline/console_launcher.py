@@ -11,7 +11,6 @@ import secrets
 import subprocess
 import sys
 import time
-import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -35,16 +34,12 @@ def tunnel_enabled(cfg) -> bool:
     return bool(getattr(review, "tunnel_enabled", False))
 
 
-def token_required(cfg) -> bool:
-    """绑非回环地址必须带口令；配置显式给了 token_required 则以配置为准。
+def token_required(cfg) -> bool:  # noqa: ARG001
+    """控制台完全免口令：所有地址都不带 token，直接打开即可。
 
-    回环监听但启用了公网隧道时同样必须带口令，否则隧道会把无鉴权控制台暴露到公网。
+    历史版本按监听地址/隧道决定是否要求口令，现改为始终不要求；保留函数供调用方兼容。
     """
-    flag = getattr(cfg.console, "token_required", None)
-    if flag is not None:
-        return bool(flag)
-    host = str(getattr(cfg.console, "host", ""))
-    return host not in LOOPBACK_HOSTS or tunnel_enabled(cfg)
+    return False
 
 
 def console_token(cfg) -> str:
@@ -119,29 +114,19 @@ def local_url(cfg) -> str:
     """本机回环链接：托盘打开页面一律用它，公网隧道地址失效也不影响本机使用。
 
     端口固定 8765；监听具体网卡地址时改用该地址（回环不一定可达），
-    通配地址仍按 127.0.0.1；需要口令时带上。
+    通配地址仍按 127.0.0.1；地址固定、不带 token。
     """
     host = str(getattr(cfg.console, "host", "127.0.0.1"))
     if host in ("0.0.0.0", "::", ""):
         host = "127.0.0.1"
     elif host in LOOPBACK_HOSTS - {"127.0.0.1"}:
         host = "127.0.0.1"
-    url = f"http://{host}:{UNIFIED_PORT}/"
-    if token_required(cfg):
-        token = console_token(cfg)
-        if token:
-            url += "?token=" + urllib.parse.quote(token)
-    return url
+    return f"http://{host}:{UNIFIED_PORT}/"
 
 
 def lan_url(cfg) -> str:
     """局域网链接：给同一 Wi-Fi 下的其他机器用，不依赖公网隧道和固定域名。"""
-    url = base_url(cfg) + "/"
-    if token_required(cfg):
-        token = console_token(cfg)
-        if token:
-            url += "?token=" + urllib.parse.quote(token)
-    return url
+    return base_url(cfg) + "/"
 
 
 def tunnel_url(cfg) -> str:
@@ -155,21 +140,16 @@ def tunnel_url(cfg) -> str:
 
 
 def access_url(cfg) -> str:
-    """带口令的完整链接，可直接发给手机或远程审核人。
+    """控制台完整链接，可直接发给手机或远程审核人；地址固定、不带 token。
 
     优先用配置的稳定公网域名（review.base_url），其次隧道地址（仅在启用隧道时），
-    否则退回局域网地址；非回环监听或启用隧道时必须带口令。
+    否则退回局域网地址。
     """
     base = str(getattr(getattr(cfg, "review", None), "base_url", "") or "")
     public = base.strip().rstrip("/") or (
         tunnel_url(cfg) if tunnel_enabled(cfg) else ""
     )
-    url = (public or base_url(cfg)) + "/"
-    if public or token_required(cfg):
-        token = console_token(cfg)
-        if token:
-            url += "?token=" + urllib.parse.quote(token)
-    return url
+    return (public or base_url(cfg)) + "/"
 
 
 def is_up(url: str, timeout: float = 1.0) -> bool:
@@ -185,17 +165,12 @@ def local_base() -> str:
     return f"http://127.0.0.1:{UNIFIED_PORT}"
 
 
-def _api_url(cfg, path: str) -> str:
-    url = local_base() + path
-    if token_required(cfg):
-        token = console_token(cfg)
-        if token:
-            url += "?token=" + urllib.parse.quote(token)
-    return url
+def _api_url(cfg, path: str) -> str:  # noqa: ARG001
+    return local_base() + path
 
 
 def api_get(cfg, path: str, timeout: float = 10.0) -> dict:
-    """调用本机控制台 GET 接口，自动带口令。"""
+    """调用本机控制台 GET 接口（免口令）。"""
     with _OPENER.open(_api_url(cfg, path), timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8") or "{}")
 
@@ -237,7 +212,7 @@ def probe_urls(cfg) -> list[str]:
 
 
 def ensure(cfg, config_path: Path, python: str | None = None) -> tuple[str, str]:
-    """确保面板在跑；返回 (带口令的地址, 状态)。
+    """确保面板在跑；返回 (控制台地址, 状态)。
 
     状态：`disabled`（配置关闭）、`running`（已在跑）、`started`（本次拉起）、
     `unavailable`（端口被占或启动失败，链接仍然返回，便于提示用户）。

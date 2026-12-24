@@ -308,13 +308,17 @@ def test_progress_and_declaration_order_under_concurrency(tmp_path):
     assert active["max"] >= 2
 
 
-def test_brand_avoid_prompt_and_no_reference_crop(tmp_path):
+def test_brand_hit_keeps_logo_and_avoids_it_by_crop(tmp_path):
     src = tmp_path / "src"
     _image(src / "d.jpg")
+    with Image.open(src / "d.jpg") as img:
+        from PIL import ImageDraw
+        ImageDraw.Draw(img).rectangle((80, 60, 240, 180), fill=(255, 0, 0))
+        img.save(src / "d.jpg")
     sel = _sel(main="", details=["d.jpg"], has_background={"d.jpg": True})
     hit = BrandHit(file="d.jpg", brand_id="b", brand_name="B",
                    boxes=((0.1, 0.1, 0.2, 0.2),))
-    gen_prompts, sizes, check_prompts = [], [], []
+    gen_prompts, sizes, check_prompts, crop_prompts = [], [], [], []
 
     def generate_fn(original, work_dir, prompt, tag, shape_reference=None):
         gen_prompts.append(prompt)
@@ -324,18 +328,39 @@ def test_brand_avoid_prompt_and_no_reference_crop(tmp_path):
 
     def vision_fn(prompt, images, work_dir):
         if "crop_1x1" in prompt:
+            crop_prompts.append(prompt)
             return 0, CROP
         check_prompts.append(prompt)
         return 0, _pass(_file_of(prompt))
 
+    vdir = tmp_path / "vdir"
     result = single_pass.generate(
-        src, sel, tmp_path / "vdir", tmp_path / "work", _cfg(), {},
+        src, sel, vdir, tmp_path / "work", _cfg(), {},
         generate_fn=generate_fn, vision_fn=vision_fn, variants=("iron",),
         brand_avoid={"d.jpg": hit})
-    assert "品牌标志避让" in gen_prompts[0]
+    # 生成阶段不再要求扣除商标；裁切规划提示词带上商标坐标要求避开
+    assert "品牌标志避让" not in gen_prompts[0]
     assert all(size == (800, 600) for size in sizes)
+    assert crop_prompts and "商标避让" in crop_prompts[0]
+    assert "[0.100,0.100,0.200,0.200]" in crop_prompts[0]
+    assert "不得要求擦除" in crop_prompts[0]
+    # 视觉自检仍标记品牌命中，但要求原比例成品完整保留商标
     assert check_prompts and "品牌标志避让" in check_prompts[0]
+    assert "不得移除" in check_prompts[0]
     assert result.failures == []
+
+    # 原比例成品保留红色商标；1:1 与 3:4 裁切成品都已避开该区域
+    import numpy as np
+
+    def red_count(path):
+        with Image.open(path) as img:
+            arr = np.asarray(img.convert("RGB"))
+        return int(((arr[:, :, 0] > 180) & (arr[:, :, 1] < 80)
+                    & (arr[:, :, 2] < 80)).sum())
+
+    assert red_count(vdir / "uncropped" / "d.jpg") > 0
+    for rel in ("refined/细节图-1-成品图.jpg", "detail3x4/细节图-1-成品图.jpg"):
+        assert red_count(vdir / rel) == 0, rel
 
 
 def test_crop_failure_preserves_uncropped_and_other_images_continue(tmp_path):

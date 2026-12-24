@@ -69,6 +69,28 @@ def test_verify_main_original_checks_exposure_on_visible_pixels_only(tmp_path):
     assert "exposure" in v.failed
 
 
+def test_verify_main_original_accepts_transparent_dark_subject(tmp_path):
+    # 白底深藏蓝衣物：透明成品只看主体亮度，不能拿原图整图（含白底）均值把深色衣物判成废片
+    orig = _scene(tmp_path / "orig.jpg", (232, 232, 235), shape=(38, 40, 53))
+    dark = _transparent(tmp_path / "dark.png", color=(38, 40, 53, 255))
+    v = verify.verify_main_original(dark, orig, {}, "shirt")
+    assert v.passed is True, [r.detail for r in v.results]
+
+
+def test_verify_main_original_rejects_transparent_black_when_source_is_dark(tmp_path):
+    orig = _scene(tmp_path / "orig.jpg", (232, 232, 235), shape=(38, 40, 53))
+    black = _transparent(tmp_path / "black.png", color=(5, 5, 5, 255))
+    v = verify.verify_main_original(black, orig, {}, "shirt")
+    assert v.passed is False and "exposure" in v.failed
+
+
+def test_verify_main_original_rejects_black_opaque_background(tmp_path):
+    orig = _scene(tmp_path / "orig.jpg", (232, 232, 235), shape=(38, 40, 53))
+    black_bg = _scene(tmp_path / "black_bg.jpg", (0, 0, 0), shape=(38, 40, 53))
+    v = verify.verify_main_original(black_bg, orig, {}, "shirt")
+    assert v.passed is False and "exposure" in v.failed
+
+
 def test_verify_detail_original_has_no_size_gate(tmp_path):
     orig = _scene(tmp_path / "orig.jpg", (239, 239, 239))
     prod = _scene(tmp_path / "prod.jpg", (239, 239, 239), size=(600, 800))

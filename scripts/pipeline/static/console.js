@@ -230,6 +230,14 @@ function renderSummary(data) {
     text.textContent = svc.paused ? "已停止" : "未运行";
   }
 
+  const clearInvalid = document.getElementById("clear-invalid");
+  if (clearInvalid) {
+    const invalid = Number(data.invalid_count) || 0;
+    clearInvalid.hidden = invalid <= 0;
+    clearInvalid.disabled = invalid <= 0;
+    clearInvalid.textContent = invalid > 0 ? `清除失效款 (${invalid})` : "清除失效款";
+  }
+
   const counts = Object.fromEntries((data.groups || []).map((g) => [g.key, g.count]));
   const roll = document.getElementById("roll");
   roll.innerHTML = GROUPS.map((g) => `
@@ -253,15 +261,17 @@ function renderTasks(items) {
     const reason = t.reason
       ? `<span class="reason" title="${esc(t.reason)}">${esc(t.reason)}</span>`
       : '<span style="color:#cbd2dc">—</span>';
+    const invalidTip = t.invalid ? "款目录或原始资料已被删除，请点击「清除失效款」移除该记录" : "";
+    const invalidAttr = t.invalid ? ` disabled title="${esc(invalidTip)}"` : "";
     const retry = t.retryable
-      ? `<button class="btn btn-primary btn-mini retry" data-id="${esc(t.task_id)}">重试</button>`
+      ? `<button class="btn btn-primary btn-mini retry" data-id="${esc(t.task_id)}"${invalidAttr}>重试</button>`
       : "";
     const runNow = (t.status === "queued" || t.status === "retrying")
-      ? `<button class="btn btn-primary btn-mini run-now" data-id="${esc(t.task_id)}" data-mode="resume" title="保留已生成的图，只补没做完的部分">继续处理</button>
-         <button class="btn btn-ghost btn-mini run-now" data-id="${esc(t.task_id)}" data-mode="fresh" title="清空本款中间产物，全部重新生成">重新处理</button>`
+      ? `<button class="btn btn-primary btn-mini run-now" data-id="${esc(t.task_id)}" data-mode="resume"${t.invalid ? invalidAttr : ' title="保留已生成的图，只补没做完的部分"'}>继续处理</button>
+         <button class="btn btn-ghost btn-mini run-now" data-id="${esc(t.task_id)}" data-mode="fresh"${t.invalid ? invalidAttr : ' title="清空本款中间产物，全部重新生成"'}>重新处理</button>`
       : "";
     const rerun = t.rerunnable
-      ? `<button class="btn btn-primary btn-mini run-now" data-id="${esc(t.task_id)}" data-mode="fresh" data-rerun="1" title="整款从头重新处理">重新处理</button>`
+      ? `<button class="btn btn-primary btn-mini run-now" data-id="${esc(t.task_id)}" data-mode="fresh" data-rerun="1"${t.invalid ? invalidAttr : ' title="整款从头重新处理"'}>重新处理</button>`
       : "";
     return `<tr>
       <td class="product">${esc(t.product)}</td>
@@ -272,7 +282,7 @@ function renderTasks(items) {
         ${runNow}
         ${rerun}
         ${retry}
-        <button class="btn btn-ghost btn-mini open" data-dir="${esc(t.dir)}">目录</button>
+        <button class="btn btn-ghost btn-mini open" data-dir="${esc(t.dir)}"${invalidAttr}>目录</button>
       </div></td>
     </tr>`;
   }).join("");
@@ -2227,6 +2237,23 @@ document.getElementById("view-gallery-btn").addEventListener("click", () => setV
 document.getElementById("view-review-btn").addEventListener("click", () => setView("review"));
 document.getElementById("view-settings-btn").addEventListener("click", () => setView("settings"));
 document.getElementById("refresh").addEventListener("click", refreshCurrent);
+document.getElementById("clear-invalid")?.addEventListener("click", async (event) => {
+  const btn = event.currentTarget;
+  if (!confirm("将移除所有款目录或原始资料已被删除的失效款记录（只清理控制台记录，不会删除磁盘文件）。确定继续？")) return;
+  btn.disabled = true;
+  try {
+    const res = await api("/api/tasks/clear-invalid", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    toast(`已清除 ${res.count || 0} 个失效款`);
+    await refresh();
+  } catch (err) {
+    toast(err.message, true);
+    btn.disabled = false;
+  }
+});
 document.getElementById("health-refresh").addEventListener("click", () => loadHealth(true));
 document.getElementById("query").addEventListener("input", (e) => onQuery(e.target.value));
 document.getElementById("gal-query").addEventListener("input", (e) => onQuery(e.target.value));

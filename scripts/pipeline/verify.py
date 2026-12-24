@@ -41,6 +41,13 @@ _HIGHLIGHT_PIXEL = 250
 _HIGHLIGHT_MIN_RATIO = 0.35
 _HIGHLIGHT_EXCESS = 0.25
 
+# 透明主图对比原图时的主体口径：剔除原图里明亮中性背景（白底/浅灰墙面），
+# 避免拿含白底的原图整图均值把深色衣物判成过暗。
+_BG_LUMA_MIN = 200.0
+_BG_SAT_MAX = 25
+_BG_DROP_MIN_RATIO = 0.05
+_BG_DROP_MAX_RATIO = 0.98
+
 # 对真机标准不可用的指标：仍记录数值，但不参与整体通过判定。
 # 依据 spec §5.6 校准口径：20261201 七款美工成品通过率仅 13–34%（细节图会重新裁切，
 # 像素对齐类口径不成立），继续卡关会把人工标准本身判为不合格。
@@ -345,18 +352,50 @@ def _corner_result(product_img: Image.Image, rules: dict) -> MetricResult:
     )
 
 
+def _source_subject_values(img: Image.Image) -> np.ndarray:
+    """原图剔除明亮中性背景后的像素亮度；无 alpha 或背景占比异常时退回整图。"""
+    if _has_alpha(img):
+        return _luma_values(img)
+    small = _thumb(img, _EXPOSURE_EDGE).convert("RGB")
+    arr = np.asarray(small, dtype=np.int16)
+    gray = np.asarray(small.convert("L"), dtype=np.float32)
+    sat = arr.max(axis=2) - arr.min(axis=2)
+    keep = ~((gray > _BG_LUMA_MIN) & (sat < _BG_SAT_MAX))
+    ratio = float(keep.mean())
+    if ratio < _BG_DROP_MIN_RATIO or ratio > _BG_DROP_MAX_RATIO:
+        return _luma_values(img)
+    return gray[keep]
+
+
+def _source_luma_stats(
+    original_img: Image.Image, subject_compare: bool
+) -> tuple[float, float]:
+    """原图亮度统计：透明主图（subject_compare）按主体口径，其余整图口径。"""
+    if not subject_compare:
+        return _luma_stats(original_img)
+    values = _source_subject_values(original_img)
+    if values.size == 0:
+        return float("nan"), float("nan")
+    return float(values.mean()), float((values < _DARK_PIXEL).mean())
+
+
 def _exposure_result(
-    product_img: Image.Image, original_img: Image.Image
+    product_img: Image.Image,
+    original_img: Image.Image,
+    *,
+    subject_compare: bool = False,
 ) -> MetricResult:
     """整体曝光：成品近黑、或大面积纯黑，而原图明亮时判失败。
 
     只拦“原图明明是亮的、成品却黑掉”的情况：原图本身偏暗（深色面料/暗部特写）
-    时不做绝对亮度门控，避免误杀正常暗调细节图。
+    时不做绝对亮度门控，避免误杀正常暗调细节图。透明主图按主体口径与原图对比，
+    深色衣物（如藏青/黑色）不再被原图白底拉高均值后误判。
     """
     product_mean, product_dark = _luma_stats(product_img)
     if not np.isfinite(product_mean):
         return MetricResult("exposure", None, False, "成品全透明，没有可见主体像素")
-    original_mean, original_dark = _luma_stats(original_img)
+    transparent = subject_compare and imaging.has_real_alpha(product_img)
+    original_mean, original_dark = _source_luma_stats(original_img, transparent)
     too_dark = (
         product_mean < _EXPOSURE_FLOOR
         and original_mean >= _EXPOSURE_BRIGHT_SOURCE
@@ -395,17 +434,23 @@ def _luma_stats(img: Image.Image) -> tuple[float, float]:
 
 
 def _highlight_result(
-    product_img: Image.Image, original_img: Image.Image
+    product_img: Image.Image,
+    original_img: Image.Image,
+    *,
+    subject_compare: bool = False,
 ) -> MetricResult:
     """高光溢出：成品近白像素占比明显高于原图且占比过高时判失败。
 
     白底图/浅色底原图本身高光占比高时差值很小，不误伤；只有原图不是大面积
-    高亮、成品却被洗白时才触发。
+    高亮、成品却被洗白时才触发。透明主图按主体口径对比原图。
     """
     product = _luma_values(product_img)
     if product.size == 0:
         return MetricResult("highlight", None, None, "成品无可视像素，跳过")
-    original = _luma_values(original_img)
+    if subject_compare and imaging.has_real_alpha(product_img):
+        original = _source_subject_values(original_img)
+    else:
+        original = _luma_values(original_img)
     if original.size == 0:
         return MetricResult("highlight", None, None, "原图无可视像素，跳过")
     product_ratio = float((product >= _HIGHLIGHT_PIXEL).mean())
@@ -589,8 +634,8 @@ def verify_main_original(product: Path, original: Path, rules: dict,
         return Verdict(False, [MetricResult("size", None, False, str(exc))],
                        ["size"], [])
     results = [
-        _exposure_result(product_img, original_img),
-        _highlight_result(product_img, original_img),
+        _exposure_result(product_img, original_img, subject_compare=True),
+        _highlight_result(product_img, original_img, subject_compare=True),
     ]
     return _verdict(results)
 

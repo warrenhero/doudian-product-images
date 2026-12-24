@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import pytest
 from PIL import Image, ImageDraw
 from pipeline import single_pass
 from pipeline.config import DoubaoConfig
@@ -14,13 +15,13 @@ def _cfg():
                         work_max_edge=2000, daily_task_limit=10)
 
 
-def _image(path, bg=(255, 255, 255), size=(800, 600)):
+def _image(path, bg=(255, 255, 255), size=(800, 600), shape=(30, 60, 200)):
     path.parent.mkdir(parents=True, exist_ok=True)
     img = Image.new("RGB", size, bg)
     w, h = size
     ImageDraw.Draw(img).rectangle(
         (round(w * 0.25), round(h * 0.25), round(w * 0.75), round(h * 0.75)),
-        fill=(30, 60, 200))
+        fill=shape)
     img.save(path)
     return path
 
@@ -113,23 +114,158 @@ def test_opaque_main_output_is_not_rejected_for_missing_transparency(tmp_path, m
         assert img.size == (1200, 1200) and img.mode == "RGBA"
 
 
+def test_main_black_background_output_is_keyed_and_passes_once(tmp_path, monkeypatch):
+    from pipeline import single_pass as sp_mod
+
+    def fake_up(img, edge):
+        scale = edge / max(img.size)
+        return img.resize((max(1, round(img.width * scale)),
+                           max(1, round(img.height * scale))),
+                          Image.Resampling.LANCZOS)
+
+    monkeypatch.setattr(sp_mod.upscale, "upscale", fake_up)
+
+    def output(_n, original):
+        img = Image.new("RGB", (800, 600), (0, 0, 0))
+        ImageDraw.Draw(img).rectangle((200, 150, 600, 450), fill=(38, 40, 53))
+        path = tmp_path / "black_bg.png"
+        img.save(path)
+        return path
+
+    result, calls, vdir = _run(tmp_path, lambda r: _image(r / "m.jpg", shape=(38, 40, 53)),
+                               name="m.jpg", main=True, output=output)
+    assert calls["gen"] == 1 and calls["vision"][0][0] == "check"
+    assert result.failures == []
+    with Image.open(vdir / "refined/主图-成品图.png") as img:
+        assert img.mode == "RGBA" and img.getpixel((0, 0))[3] == 0
+        assert img.getpixel((600, 600))[3] > 0
+
+
+def test_main_white_background_output_is_keyed_and_passes_once(tmp_path, monkeypatch):
+    from pipeline import single_pass as sp_mod
+
+    def fake_up(img, edge):
+        scale = edge / max(img.size)
+        return img.resize((max(1, round(img.width * scale)),
+                           max(1, round(img.height * scale))),
+                          Image.Resampling.LANCZOS)
+
+    monkeypatch.setattr(sp_mod.upscale, "upscale", fake_up)
+
+    def output(_n, original):
+        img = Image.new("RGB", (800, 600), (254, 254, 254))
+        ImageDraw.Draw(img).rectangle((200, 150, 600, 450), fill=(38, 40, 53))
+        path = tmp_path / "white_bg.png"
+        img.save(path)
+        return path
+
+    result, calls, vdir = _run(tmp_path, lambda r: _image(r / "m.jpg", shape=(38, 40, 53)),
+                               name="m.jpg", main=True, output=output)
+    assert calls["gen"] == 1 and result.failures == []
+    with Image.open(vdir / "refined/主图-成品图.png") as img:
+        assert img.mode == "RGBA" and img.getpixel((0, 0))[3] == 0
+        assert img.getpixel((600, 600))[3] > 0
+
+
+def _wide_subject_png(path, size=(1000, 600), box=(100, 100, 900, 560),
+                      fill=(38, 40, 53, 255)):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGBA", size, (0, 0, 0, 0))
+    ImageDraw.Draw(img).rectangle((box[0], box[1], box[2] - 1, box[3] - 1),
+                                  fill=fill)
+    img.save(path)
+    return path
+
+
+def test_main_3x4_extends_background_when_subject_cannot_fit(tmp_path, monkeypatch):
+    from pipeline import single_pass as sp_mod
+
+    def fake_up(img, edge):
+        scale = edge / max(img.size)
+        return img.resize((max(1, round(img.width * scale)),
+                           max(1, round(img.height * scale))),
+                          Image.Resampling.LANCZOS)
+
+    monkeypatch.setattr(sp_mod.upscale, "upscale", fake_up)
+
+    def make_original(root):
+        path = root / "m.jpg"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        img = Image.new("RGB", (1000, 600), (255, 255, 255))
+        ImageDraw.Draw(img).rectangle((100, 100, 899, 559), fill=(38, 40, 53))
+        img.save(path)
+        return path
+
+    def output(_n, _original):
+        return _wide_subject_png(tmp_path / "wide.png")
+
+    result, calls, vdir = _run(tmp_path, make_original, name="m.jpg",
+                               main=True, output=output)
+    assert calls["gen"] == 1 and result.failures == []
+    with Image.open(vdir / "refined/main3x4/主图-成品图.png") as img:
+        assert img.size == (900, 1200) and img.mode == "RGBA"
+        alpha = img.getchannel("A")
+        left, top, right, bottom = alpha.getbbox()
+        assert left > 0 and top > 0 and right < 900 and bottom < 1200
+        assert right - left == pytest.approx(900 * 0.92, abs=12)
+        assert (right - left) / (bottom - top) == pytest.approx(800 / 460, abs=0.05)
+
+
+def test_main_3x4_expands_box_to_keep_subject_within_source(tmp_path, monkeypatch):
+    from pipeline import single_pass as sp_mod
+
+    def fake_up(img, edge):
+        scale = edge / max(img.size)
+        return img.resize((max(1, round(img.width * scale)),
+                           max(1, round(img.height * scale))),
+                          Image.Resampling.LANCZOS)
+
+    monkeypatch.setattr(sp_mod.upscale, "upscale", fake_up)
+
+    def make_original(root):
+        path = root / "m.jpg"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        img = Image.new("RGB", (1000, 800), (255, 255, 255))
+        ImageDraw.Draw(img).rectangle((350, 150, 649, 599), fill=(38, 40, 53))
+        img.save(path)
+        return path
+
+    def output(_n, _original):
+        return _wide_subject_png(tmp_path / "tall.png", size=(1000, 800),
+                                 box=(350, 150, 650, 600))
+
+    # 识图模型给了偏离主体的裁切框（漏掉主体上半部分）
+    tiny_crop = '{"crop_1x1":[0.35,0.35,0.35,0.35],"crop_3x4":[0.35,0.35,0.35,0.35]}'
+    result, calls, vdir = _run(tmp_path, make_original, name="m.jpg",
+                               main=True, output=output,
+                               crop_fn=lambda n: (0, tiny_crop))
+    assert calls["gen"] == 1 and result.failures == []
+    with Image.open(vdir / "refined/main3x4/主图-成品图.png") as img:
+        assert img.size == (900, 1200) and img.mode == "RGBA"
+        alpha = img.getchannel("A")
+        left, top, right, bottom = alpha.getbbox()
+        # 竖长主体（300×450）在 3:4 画布中按高度受限完整缩放，没有被截断
+        assert (right - left) / (bottom - top) == pytest.approx(300 / 450, abs=0.05)
+        assert bottom - top >= 1100
+
+
 def test_main_3x4_is_cropped_directly_from_original_ratio_not_from_1x1(tmp_path):
     def make(r):
         p = r / "m.jpg"
         p.parent.mkdir(parents=True, exist_ok=True)
         img = Image.new("RGB", (800, 600), "white")
-        # 主体居中不贴边、四角纯白；左半红、右半蓝，便于区分两次裁切来源
-        ImageDraw.Draw(img).rectangle((100, 100, 399, 499), fill=(255, 0, 0))
-        ImageDraw.Draw(img).rectangle((400, 100, 699, 499), fill=(0, 0, 255))
+        # 主体居中不贴边、四角纯白；左半红、右半蓝，两个裁切框都完整包含主体
+        ImageDraw.Draw(img).rectangle((300, 150, 399, 449), fill=(255, 0, 0))
+        ImageDraw.Draw(img).rectangle((400, 150, 499, 449), fill=(0, 0, 255))
         img.save(p)
 
     result, _, vdir = _run(
         tmp_path, make, name="m.jpg", main=True,
-        crop_fn=lambda n: (0, '{"crop_1x1":[0.15,0.3,0.3,0.4],'
-                              '"crop_3x4":[0.55,0.23333,0.3,0.53333]}'))
+        crop_fn=lambda n: (0, '{"crop_1x1":[0.375,0.233333,0.4,0.533333],'
+                              '"crop_3x4":[0.25,0.15,0.39375,0.7]}'))
     with Image.open(vdir / "refined/main3x4/主图-成品图.png") as tall:
         r, g, b, a = tall.convert("RGBA").getpixel((450, 600))
-        assert b > 150 and r < 100 and a > 0
+        assert r > 150 and b < 100 and a > 0
 
 
 def test_upscale_runs_once_for_uncropped_and_only_on_small_crop_blocks(

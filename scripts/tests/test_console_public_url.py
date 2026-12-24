@@ -47,14 +47,14 @@ def test_settings_exposes_public_base_url(tmp_path):
 
 
 def test_saving_fixed_domain_becomes_the_shared_link(tmp_path):
-    """填了域名后，所有分享链接都走它，并且仍然带访问口令；临时隧道同时关闭。"""
+    """填了域名后，所有分享链接都走它，地址固定且不带 token；临时隧道同时关闭。"""
     server, saved = _server(tmp_path)
 
     out = server.save_public_base("https://images.example.com/")
 
     assert saved == {"review": {"base_url": "https://images.example.com",
                                 "tunnel_enabled": False}}
-    assert out["access_url"] == "https://images.example.com/?token=tok-abc"
+    assert out["access_url"] == "https://images.example.com/"
 
 
 def test_clearing_falls_back_to_auto_address(tmp_path):
@@ -64,7 +64,7 @@ def test_clearing_falls_back_to_auto_address(tmp_path):
     out = server.save_public_base("  ")
 
     assert saved == {"review": {"base_url": ""}}
-    assert out["access_url"] == "https://abc.tunnelmole.net/?token=tok-abc"
+    assert out["access_url"] == "https://abc.tunnelmole.net/"
 
 
 def test_invalid_domain_is_rejected(tmp_path):

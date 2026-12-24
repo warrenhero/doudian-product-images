@@ -4,7 +4,7 @@
   python scripts/console.py --config <工作区>/config.yaml --host 127.0.0.1
 
 页面内统一四个页签：队列、成品总览、逐图审核、系统设置。审核看板的路由
-（/r/<token>、/api/r/<token>、/media/...）与控制台已合并到同一服务，
+（/r/<款名>、/api/r/<款名>、/media/...，不带 token）与控制台已合并到同一服务，
 不再单独监听第二个端口，也不做端口重定向。
 
 执行器由本进程内的 ServiceManager 按需启动后台线程（不再拉起 run.py 子进程、不再用
@@ -70,11 +70,7 @@ def main(argv: list[str] | None = None) -> int:
         console=dataclasses.replace(cfg.console, host=host, port=UNIFIED_PORT),
         review=dataclasses.replace(cfg.review, host=host, port=UNIFIED_PORT),
     )
-    # 口令固定进 config.yaml：暂存目录被清空后链接也不会失效
-    token = console_launcher.persist_token(cfg, path)
-    if token and not cfg.console.token:
-        cfg = dataclasses.replace(
-            cfg, console=dataclasses.replace(cfg.console, token=token))
+    # 控制台完全免口令：不再生成或写入访问口令，地址固定且不带 token
     db = state_file(cfg, DB_FILE)
     if not db.exists():
         print(f"状态库尚未创建：{db}（控制台先启动，开始处理后自动出现任务）")

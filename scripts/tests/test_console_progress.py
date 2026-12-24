@@ -33,9 +33,11 @@ def _make(tmp_path):
 
 
 def _set_status(db, status: str) -> None:
+    product = db.parent / "dir"
+    (product / "01_原始资料").mkdir(parents=True, exist_ok=True)
     store = Store(db)
     try:
-        store.upsert_task(Task("t1", "A2311", "dir", status, 1, "fp", 0.0))
+        store.upsert_task(Task("t1", "A2311", str(product), status, 1, "fp", 0.0))
     finally:
         store.close()
 
@@ -179,9 +181,11 @@ def test_run_now_route_decodes_chinese_task_id(tmp_path):
     """款名带中文时前端会做 URL 编码，接口必须解码后再查任务。"""
     server, staging, db = _make(tmp_path)
     task_id = "商品素材库_wt26101392"
+    product = db.parent / "dir"
+    (product / "01_原始资料").mkdir(parents=True, exist_ok=True)
     store = Store(db)
     try:
-        store.upsert_task(Task(task_id, "wt26101392", "dir", "queued", 1, "fp", 0.0))
+        store.upsert_task(Task(task_id, "wt26101392", str(product), "queued", 1, "fp", 0.0))
     finally:
         store.close()
 

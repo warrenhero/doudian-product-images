@@ -447,21 +447,21 @@ def _candidate_axis(limit: int, side: int, preferred: float,
     return sorted(values)
 
 
-def _search_square(W: int, H: int, side: int,
-                   forbidden: list[tuple[int, int, int, int]],
-                   preferred: tuple[float, float]) -> tuple[float, int, int] | None:
-    xs = _candidate_axis(W, side, preferred[0],
+def _search_rect(W: int, H: int, w: int, h: int,
+                 forbidden: list[tuple[int, int, int, int]],
+                 preferred: tuple[float, float]) -> tuple[float, int, int] | None:
+    xs = _candidate_axis(W, w, preferred[0],
                          [(f[0], f[2]) for f in forbidden])
-    ys = _candidate_axis(H, side, preferred[1],
+    ys = _candidate_axis(H, h, preferred[1],
                          [(f[1], f[3]) for f in forbidden])
     best: tuple[float, int, int] | None = None
     for left in xs:
         for top in ys:
-            rect = (left, top, left + side, top + side)
+            rect = (left, top, left + w, top + h)
             if _overlaps(rect, forbidden):
                 continue
-            center_x = left + side / 2.0
-            center_y = top + side / 2.0
+            center_x = left + w / 2.0
+            center_y = top + h / 2.0
             score = ((center_x - preferred[0]) ** 2 +
                      (center_y - preferred[1]) ** 2)
             if best is None or score < best[0]:
@@ -469,22 +469,31 @@ def _search_square(W: int, H: int, side: int,
     return best
 
 
+def _ratio_dims(width: int, ratio: float) -> tuple[int, int]:
+    """按宽高比 ratio（w/h）把宽度换算成整数 (w, h)。"""
+    w = max(1, int(width))
+    return w, max(1, int(round(w / ratio)))
+
+
 def avoid_crop_box(size: tuple[int, int],
                    boxes: list[tuple[float, float, float, float]]
                    | tuple[tuple[float, float, float, float], ...],
-                   preferred_center: tuple[float, float] | None = None
+                   preferred_center: tuple[float, float] | None = None, *,
+                   ratio: float = 1.0,
+                   preferred_box: tuple[int, int, int, int] | None = None
                    ) -> tuple[int, int, int, int]:
-    """计算避开 boxes（归一化 x,y,w,h）的最大方形取景窗口。
+    """计算避开 boxes（归一化 x,y,w,h）的最大取景窗口，宽高比固定为 ratio（w/h）。
 
-    优先保留最大面积并靠近 preferred_center；放不下时逐步放大取景（缩小窗口）。
+    - 传入 preferred_box（像素 left/top/right/bottom）时：原框若已避开 boxes 则原样返回；
+      否则优先保持原尺寸平移，放不下再逐步收紧取景（放大主体）。
+    - 未传 preferred_box 时：从最大窗口开始，优先保留最大面积并靠近 preferred_center。
     返回像素坐标 (left, top, right, bottom)。
     """
     W, H = int(size[0]), int(size[1])
     if W <= 0 or H <= 0:
         raise ValueError("图片尺寸无效")
+    ratio = float(ratio) if ratio and ratio > 0 else 1.0
     min_side = min(W, H)
-    pref = ((W / 2.0, H / 2.0) if preferred_center is None
-            else (float(preferred_center[0]), float(preferred_center[1])))
     margin = max(4, int(round(min_side * AVOID_MARGIN_RATIO)))
     forbidden: list[tuple[int, int, int, int]] = []
     for raw in boxes or ():
@@ -503,44 +512,70 @@ def avoid_crop_box(size: tuple[int, int],
         if x2 > x1 and y2 > y1:
             forbidden.append((x1, y1, x2, y2))
 
-    if not forbidden:
-        left = _clamp(pref[0] - min_side / 2, 0, W - min_side)
-        top = _clamp(pref[1] - min_side / 2, 0, H - min_side)
-        return (left, top, left + min_side, top + min_side)
+    max_w = min(W, int(H * ratio))
+    while max_w > 1 and round(max_w / ratio) > H:
+        max_w -= 1
+    max_h = max(1, int(round(max_w / ratio)))
 
-    floor = max(1, int(min_side * MIN_CROP_RATIO))
-    sides: list[int] = []
-    current = float(min_side)
+    if preferred_box is not None:
+        left, top, right, bottom = (int(round(v)) for v in preferred_box)
+        left = _clamp(left, 0, W - 1)
+        top = _clamp(top, 0, H - 1)
+        right = _clamp(right, left + 1, W)
+        bottom = _clamp(bottom, top + 1, H)
+        pref_box = (left, top, right, bottom)
+        pref = ((left + right) / 2.0, (top + bottom) / 2.0)
+        if not forbidden or not _overlaps(pref_box, forbidden):
+            return pref_box
+        base_w = max(1, min(right - left, max_w))
+    else:
+        pref = ((W / 2.0, H / 2.0) if preferred_center is None
+                else (float(preferred_center[0]), float(preferred_center[1])))
+        base_w = max_w
+        if not forbidden:
+            w, h = _ratio_dims(max_w, ratio)
+            left = _clamp(pref[0] - w / 2, 0, W - w)
+            top = _clamp(pref[1] - h / 2, 0, H - h)
+            return (left, top, left + w, top + h)
+
+    floor_w = max(1, int(max_w * MIN_CROP_RATIO))
+    widths: list[int] = []
+    current = float(base_w)
     while True:
-        side = max(1, int(round(current)))
-        if not sides or side != sides[-1]:
-            sides.append(side)
-        if side <= floor:
+        w, _h = _ratio_dims(max(1, int(round(current))), ratio)
+        if not widths or w != widths[-1]:
+            widths.append(w)
+        if w <= floor_w:
             break
         current *= 0.85
-    if sides[-1] != floor and floor < sides[-1]:
-        sides.append(floor)
+    if widths[-1] != floor_w and floor_w < widths[-1]:
+        widths.append(floor_w)
 
-    for side in sides:
-        found = _search_square(W, H, side, forbidden, pref)
+    for w in widths:
+        w, h = _ratio_dims(w, ratio)
+        if w > W or h > H:
+            continue
+        found = _search_rect(W, H, w, h, forbidden, pref)
         if found is not None:
             _, left, top = found
-            return (left, top, left + side, top + side)
+            return (left, top, left + w, top + h)
 
     # 极端情况（标志框几乎铺满整图）：选重叠面积最小的窗口兜底
-    side = max(1, min(min_side, max(floor, min_side // 2)))
+    fallback_w = max(1, min(max_w, max(floor_w, max_w // 2)))
+    w, h = _ratio_dims(fallback_w, ratio)
+    w, h = min(w, W), min(h, H)
     best: tuple[int, float, int, int] | None = None
     for ix in range(9):
-        left = int(round((W - side) * ix / 8))
+        left = int(round((W - w) * ix / 8))
         for iy in range(9):
-            top = int(round((H - side) * iy / 8))
-            rect = (left, top, left + side, top + side)
+            top = int(round((H - h) * iy / 8))
+            rect = (left, top, left + w, top + h)
             overlap = sum(_intersection_area(rect, other) for other in forbidden)
-            center_x, center_y = left + side / 2, top + side / 2
+            center_x, center_y = left + w / 2, top + h / 2
             distance = ((center_x - pref[0]) ** 2 + (center_y - pref[1]) ** 2)
             score = (overlap, distance, left, top)
             if best is None or score < best:
                 best = score
     assert best is not None
     _, _, left, top = best
-    return (left, top, left + side, top + side)
+    return (left, top, left + w, top + h)

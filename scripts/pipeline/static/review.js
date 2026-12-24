@@ -1,4 +1,6 @@
-const token = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '');
+const ident = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '');
+const round = new URLSearchParams(location.search).get('round');
+const apiBase = `/api/r/${encodeURIComponent(ident)}` + (round ? `?round=${encodeURIComponent(round)}` : '');
 let data = null;
 let busy = false;
 
@@ -215,7 +217,7 @@ async function submit() {
   busy = true;
   $('#submit').disabled = true;
   try {
-    const resp = await fetch(`/api/r/${encodeURIComponent(token)}`, {
+    const resp = await fetch(apiBase, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -264,7 +266,7 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal
 
 (async () => {
   try {
-    const resp = await fetch(`/api/r/${encodeURIComponent(token)}`);
+    const resp = await fetch(apiBase);
     const out = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(out.error || `加载失败（${resp.status}）`);
     data = out;

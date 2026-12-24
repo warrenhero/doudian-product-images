@@ -6,6 +6,8 @@
 
 from pathlib import Path
 
+import cv2
+import numpy as np
 from PIL import Image, ImageColor, ImageOps
 
 # 细节图上下留白固定纯白，不随细节图背景色变化
@@ -56,3 +58,133 @@ def pad_detail_image(img: Image.Image, padding) -> Image.Image:
     content = ImageOps.fit(img.convert("RGB"), (width, content_h),
                            Image.Resampling.LANCZOS)
     return detail_canvas(content, (width, height), (pad_top, pad_bottom))
+
+
+# 纯色底识别/抠图参数：边缘环带内与中位色最大通道差不超过 tolerance 视为同一底色
+_PLAIN_BG_TOLERANCE = 12
+_PLAIN_BG_BORDER = 4
+_PLAIN_BG_MIN_RATIO = 0.8
+_KEY_BG_TOLERANCE = 18
+_KEY_MIN_FG_RATIO = 0.05
+_KEY_MAX_FG_RATIO = 0.92
+_KEY_MIN_COMPONENT_RATIO = 0.002
+
+
+def has_real_alpha(img: Image.Image) -> bool:
+    """图片是否带真实透明区域（存在 alpha<250 的像素）。"""
+    if "A" not in img.getbands() and not (
+            img.mode == "P" and "transparency" in img.info):
+        return False
+    alpha = np.asarray(img.convert("RGBA"))[:, :, 3]
+    return bool(int(alpha.min()) < 250)
+
+
+def subject_bbox(img: Image.Image, *,
+                 min_component_ratio: float = 0.002
+                 ) -> tuple[int, int, int, int] | None:
+    """真实透明主体的外接框 (left, top, right, bottom，右/下开区间)。
+
+    按 alpha>0 取连通域并忽略小噪点（如透明角落的零星残点），无真实透明或
+    没有足够大的主体时返回 None。
+    """
+    if not has_real_alpha(img):
+        return None
+    alpha = np.asarray(img.convert("RGBA"))[:, :, 3]
+    mask = (alpha > 0).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if count <= 1:
+        return None
+    min_area = max(16, int(mask.size * min_component_ratio))
+    keep = np.zeros_like(mask)
+    for index in range(1, count):
+        if stats[index, cv2.CC_STAT_AREA] >= min_area:
+            keep[labels == index] = 1
+    if not keep.any():
+        return None
+    ys, xs = np.nonzero(keep)
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
+def plain_background_color(
+    rgb: np.ndarray,
+    *,
+    tolerance: int = _PLAIN_BG_TOLERANCE,
+    border: int = _PLAIN_BG_BORDER,
+    min_ratio: float = _PLAIN_BG_MIN_RATIO,
+) -> tuple[int, int, int] | None:
+    """四周边缘基本为同一纯色时返回该中位色；否则返回 None。"""
+    arr = np.asarray(rgb)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return None
+    height, width = arr.shape[:2]
+    if height < 2 * border + 1 or width < 2 * border + 1:
+        return None
+    arr = arr[:, :, :3].astype(np.int16)
+    ring = np.concatenate([
+        arr[:border].reshape(-1, 3), arr[-border:].reshape(-1, 3),
+        arr[:, :border].reshape(-1, 3), arr[:, -border:].reshape(-1, 3),
+    ])
+    median = np.median(ring, axis=0)
+    close = np.abs(ring - median).max(axis=1) <= tolerance
+    if float(close.mean()) < min_ratio:
+        return None
+    return tuple(int(round(v)) for v in median)
+
+
+def key_plain_background(img: Image.Image) -> Image.Image | None:
+    """把不透明的纯黑/纯白等纯色底抠成真实透明 RGBA；不满足条件返回 None。
+
+    只移除与图像边界连通的背景色区域，避免误抠主体内部同色部件；孤立小噪点
+    按连通域面积过滤；边缘 1px 做抗锯齿并按背景色反解溢色。
+    """
+    if not isinstance(img, Image.Image):
+        return None
+    rgba = img.convert("RGBA")
+    if has_real_alpha(rgba):
+        return None
+    rgb = np.asarray(rgba)[:, :, :3]
+    bg = plain_background_color(rgb)
+    if bg is None:
+        return None
+    bg_arr = np.array(bg, dtype=np.int16)
+    diff = np.abs(rgb.astype(np.int16) - bg_arr).max(axis=2)
+
+    near_bg = (diff <= _KEY_BG_TOLERANCE).astype(np.uint8)
+    _, labels = cv2.connectedComponents(near_bg, connectivity=4)
+    border_labels = set(np.unique(np.concatenate([
+        labels[0], labels[-1], labels[:, 0], labels[:, -1]])).tolist())
+    border_labels.discard(0)
+    if not border_labels:
+        return None
+    bg_mask = np.isin(labels, list(border_labels))
+    fg = (~bg_mask).astype(np.uint8)
+
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    if count <= 1:
+        return None
+    min_area = max(64, int(fg.size * _KEY_MIN_COMPONENT_RATIO))
+    keep = np.zeros_like(fg)
+    for index in range(1, count):
+        if stats[index, cv2.CC_STAT_AREA] >= min_area:
+            keep[labels == index] = 1
+    fg_ratio = float(keep.mean())
+    if fg_ratio < _KEY_MIN_FG_RATIO or fg_ratio > _KEY_MAX_FG_RATIO:
+        return None
+
+    core = cv2.erode(keep, np.ones((3, 3), np.uint8))
+    alpha = cv2.GaussianBlur(keep.astype(np.float32), (3, 3), 0.8)
+    alpha = np.where(core > 0, 1.0, alpha)
+    alpha = np.where(alpha < 0.02, 0.0, alpha)
+    alpha = np.clip(alpha, 0.0, 1.0)
+
+    a3 = alpha[:, :, None]
+    source = rgb.astype(np.float32)
+    recovered = (source - (1.0 - a3) * bg_arr.astype(np.float32)) / np.maximum(a3, 0.2)
+    out_rgb = np.where(
+        (a3 > 0.0) & (a3 < 0.999), np.clip(recovered, 0.0, 255.0), source)
+    out_rgb = np.where(a3 <= 0.0, 0.0, out_rgb)
+    out = np.dstack([
+        np.clip(out_rgb, 0.0, 255.0).round().astype(np.uint8),
+        (alpha * 255.0).round().astype(np.uint8),
+    ])
+    return Image.fromarray(out)

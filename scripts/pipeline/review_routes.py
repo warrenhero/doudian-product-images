@@ -11,12 +11,13 @@ import time
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from . import state
 from .callbacks import CardAction
 from .orchestrator import Orchestrator
-from .review_dashboard import (build_manifest, create_review_token, media_path,
-                               resolve_token)
+from .review_dashboard import (build_manifest, media_path, resolve_review_target,
+                               review_ident)
 from .store import Store
 
 REVIEW_HTML = Path(__file__).with_name("review_ui.html")
@@ -45,31 +46,32 @@ def _wall_time(ts: float) -> float:
 
 class ReviewRoutesMixin:
 
-    def review_page(self, token: str) -> tuple[bytes | None, str]:
+    def review_page(self, ident: str) -> tuple[bytes | None, str]:
         store = self._store()
         try:
-            task, _payload, error = resolve_token(store, token)
+            task, _payload, error = resolve_review_target(store, ident)
         finally:
             store.close()
         if task is None:
             return None, error
         return REVIEW_HTML.read_bytes(), ""
 
-    def review_manifest(self, token: str) -> tuple[dict | None, str]:
+    def review_manifest(self, ident: str,
+                        round_no: int | None = None) -> tuple[dict | None, str]:
         store = self._store()
         try:
             self._reconcile_archived(store)
-            task, payload, error = resolve_token(store, token)
+            task, payload, error = resolve_review_target(store, ident, round_no)
             if task is None:
                 return None, error
             return build_manifest(self.cfg, store, task, payload), ""
         finally:
             store.close()
 
-    def review_media(self, token: str, kind: str, name: str) -> Path | None:
+    def review_media(self, ident: str, kind: str, name: str) -> Path | None:
         store = self._store()
         try:
-            task, _payload, _error = resolve_token(store, token)
+            task, _payload, _error = resolve_review_target(store, ident)
         finally:
             store.close()
         if task is None:
@@ -77,11 +79,12 @@ class ReviewRoutesMixin:
         path = media_path(self.cfg, task, kind, name)
         return path if path is not None and path.is_file() else None
 
-    def review_submit(self, token: str, body: dict) -> tuple[int, dict]:
+    def review_submit(self, ident: str, body: dict,
+                      round_no: int | None = None) -> tuple[int, dict]:
         store = self._store()
         try:
             self._reconcile_archived(store)
-            task, payload, error = resolve_token(store, token)
+            task, payload, error = resolve_review_target(store, ident, round_no)
             if task is None:
                 return (410 if error == "expired" else 404,
                         {"error": "链接已过期" if error == "expired" else "链接无效"})
@@ -155,8 +158,6 @@ class ReviewRoutesMixin:
                     days.setdefault(day_key, set()).add(task.task_id)
                     if not start <= task.updated_at < end:
                         continue
-                    token = create_review_token(store, task, task.review_round,
-                                                self.cfg.review.token_hours)
                     items.append({
                         "task_id": task.task_id,
                         "product": task.product,
@@ -170,7 +171,7 @@ class ReviewRoutesMixin:
                         "version": task.version,
                         "round": task.review_round,
                         "updated_at": _wall_time(task.updated_at),
-                        "url": f"/r/{token}" if token else "",
+                        "url": f"/r/{quote(review_ident(task), safe='')}",
                     })
                 # 每次已提交的审核都留在历史里：打回后状态变为排队/生成中也不消失
                 for decision in decisions:
@@ -180,8 +181,6 @@ class ReviewRoutesMixin:
                     days.setdefault(day_key, set()).add(task.task_id)
                     if not start <= decided_local < end:
                         continue
-                    token = create_review_token(store, task, decision.review_round,
-                                                self.cfg.review.token_hours)
                     history.append({
                         "task_id": task.task_id,
                         "product": task.product,
@@ -192,7 +191,8 @@ class ReviewRoutesMixin:
                         "version": task.version,
                         "round": decision.review_round,
                         "decided_at": decided_at,
-                        "url": f"/r/{token}" if token else "",
+                        "url": (f"/r/{quote(review_ident(task), safe='')}"
+                                f"?round={decision.review_round}"),
                         # 仅已归档且是当前轮次决策时允许直接开启新一轮复核
                         "can_reopen": (task.status == state.ARCHIVED
                                        and decision.review_round == task.review_round),
@@ -223,11 +223,8 @@ class ReviewRoutesMixin:
                                   review_round=task.review_round) is not None:
                 task = replace(task, review_round=task.review_round + 1)
                 store.upsert_task(task)
-            token = create_review_token(store, task, task.review_round,
-                                        self.cfg.review.token_hours)
-            if not token:
-                raise RuntimeError("无法创建审核链接")
-            return {"ok": True, "round": task.review_round, "url": f"/r/{token}"}
+            return {"ok": True, "round": task.review_round,
+                    "url": f"/r/{quote(review_ident(task), safe='')}"}
         finally:
             store.close()
 

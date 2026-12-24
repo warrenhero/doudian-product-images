@@ -295,6 +295,12 @@ class Store:
         ).fetchone()
         return None if row is None else Event(*row)
 
+    def delete_task(self, task_id: str) -> None:
+        """彻底移除一个任务的记录（任务、版本、决策、选择与事件流水），不触碰磁盘文件。"""
+        with self._conn:
+            for table in ("tasks", "versions", "decisions", "events", "selections"):
+                self._conn.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
+
     def consecutive_failures(self) -> int:
         """按 updated_at 倒序，统计从头开始连续 failed 的任务数。"""
         rows = self._conn.execute(

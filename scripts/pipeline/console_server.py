@@ -2,9 +2,9 @@
 
 页面路由：
   /                    四个页签的统一界面
-  /r/<token>           逐图审核页（每轮一次性 token）
-  /api/r/<token>       审核数据与提交
-  /media/<token>/...   审核图片（缩略/原图）
+  /r/<款名>            逐图审核页（固定地址，不带 token）
+  /api/r/<款名>        审核数据与提交
+  /media/<款名>/...    审核图片（缩略/原图）
   /media?path=...      成品总览缩略图
   /api/service*        执行器启停、调度与状态
   /api/scan            刷新按钮：立即扫描监听目录并登记落定新款
@@ -12,8 +12,8 @@
   /api/settings/...    飞书 chat_id 保存与测试
   /api/env/install     一键安装 Python 依赖、工作区与外部 CLI
 
-`/healthz` 免鉴权；页面与其它 API 走控制台 token/cookie。审核路由使用链接内的
-一次性 token 鉴权，保证飞书卡片链接无需额外口令即可打开。
+控制台完全免口令：页面与接口直接访问，地址固定不带 token；旧版 /r/<一次性 token>
+链接保留兼容。
 """
 
 import base64
@@ -175,7 +175,19 @@ def _failed_reason(store: Store, task_id: str) -> str:
     return ""
 
 
-def _row(store: Store, task) -> dict:
+def _is_invalid_task(cfg, task) -> bool:
+    """失效款：款目录或原始资料目录已被手动删除，重试也无法恢复（且不能重建目录）。"""
+    if task.status in state.RUNNING:
+        return False
+    root = Path(task.dir)
+    if not root.is_dir():
+        return True
+    if task.status == state.ARCHIVED:
+        return False
+    return not input_root(root, getattr(cfg, "input_dir", "01_原始资料")).is_dir()
+
+
+def _row(store: Store, task, cfg=None) -> dict:
     label = STATUS_LABELS.get(task.status, task.status)
     if (task.status == state.ARCHIVED and task.review_round
             and store.get_decision(task.task_id, task.version,
@@ -192,6 +204,7 @@ def _row(store: Store, task) -> dict:
         "review_round": task.review_round,
         "staging_only": task.staging_only,
         "dir": task.dir,
+        "invalid": bool(cfg is not None and _is_invalid_task(cfg, task)),
         "reason": _failed_reason(store, task.task_id) if task.status == state.FAILED else "",
         "retryable": task.status in RETRYABLE,
         "rerunnable": task.status == state.ARCHIVED and not task.staging_only,
@@ -529,6 +542,7 @@ class ConsoleServer(ReviewRoutesMixin):
         finally:
             store.close()
         counts = Counter(GROUP_OF.get(task.status, "other") for task in tasks)
+        invalid_count = sum(1 for task in tasks if _is_invalid_task(self.cfg, task))
         open_tasks = sorted(
             ({"task_id": task.task_id, "product": task.product,
               "status": task.status,
@@ -554,6 +568,7 @@ class ConsoleServer(ReviewRoutesMixin):
             "total": len(tasks),
             "groups": [{"key": key, "label": label, "count": counts.get(key, 0)}
                        for key, label, _ in GROUP_LABELS],
+            "invalid_count": invalid_count,
             "open_tasks": open_tasks,
             "service": service,
             "queue_paused": queue_paused,
@@ -616,7 +631,7 @@ class ConsoleServer(ReviewRoutesMixin):
                     continue
                 if query and query.lower() not in task.product.lower():
                     continue
-                rows.append(_row(store, task))
+                rows.append(_row(store, task, self.cfg))
         finally:
             store.close()
         rows.sort(key=lambda item: (-item["updated_at"], item["product"]))
@@ -630,6 +645,8 @@ class ConsoleServer(ReviewRoutesMixin):
                 raise KeyError("任务不存在")
             if task.status not in RETRYABLE:
                 raise ValueError(f"当前状态不能重试：{STATUS_LABELS.get(task.status, task.status)}")
+            if _is_invalid_task(self.cfg, task):
+                raise ValueError("款目录或原始资料已被删除，无法重试；请点击「清除失效款」移除该记录")
             orch = self._orchestrator(store)
             now = self.clock()
             # 控制台点「重试」期待立刻处理且保留已生成的图：重排与续跑标记必须一次完成，
@@ -642,6 +659,28 @@ class ConsoleServer(ReviewRoutesMixin):
             store.close()
         return {"ok": True, **self._ensure_service()}
 
+    def clear_invalid_tasks(self, task_id: str = "") -> dict:
+        """清除失效款：从状态库移除目录已被删除的任务记录，不触碰磁盘、不重建目录。"""
+        store = self._store()
+        try:
+            if task_id:
+                task = store.get_task(task_id)
+                if task is None:
+                    raise KeyError("任务不存在")
+                if not _is_invalid_task(self.cfg, task):
+                    raise ValueError("该款的目录仍然存在，不能按失效款清除")
+                targets = [task]
+            else:
+                targets = [t for t in store.list_tasks()
+                           if _is_invalid_task(self.cfg, t)]
+            cleared = []
+            for task in targets:
+                store.delete_task(task.task_id)
+                cleared.append(task.task_id)
+        finally:
+            store.close()
+        return {"ok": True, "cleared": cleared, "count": len(cleared)}
+
     def run_task_now(self, task_id: str, mode: str = "resume") -> dict:
         """对指定款放行一次越窗处理；resume 复用已有成品，fresh 清空重做。执行器没在跑时顺带启动。"""
         if mode not in ("resume", "fresh"):
@@ -651,6 +690,8 @@ class ConsoleServer(ReviewRoutesMixin):
             task = store.get_task(task_id)
             if task is None:
                 raise KeyError("任务不存在")
+            if _is_invalid_task(self.cfg, task):
+                raise ValueError("款目录或原始资料已被删除，无法处理；请点击「清除失效款」移除该记录")
             rerun = (task.status == state.ARCHIVED and mode == "fresh"
                      and not task.staging_only)
             if not rerun and not _open_task(task):
@@ -708,7 +749,7 @@ class ConsoleServer(ReviewRoutesMixin):
         return self._tunnel_payload(self.tunnel.status())
 
     def _tunnel_payload(self, status: dict) -> dict:
-        """补上带口令的分享链接：配了固定域名就一直可用，不依赖隧道是否在跑。"""
+        """补上分享链接（固定地址、不带 token）：配了固定域名就一直可用，不依赖隧道是否在跑。"""
         status = dict(status)
         pinned = bool(str(self.cfg.review.base_url or "").strip())
         usable = pinned or (status.get("running") and status.get("url"))
@@ -1707,8 +1748,12 @@ def _handler(server: ConsoleServer):
                     "口令见暂存目录（staging.root）的 console_token.txt。\n").encode("utf-8")
             self._send(401, body, "text/plain; charset=utf-8")
 
+        def _review_round(self, query) -> int | None:
+            raw = (query.get("round") or [""])[0].strip()
+            return int(raw) if raw.isdigit() else None
+
         def _review_get(self, path: str, query) -> None:
-            """审核路由：token 在链接里，独立于控制台口令。"""
+            """审核路由：固定款标识（或旧版 token）在路径里，免口令直接打开。"""
             if path.startswith("/r/"):
                 body, error = server.review_page(unquote(path[len("/r/"):]))
                 if body is None:
@@ -1719,7 +1764,8 @@ def _handler(server: ConsoleServer):
                 self._send(200, body, "text/html; charset=utf-8")
                 return
             if path.startswith("/api/r/"):
-                data, error = server.review_manifest(unquote(path[len("/api/r/"):]))
+                data, error = server.review_manifest(
+                    unquote(path[len("/api/r/"):]), self._review_round(query))
                 if data is None:
                     self._json(410 if error == "expired" else 404,
                                {"error": "链接已过期" if error == "expired" else "链接无效"})
@@ -1730,8 +1776,8 @@ def _handler(server: ConsoleServer):
             if len(bits) != 3:
                 self._send(404, b"not found", "text/plain; charset=utf-8")
                 return
-            token, kind, name = unquote(bits[0]), bits[1], unquote(bits[2])
-            file = server.review_media(token, kind, name)
+            ident, kind, name = unquote(bits[0]), bits[1], unquote(bits[2])
+            file = server.review_media(ident, kind, name)
             if file is None:
                 self._send(404, b"not found", "text/plain; charset=utf-8")
                 return
@@ -1915,7 +1961,9 @@ def _handler(server: ConsoleServer):
                     if not isinstance(body, dict):
                         self._json(400, {"error": "请求体必须是 JSON 对象"})
                         return
-                    code, data = server.review_submit(unquote(path[len("/api/r/"):]), body)
+                    code, data = server.review_submit(
+                        unquote(path[len("/api/r/"):]), body,
+                        self._review_round(parse_qs(parts.query)))
                     self._json(code, data)
                 except (ValueError, UnicodeDecodeError) as exc:
                     self._json(400, {"error": f"请求格式错误：{exc}"})
@@ -1936,6 +1984,11 @@ def _handler(server: ConsoleServer):
                     return
                 if path == "/api/tasks/run-all":
                     self._json(200, server.run_all_unfinished())
+                    return
+                if path == "/api/tasks/clear-invalid":
+                    body = self._read_body()
+                    self._json(200, server.clear_invalid_tasks(
+                        str(body.get("task_id") or "")))
                     return
                 if path.startswith("/api/tasks/") and path.endswith("/run-now"):
                     # 款名可能是中文，前端按 URL 编码传过来，先解码再查任务

@@ -645,6 +645,12 @@ class Orchestrator:
     def _process(self, tid: str, now: float) -> None:
         task = self.store.get_task(tid)
         product_dir = Path(task.dir)
+        # 款目录或原始资料被手动删除后绝不再重建空骨架，直接报错让任务保持失败
+        if not product_dir.is_dir():
+            raise FileNotFoundError(f"款目录已不存在（可能已被手动删除）：{product_dir}")
+        source_dir = input_root(product_dir, self.cfg.input_dir)
+        if not source_dir.is_dir():
+            raise FileNotFoundError(f"原始资料目录不存在（可能已被手动删除）：{source_dir}")
         # 老款可能沿用了已缓存选图而跳过 intake，这里幂等补齐 02_图片处理 目录结构
         intake.ensure_layout(product_dir)
         if task.version == 0:
@@ -1699,7 +1705,10 @@ class Orchestrator:
         return self.store.get_task(tid).review_round + 1
 
     def _review_url(self, task: Task, review_round: int) -> str | None:
-        """本轮审核入口链接：优先审核表（board.review_view_url）；未启表时退回看板 token 链接。"""
+        """审核入口链接：优先审核表（board.review_view_url）；否则固定款地址 /r/<款名>。
+
+        地址不带 token，同一款以后都不再变化；review_round 参数保留兼容调用方。
+        """
         board = getattr(self.cfg, "board", None)
         if board is not None and getattr(board, "enabled", False):
             table_url = getattr(board, "review_view_url", "") or ""
@@ -1707,10 +1716,10 @@ class Orchestrator:
                 return table_url
         if not self.cfg.review.enabled:
             return None
-        from pipeline.review_dashboard import create_review_token, review_base_url
-        token = create_review_token(self.store, task, review_round,
-                                    self.cfg.review.token_hours)
-        return f"{review_base_url(self.cfg)}/r/{token}"
+        from urllib.parse import quote
+
+        from pipeline.review_dashboard import review_base_url, review_ident
+        return f"{review_base_url(self.cfg)}/r/{quote(review_ident(task), safe='')}"
 
     def _console_url(self) -> str | None:
         """统一控制台链接；关闭时不发。审核页与控制台现在是同一个 8765 应用。"""

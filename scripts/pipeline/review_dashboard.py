@@ -1,7 +1,8 @@
-"""逐图审核看板：生成每轮一次性 token、提供 HTML/JSON/图片接口。
+"""逐图审核看板：提供 HTML/JSON/图片接口。
 
-飞书送审卡里的链接形如 http://<局域网IP>:8765/r/<token>，token 只落库不入图。
-所有接口只读 staging 与本款原始资料目录；提交动作复用 Orchestrator 的卡片决策通道。
+飞书送审卡里的链接形如 http://<局域网IP>:8765/r/<款名>，地址固定、不带 token（完全免口令）；
+旧版 /r/<一次性token> 链接保留兼容。所有接口只读 staging 与本款原始资料目录；
+提交动作复用 Orchestrator 的卡片决策通道。
 """
 
 import hashlib
@@ -181,6 +182,35 @@ def resolve_token(store: Store, token: str) -> tuple[Task | None, dict, str]:
     return store.get_task(event.task_id), payload, ""
 
 
+def review_ident(task: Task) -> str:
+    """审核页固定地址里的款标识：用款名，不带 token，同一款以后地址不再变化。"""
+    return str(task.product or task.task_id)
+
+
+def resolve_review_target(store: Store, ident: str, round_no: int | None = None
+                          ) -> tuple[Task | None, dict, str]:
+    """按固定款标识或旧版一次性 token 解析审核目标。
+
+    新地址 /r/<款名> 不带 token：默认展示该款当前审核轮次，round_no 可查看历史轮次；
+    兼容旧版已发出的 /r/<token> 链接，过期后仍按原规则返回 expired。
+    """
+    task = store.get_task(ident)
+    if task is None:
+        matches = [t for t in store.list_tasks() if t.product == ident]
+        if matches:
+            task = max(matches, key=lambda t: t.updated_at)
+    if task is not None:
+        round_value = task.review_round if round_no is None else round_no
+        return task, {"token": ident, "round": round_value,
+                      "task_id": task.task_id}, ""
+    task, payload, error = resolve_token(store, ident)
+    if task is None:
+        return None, {}, error
+    if round_no is not None:
+        payload = {**payload, "round": round_no}
+    return task, payload, error
+
+
 def _events(store: Store, task_id: str, kind: str) -> list[dict]:
     return [json.loads(e.payload) for e in store.list_events(task_id) if e.kind == kind]
 
@@ -211,7 +241,7 @@ def version_dir(cfg: Config, task: Task) -> Path:
 
 
 def _media(token: str, kind: str, name: str, width: int = 0) -> str:
-    url = f"/media/{token}/{kind}/{quote(name)}"
+    url = f"/media/{quote(token, safe='')}/{kind}/{quote(name)}"
     return f"{url}?w={width}" if width else url
 
 

@@ -15,8 +15,8 @@ from typing import Callable
 
 from PIL import Image
 
-from pipeline import (crop_plan, imaging, prompts as prompt_store, seedream,
-                      upscale, verify, visual_verify)
+from pipeline import (brands, crop_plan, imaging, prompts as prompt_store,
+                      seedream, upscale, verify, visual_verify)
 from pipeline.brands import BrandHit
 from pipeline.config import DoubaoConfig
 from pipeline.doubao import (DailyLimitReached, DoubaoOccupied,
@@ -91,6 +91,7 @@ class _Job:
     index: int = 0
     has_background: bool = True
     brand_avoid: bool = False
+    brand_boxes: tuple[tuple[float, float, float, float], ...] = ()
     base_color: str = ""
     shape_ref: Path | None = None
     visual_ref: Path | None = None
@@ -212,12 +213,14 @@ def _build_jobs(selection: Selection, variants: tuple[str, ...],
         name = Path(raw).name
         background = selection.has_background.get(
             name, selection.has_background.get(raw, True))
+        hit = hits.get(name)
         for variant in variants:
             jobs.append(_Job(
                 kind="detail", label="细节图", variant=variant, name=name,
                 key=f"detail:{index}", stem=f"细节图-{index}-{variant_label(variant)}",
                 original=Path(original_root) / name, index=index,
-                has_background=bool(background), brand_avoid=name in hits,
+                has_background=bool(background), brand_avoid=hit is not None,
+                brand_boxes=hit.boxes if hit else (),
             ))
     for index, raw in enumerate(_wash_names(selection), start=1):
         name = Path(raw).name
@@ -241,7 +244,8 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
     """生成循环：返回 (通过候选图，主图为 RGBA PNG 其余为 RGB, 通过时 Verdict,
     失败原因, 历次失败原因列表)。
 
-    失败时第二项为最后 Verdict。主图保留模型输出 alpha，不用内置抠图。
+    失败时第二项为最后 Verdict。主图优先使用模型输出 alpha；模型返回不透明
+    纯黑/纯白等纯色底时，程序兜底抠图转真透明，避免反复重试。
     """
     tag = job.stem
     last_feedback = ""
@@ -260,8 +264,12 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
                 prompt, tag, shape_reference=job.shape_ref)
             with imaging.open_upright(Path(product)) as img:
                 if job.kind == "main":
-                    rgb = img.convert("RGBA")
-                    rgb = _anchor_color(rgb, original, subject_only=True, tone=tone)
+                    rgba = img.convert("RGBA")
+                    if not imaging.has_real_alpha(rgba):
+                        keyed = imaging.key_plain_background(rgba)
+                        if keyed is not None:
+                            rgba = keyed
+                    rgb = _anchor_color(rgba, original, subject_only=True, tone=tone)
                     candidate = (work_dir / "candidates"
                                  / f"{_sanitize(tag)}-a{attempt}.png")
                     candidate.parent.mkdir(parents=True, exist_ok=True)
@@ -339,6 +347,31 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
     return None, last_verdict, last_feedback or "生图失败", attempt_reasons
 
 
+def _main_crop(rgb: Image.Image, box: crop_plan.CropBox,
+               canvas: tuple[int, int],
+               subject: tuple[int, int, int, int] | None) -> Image.Image:
+    """主图裁切：主体完整优先；模型框未完整包含主体时先扩框，原图放不下则扩背景画布。"""
+    if subject is not None and not crop_plan.box_contains_subject(
+            rgb.size, box, subject):
+        fixed = crop_plan.expand_box_for_subject(
+            rgb.size, box, subject, canvas[0] / canvas[1])
+        if fixed is None:
+            return crop_plan.extend_main_canvas(rgb, subject, canvas)
+        box = fixed
+    return crop_plan.crop_to(rgb, box, canvas)
+
+
+def _avoid_brand_crop(size: tuple[int, int], box: crop_plan.CropBox,
+                      brand_boxes, ratio: float) -> crop_plan.CropBox:
+    """细节图裁切避开品牌商标：原框已避开则不动，否则平移或收紧取景。"""
+    left, top, right, bottom = box.pixel_box(*size)
+    fixed = brands.avoid_crop_box(
+        size, brand_boxes, ratio=ratio, preferred_box=(left, top, right, bottom))
+    l, t, r, b = fixed
+    return crop_plan.CropBox(l / size[0], t / size[1],
+                             (r - l) / size[0], (b - t) / size[1])
+
+
 def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
              rules: dict, generate_fn: GenerateFn, vision_fn: VisionFn,
              feedback: str, root: Path, detail_bg: str,
@@ -348,7 +381,6 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
         template, part=job.label, kind=job.kind,
         has_background=job.has_background, iron=job.variant == "iron",
         color=job.color, detail_bg=detail_bg,
-        brand_avoid="prompt" if job.brand_avoid else "",
         base_color=job.base_color, shape_ref=job.shape_ref is not None)
     tone = _tone_rule(rules)
     rgb, verdict, reason, attempt_reasons = _generate_candidate(
@@ -392,7 +424,8 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
     preview_rel = "in/原图比例.jpg"
     _save_jpeg(preview, crop_dir / preview_rel, quality=90)
     crop_template = prompt_store.read(root, "crop_plan.md")
-    crop_prompt = crop_plan.build_prompt(crop_template, job.label, preview_rel)
+    crop_prompt = crop_plan.build_prompt(
+        crop_template, job.label, preview_rel, brand_boxes=job.brand_boxes)
     boxes = None
     crop_error: Exception | None = None
     for _ in range(2):
@@ -416,12 +449,13 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
     assets: list[RefinedAsset] = list(base_assets)
     try:
         if job.kind == "main":
+            subject = imaging.subject_bbox(rgb)
             stem_name = f"{job.stem}.png"
             target = vdir / REFINED_DIR / stem_name
             if not target.parent.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
-            img1 = crop_plan.crop_to(
-                rgb, boxes[crop_plan.CROP_1X1], MAIN_CANVAS)
+            img1 = _main_crop(
+                rgb, boxes[crop_plan.CROP_1X1], MAIN_CANVAS, subject)
             if img1.mode != "RGBA":
                 img1 = img1.convert("RGBA")
             img1.save(target, "PNG", dpi=(300, 300))
@@ -430,8 +464,8 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
             tall_target = vdir / REFINED_DIR / MAIN_3X4_DIR / stem_name
             if not tall_target.parent.exists():
                 tall_target.parent.mkdir(parents=True, exist_ok=True)
-            img2 = crop_plan.crop_to(
-                rgb, boxes[crop_plan.CROP_3X4], MAIN_3X4_CANVAS)
+            img2 = _main_crop(
+                rgb, boxes[crop_plan.CROP_3X4], MAIN_3X4_CANVAS, subject)
             if img2.mode != "RGBA":
                 img2 = img2.convert("RGBA")
             img2.save(tall_target, "PNG", dpi=(300, 300))
@@ -440,6 +474,15 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
             assets.append(_job_asset(job, "main", target))
             assets.append(_job_asset(job, "main3x4", tall_target))
         elif job.kind == "detail":
+            if job.brand_boxes:
+                boxes = {
+                    crop_plan.CROP_1X1: _avoid_brand_crop(
+                        rgb.size, boxes[crop_plan.CROP_1X1], job.brand_boxes,
+                        crop_plan.RATIO_1X1),
+                    crop_plan.CROP_3X4: _avoid_brand_crop(
+                        rgb.size, boxes[crop_plan.CROP_3X4], job.brand_boxes,
+                        crop_plan.RATIO_3X4),
+                }
             target = vdir / REFINED_DIR / f"{job.stem}.jpg"
             img1 = crop_plan.crop_to(rgb, boxes[crop_plan.CROP_1X1], DETAIL_CANVAS)
             _save_jpeg(img1, target)

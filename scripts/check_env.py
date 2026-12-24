@@ -126,14 +126,8 @@ def _console_service(staging: Path):
                 return None
     except Exception:
         return None
-    token = ""
     try:
-        token = (staging / "console_token.txt").read_text(encoding="utf-8").strip()
-    except OSError:
-        pass
-    url = f"{base}/api/service" + (f"?token={token}" if token else "")
-    try:
-        with opener.open(url, timeout=2) as resp:
+        with opener.open(f"{base}/api/service", timeout=2) as resp:
             data = json.loads(resp.read().decode("utf-8") or "{}")
     except Exception:
         return {"running": True, "heartbeat_age_seconds": 0, "queue": None, "current": None}

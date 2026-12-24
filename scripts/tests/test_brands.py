@@ -195,6 +195,31 @@ def test_avoid_crop_box_moves_or_zooms_away_from_logo_boxes():
     assert not (left < 200 and right > 0 and top < 200 and bottom > 0)
 
 
+def test_avoid_crop_box_keeps_preferred_box_when_already_clear():
+    size = (3000, 2000)
+    logo = (0.8, 0.1, 0.1, 0.1)
+    preferred = (0, 0, 1500, 2000)
+    assert brands.avoid_crop_box(size, [logo], ratio=0.75,
+                                 preferred_box=preferred) == preferred
+
+
+def test_avoid_crop_box_ratio_moves_or_zooms_away_from_logo():
+    # 真实案例：6000x4000 细节图，商标在右上角，3:4 与 1:1 框覆盖商标
+    size = (6000, 4000)
+    logo = (0.828, 0.125, 0.076, 0.082)
+    lx1, ly1 = logo[0] * 6000, logo[1] * 4000
+    lx2, ly2 = (logo[0] + logo[2]) * 6000, (logo[1] + logo[3]) * 4000
+    for ratio, preferred in ((0.75, (1500, 0, 3000, 2000)),
+                             (1.0, (2000, 0, 4000, 2000))):
+        result = brands.avoid_crop_box(size, [logo], ratio=ratio,
+                                       preferred_box=preferred)
+        left, top, right, bottom = result
+        assert 0 <= left < right <= 6000 and 0 <= top < bottom <= 4000
+        assert (right - left) / (bottom - top) == pytest.approx(ratio, abs=0.01)
+        # 不与商标本体区域重叠
+        assert not (left < lx2 and right > lx1 and top < ly2 and bottom > ly1)
+
+
 def test_avoid_crop_box_stays_inside_multiple_obstacles_and_prefers_center():
     W, H = 1200, 1600
     boxes = [(0.0, 0.0, 0.25, 0.2), (0.75, 0.7, 0.25, 0.3)]

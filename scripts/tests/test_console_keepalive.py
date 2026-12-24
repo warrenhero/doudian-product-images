@@ -60,9 +60,11 @@ def test_each_post_on_same_connection_reads_its_own_body(tmp_path):
     """同一长连接连续两次 POST 时，第二次必须读取自己的请求体，不能复用上次缓存。"""
     server = _serve(tmp_path)
     db = tmp_path / "db.sqlite"
+    product = tmp_path / "dir"
+    (product / "01_原始资料").mkdir(parents=True, exist_ok=True)
     store = Store(db)
     try:
-        store.upsert_task(Task("t1", "A2311", "dir", "queued", 1, "fp", 0.0))
+        store.upsert_task(Task("t1", "A2311", str(product), "queued", 1, "fp", 0.0))
     finally:
         store.close()
     try:
