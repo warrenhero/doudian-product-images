@@ -61,6 +61,13 @@ def test_template_has_no_hardcoded_absolute_paths():
         assert ":" not in value and not value.startswith(("/", "\\")), value
 
 
+def test_template_disables_daily_limit_by_default():
+    """默认每天出图次数不限制；需要限额时由工作区把 daily_task_limit 设为正整数。"""
+    data = yaml.safe_load(TEMPLATE.read_text(encoding="utf-8"))
+
+    assert data["doubao"]["daily_task_limit"] == 0
+
+
 def test_default_config_path_is_workspace_config(tmp_path, monkeypatch):
     monkeypatch.setenv(workspace.WORKSPACE_ENV, str(tmp_path))
 

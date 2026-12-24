@@ -9,7 +9,7 @@
 
 设计文档：`docs/superpowers/specs/2026-12-01-商品图自动处理链路-design.md`
 
-日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.14.md`。
+日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.15.md`。
 
 ## 目录约定（单品）
 
@@ -179,7 +179,7 @@
   本地未改过（仍等于官方基线）的文件启动时自动同步官方更新；本地改过的文件不自动覆盖。
 - **提示词修改建议（豆包）**：审核原因区点「让豆包给修改建议」，把当前品类字段、合并预览与最近
   打回/自检失败原因交给豆包（`suggest.md`），只返回摘要与建议字段；点「采用建议填入表单」仅填入
-  表单，仍需人工检查后点「保存提示词」（保存时自动留快照）；与生图共用豆包每日调用上限。
+  表单，仍需人工检查后点「保存提示词」（保存时自动留快照）；与生图共用豆包每日调用计数（`doubao.daily_task_limit`，默认 `0` 不限制）。
 - **反哺**：审核页打回原因与自动验收/视觉自检失败（`verify_failed`）按品类记入事件；提示词卡片
   下方列出当前品类最近的高频原因（原因 + 次数），可手动点「写入」追加到补充说明，或交给豆包生成修改建议。
 - **影响面**：`rules_fingerprint` 计入 `prompts/**/*.md` 与 `prompts/categories/*.md`（不含
@@ -215,9 +215,9 @@
 ```
 SKILL.md                   技能入口
 README.md                  本文件（技术细节）
-抖店商品图自动处理-使用说明-v1.6.14.md   使用手册
+抖店商品图自动处理-使用说明-v1.6.15.md   使用手册
 交付清单.md                 交给客户/管理员时的打包与装机清单
-VERSION                    当前版本号（1.6.14，发布 tag 为 vX.Y.Z）
+VERSION                    当前版本号（1.6.15，发布 tag 为 vX.Y.Z）
 .github/workflows/release.yml  推送 v*.*.* tag 时自动测试、构建并发布 GitHub Release
 app.bat                   统一命令行入口（转发到 scripts/app.py，按需定位 Python）
 安装.bat                   一键安装（依赖 + 工作区 + 计划任务；转发 app.bat install）
@@ -391,7 +391,7 @@ python scripts/run_once.py --open-console
 `work_api.py update` 只允许 supervisor 托管模式（通过 `app.py start` / `启动控制台.bat` /
 开机自启运行）；直接调试启动 `console.py` 时先 `stop` 再 `start --no-open` 后重试。
 完整自然语言映射见 `SKILL.md`「用户常用口令」，面向最终用户的通俗版本见
-`抖店商品图自动处理-使用说明-v1.6.14.md`。
+`抖店商品图自动处理-使用说明-v1.6.15.md`。
 
 ## 交付与安装
 
@@ -435,7 +435,7 @@ lark-cli 首次使用要先 `lark-cli config init --new`（输出授权链接）
 
 ## 远程更新
 
-- 版本号在根目录 `VERSION`（当前 `1.6.14`）；`scripts/pipeline/updater.py` 的
+- 版本号在根目录 `VERSION`（当前 `1.6.15`）；`scripts/pipeline/updater.py` 的
   `GITHUB_REPO` 已配置为公开仓库 `warrenhero/doudian-product-images`，也可在工作区 `config.yaml`
   的 `update.repo` 填写其他仓库（优先于代码常量）。仓库未配置或仍是占位 `OWNER/REPO` 时控制台检查更新会直接提示「未配置更新仓库」。
 - 控制台「系统设置 → 版本与更新」和页面右上角显示 GitHub 仓库链接（`update.repo` 可覆盖），
@@ -589,6 +589,12 @@ python scripts/run_once.py --max-tasks 1
 ```
 
 ## 版本变更记录
+
+### v1.6.15（2026-12-24）
+
+- 取消每日出图次数限制：`assets/config.yaml` 模板的 `doubao.daily_task_limit` 默认由 `100` 改为 `0`（`0` 表示不限制）；已有工作区按自身 `config.yaml` 运行，把同名项设为 `0` 并重启控制台即可，旧 `daily_limit.json` 计数会被忽略。
+- 使用说明同步更新：不再提示每日 100 张上限，并说明仍可通过 `doubao.daily_task_limit` 设为正整数启用每日限额。
+- 补充默认模板不限制每日次数的回归测试。
 
 ### v1.6.14（2026-12-24）
 
@@ -812,7 +818,7 @@ python scripts/run_once.py --max-tasks 1
   主图补充结构保真，要求缝线/绗线/拉链位置与粗细不变。
 - 豆包视觉自检：`pipeline/visual_verify.py` + `assets/prompts/visual_check.md`，验收后成对对比原图与成品，
   未通过并入 `Verdict`（`visual` 指标）并带问题重做，`verify.visual_check` 可关；失败只记审计不阻断交付；
-  与分类/尺码/精修共用豆包每日调用上限。
+  与分类/尺码/精修共用豆包每日调用计数（`doubao.daily_task_limit`，默认 `0` 不限制）。
 - 提示词官方模板机制：`prompts.py` 新增 `.official.json` 基线与 `template_status` / `template_detail` /
   `save_template` / `apply_official` / `three_way_merge` / `merge_official`，控制台提示词卡片支持官方模板
   状态/差异/编辑/合并/恢复默认；`classify.md`、`size.md`、`retouch.md` 等纳入控制台编辑。
