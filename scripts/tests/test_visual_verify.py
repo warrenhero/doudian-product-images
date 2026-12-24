@@ -40,6 +40,8 @@ def test_build_prompt_original_only_and_marks_multicolor_baseline():
         "generated": "in/01_gen.jpg", "reference": "in/01_ref.jpg"}])
     assert "版型基准成品" in prompt and "版型基准成品：in/01_ref.jpg" in prompt
     assert "多色版型一致性" in prompt
+    assert "不得从版型基准成品复制" in prompt
+    assert "商标" in prompt and "三角标" in prompt
     assert "3:4" not in prompt
 
 

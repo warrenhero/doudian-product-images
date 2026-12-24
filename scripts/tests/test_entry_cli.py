@@ -235,7 +235,7 @@ def test_app_bat_auto_installs_python_without_manual_prompt():
     assert "Add to PATH" not in bat
     assert "Doubao Work" in bat
 
-    guide = (root / "抖店商品图自动处理-使用说明-v1.6.13.md").read_text(encoding="utf-8")
+    guide = (root / "抖店商品图自动处理-使用说明-v1.6.14.md").read_text(encoding="utf-8")
     assert "让管理员安装 Python" not in guide
     assert "不需要你手动安装 Python" in guide
     assert "帮我修复抖店商品图的安装环境" in guide

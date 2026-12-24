@@ -52,3 +52,10 @@ def test_ensure_prompts_upgrades_unmodified_official_template_but_keeps_edits(tm
     (newer / "visual_check.md").write_text("再新版\n", encoding="utf-8")
     prompts.ensure_prompts(root, newer)
     assert (root / "visual_check.md").read_text(encoding="utf-8") == "客户自定义\n"
+
+
+def test_visual_check_rejects_logos_copied_from_multicolor_baseline():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("三角标", "版型基准成品上有、而该项原图没有", "视为凭空新增",
+                 "不得以版型基准成品为准"):
+        assert word in text, word

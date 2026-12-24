@@ -145,3 +145,11 @@ def test_brand_avoid_and_shape_reference_prompts():
     assert "红色" in shaped and "蓝色" in shaped
     assert "只把" in shaped or "只将" in shaped
     assert "in/成品参考.jpg" not in shaped
+
+
+def test_multicolor_main_prompt_keeps_logos_and_prints_from_own_original():
+    shaped = _build("main", "主图", color="藏青色", base_color="棕色", shape_ref=True)
+    # 版型基准只约束版型/构图，不把主推色成品上的商标、印花复制到本颜色原图没有的位置
+    for text in ("商标", "logo", "三角标", "印花", "品牌标志",
+                 "禁止复制到成品上", "一律以本颜色 `in/参考图.jpg` 为准"):
+        assert text in shaped, text

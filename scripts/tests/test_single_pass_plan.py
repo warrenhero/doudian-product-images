@@ -162,7 +162,7 @@ def test_multicolor_primary_failure_degrades_secondary_without_cascade(tmp_path)
     assert gen_kwargs["red.jpg"] is None
     blue_checks = [p for p in vision_prompts
                    if "crop_1x1" not in p and "blue.jpg" in p]
-    assert blue_checks and "版型基准成品" not in blue_checks[0]
+    assert blue_checks and "版型基准成品：" not in blue_checks[0]
     assert any(a.kind == "main" and a.color == "蓝色" for a in result.assets)
     assert [f["file"] for f in result.failures] == ["red.jpg"]
     assert result.failures[0]["stage"] == "generate"

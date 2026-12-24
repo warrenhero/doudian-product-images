@@ -41,7 +41,9 @@ def build_prompt(template: str, category: str, pairs: list[dict]) -> str:
         if item.get("reference") and item["kind"] == "主图":
             line += ("｜多色版型一致性：是（成品必须与版型基准成品的版型、轮廓、姿势、构图、"
                      "主体大小与位置完全一致，只把颜色换成该项原图对应的颜色；"
-                     "版型改变或颜色未换对该颜色都判不合格）")
+                     "版型改变或颜色未换对该颜色都判不合格；"
+                     "商标、logo、品牌标志、三角标、印花、文字图案只按该项原图判断，"
+                     "不得从版型基准成品复制到该项原图没有这些标志的位置）")
         lines.append(line)
     return (template
             .replace("{{category}}", category or "未指定")
