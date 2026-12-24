@@ -100,10 +100,14 @@ def _thumb(img: Image.Image, edge: int) -> Image.Image:
     return rgb
 
 
+def _has_alpha(img: Image.Image) -> bool:
+    return "A" in img.getbands() or (
+        img.mode == "P" and "transparency" in img.info)
+
+
 def _rgb_on_white(img: Image.Image) -> Image.Image:
     """带 alpha 的图先合成到白底再转 RGB，避免透明区域 RGB 变黑影响指标。"""
-    if "A" in img.getbands() or (
-            img.mode == "P" and "transparency" in img.info):
+    if _has_alpha(img):
         rgba = img.convert("RGBA")
         base = Image.new("RGB", rgba.size, (255, 255, 255))
         base.paste(rgba, (0, 0), rgba)
@@ -350,6 +354,8 @@ def _exposure_result(
     时不做绝对亮度门控，避免误杀正常暗调细节图。
     """
     product_mean, product_dark = _luma_stats(product_img)
+    if not np.isfinite(product_mean):
+        return MetricResult("exposure", None, False, "成品全透明，没有可见主体像素")
     original_mean, original_dark = _luma_stats(original_img)
     too_dark = (
         product_mean < _EXPOSURE_FLOOR
@@ -367,10 +373,25 @@ def _exposure_result(
     return MetricResult("exposure", product_mean, ok, detail)
 
 
+def _luma_values(img: Image.Image) -> np.ndarray:
+    """缩略后的可见像素亮度；带 alpha 时忽略透明区域（alpha=0）。"""
+    if _has_alpha(img):
+        rgba = img.convert("RGBA")
+        if max(rgba.size) > _EXPOSURE_EDGE:
+            rgba.thumbnail((_EXPOSURE_EDGE, _EXPOSURE_EDGE), Image.Resampling.LANCZOS)
+        alpha = np.asarray(rgba.getchannel("A"))
+        gray = np.asarray(rgba.convert("RGB").convert("L"), dtype=np.float32)
+        return gray[alpha > 0]
+    gray = np.asarray(_thumb(img, _EXPOSURE_EDGE).convert("L"), dtype=np.float32)
+    return gray.ravel()
+
+
 def _luma_stats(img: Image.Image) -> tuple[float, float]:
     """缩略后的平均亮度与近黑像素占比。"""
-    gray = np.asarray(_thumb(img, _EXPOSURE_EDGE).convert("L"), dtype=np.float32)
-    return float(gray.mean()), float((gray < _DARK_PIXEL).mean())
+    values = _luma_values(img)
+    if values.size == 0:
+        return float("nan"), float("nan")
+    return float(values.mean()), float((values < _DARK_PIXEL).mean())
 
 
 def _highlight_result(
@@ -381,12 +402,12 @@ def _highlight_result(
     白底图/浅色底原图本身高光占比高时差值很小，不误伤；只有原图不是大面积
     高亮、成品却被洗白时才触发。
     """
-    product = np.asarray(
-        _thumb(product_img, _EXPOSURE_EDGE).convert("L"), dtype=np.float32
-    )
-    original = np.asarray(
-        _thumb(original_img, _EXPOSURE_EDGE).convert("L"), dtype=np.float32
-    )
+    product = _luma_values(product_img)
+    if product.size == 0:
+        return MetricResult("highlight", None, None, "成品无可视像素，跳过")
+    original = _luma_values(original_img)
+    if original.size == 0:
+        return MetricResult("highlight", None, None, "原图无可视像素，跳过")
     product_ratio = float((product >= _HIGHLIGHT_PIXEL).mean())
     original_ratio = float((original >= _HIGHLIGHT_PIXEL).mean())
     over = (
@@ -567,10 +588,9 @@ def verify_main_original(product: Path, original: Path, rules: dict,
     except (OSError, ValueError) as exc:
         return Verdict(False, [MetricResult("size", None, False, str(exc))],
                        ["size"], [])
-    product_view = _rgb_on_white(product_img)
     results = [
-        _exposure_result(product_view, original_img),
-        _highlight_result(product_view, original_img),
+        _exposure_result(product_img, original_img),
+        _highlight_result(product_img, original_img),
     ]
     return _verdict(results)
 

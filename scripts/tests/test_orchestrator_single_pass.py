@@ -7,7 +7,7 @@ from PIL import Image
 import pytest
 from pipeline import single_pass, staging, state
 from pipeline.brands import BrandHit
-from pipeline.orchestrator import Orchestrator
+from pipeline.orchestrator import Orchestrator, _read_failures
 from pipeline.refine import RefineResult, RefinedAsset
 from pipeline.select import ColorGroup, Selection
 from pipeline.store import Store, Task
@@ -29,6 +29,22 @@ def _task(tmp_path, product="p1", status=state.QUEUED):
     store = Store(tmp_path / "db.sqlite"); store.init()
     store.upsert_task(Task("t1", product, str(product_dir), status, 1, "fp", 0.0))
     return store, product_dir
+
+
+def test_read_failures_includes_attempt_history(tmp_path):
+    vdir = tmp_path / "v"
+    vdir.mkdir()
+    (vdir / "failures.json").write_text(json.dumps([{
+        "file": "m.jpg", "variant": "iron", "key": "main", "stage": "generate",
+        "reason": "袖口复制", "attempts": 4,
+        "attempt_reasons": ["整体亮度：均值 20.0", "背景有涂抹色块", "袖口复制"]}],
+        ensure_ascii=False), encoding="utf-8")
+
+    got = _read_failures(vdir)
+
+    assert len(got) == 1
+    for part in ("m.jpg", "袖口复制", "整体亮度：均值 20.0", "背景有涂抹色块"):
+        assert part in got[0]
 
 
 def test_process_uses_single_generate_entry_with_brand_avoid(tmp_path):

@@ -36,6 +36,39 @@ def test_verify_main_original_checks_exposure_without_background_gate(tmp_path):
     assert verify.verify_main_original(bad, orig, rules, "shirt").passed is False
 
 
+def _transparent(path, color=(30, 40, 220, 255), size=(800, 600),
+                 box=(200, 150, 500, 450)):
+    rgba = Image.new("RGBA", size, (0, 0, 0, 0))
+    ImageDraw.Draw(rgba).rectangle(box, fill=color)
+    rgba.save(path)
+    return path
+
+
+def test_verify_main_original_ignores_transparent_area_in_highlight(tmp_path):
+    orig = _scene(tmp_path / "orig.jpg", (200, 200, 200))
+    product = _transparent(tmp_path / "good.png")
+    v = verify.verify_main_original(product, orig, {}, "shirt")
+    assert v.passed is True
+
+
+def test_verify_main_original_rejects_fully_transparent_product(tmp_path):
+    orig = _scene(tmp_path / "orig.jpg", (200, 200, 200))
+    empty = tmp_path / "empty.png"
+    Image.new("RGBA", (800, 600), (0, 0, 0, 0)).save(empty)
+    v = verify.verify_main_original(empty, orig, {}, "shirt")
+    assert v.passed is False
+    assert v.failed == ["exposure"]
+    assert any("全透明" in r.detail for r in v.results)
+
+
+def test_verify_main_original_checks_exposure_on_visible_pixels_only(tmp_path):
+    orig = _scene(tmp_path / "orig.jpg", (220, 220, 220))
+    dark = _transparent(tmp_path / "dark.png", color=(20, 20, 20, 255))
+    v = verify.verify_main_original(dark, orig, {}, "shirt")
+    assert v.passed is False
+    assert "exposure" in v.failed
+
+
 def test_verify_detail_original_has_no_size_gate(tmp_path):
     orig = _scene(tmp_path / "orig.jpg", (239, 239, 239))
     prod = _scene(tmp_path / "prod.jpg", (239, 239, 239), size=(600, 800))

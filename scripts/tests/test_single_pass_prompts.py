@@ -24,6 +24,12 @@ def test_visual_check_rejects_uneven_or_smeared_detail_background():
     assert "细节图背景" in text and "passed:false" in text
 
 
+def test_visual_check_tolerates_faint_detail_background_tones():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    assert "肉眼能明显看出" in text
+    assert "轻微到几乎看不出的明暗过渡" in text and "不算问题" in text
+
+
 def test_crop_plan_prompt_requires_normalized_json_without_outpaint():
     text = (ROOT / "assets/prompts/crop_plan.md").read_text(encoding="utf-8")
     for word in ("{{kind}}", "{{image}}", "crop_1x1", "crop_3x4",

@@ -50,7 +50,10 @@ def _run(tmp_path, prod, **kw):
         calls["gen"] += 1
         calls["shape"].append(shape_reference)
         calls["prompts"].append(prompt)
-        return kw.get("output") or original
+        output = kw.get("output")
+        if callable(output):
+            return output(calls["gen"], original)
+        return output or original
 
     def vision_fn(prompt, images, work_dir):
         kind = "crop" if "crop_1x1" in prompt else "check"
@@ -275,6 +278,34 @@ def test_crop_plan_retry_and_failure_keeps_uncropped_only(tmp_path):
     assert (vdir2 / "uncropped/m.png").is_file()
     assert not (vdir2 / "refined/主图-成品图.png").exists()
     assert result2.assets[0].kind == "uncropped"
+
+
+def test_generate_failure_keeps_each_attempt_reason(tmp_path):
+    orig = _image(tmp_path / "src" / "m.jpg")
+    dark = tmp_path / "dark.jpg"
+    Image.new("RGB", (800, 600), (10, 10, 10)).save(dark)
+    good = _transparent(tmp_path / "good.png")
+
+    def output(attempt, _original):
+        return dark if attempt in (1, 3) else good
+
+    def check(prompt, n):
+        issue = "背景有涂抹色块" if n == 1 else "袖口复制"
+        return 0, json.dumps({"results": [{"file": "m.jpg", "passed": False,
+                                            "issues": [issue]}]})
+
+    result, calls, _ = _run(tmp_path, lambda r: orig, name="m.jpg", main=True,
+                            output=output, check_fn=check)
+
+    assert calls["gen"] == 4
+    f = result.failures[0]
+    assert f["reason"] == "袖口复制"
+    history = f["attempt_reasons"]
+    assert len(history) == 4
+    assert "整体亮度" in history[0]
+    assert "背景有涂抹色块" in history[1]
+    assert "整体亮度" in history[2]
+    assert "袖口复制" in history[3]
 
 
 def test_main_exposure_retry_feeds_back_transparency_requirement(tmp_path):

@@ -76,6 +76,22 @@ def test_manifest_reads_main3x4_and_failure_reason(tmp_path):
         vdir / "refined/main3x4/主图-成品图.png"
 
 
+def test_failure_map_includes_attempt_history(tmp_path):
+    from pipeline.review_dashboard import _failure_map
+
+    vdir = tmp_path / "v"
+    vdir.mkdir()
+    (vdir / "failures.json").write_text(json.dumps([{
+        "file": "m.jpg", "variant": "iron", "key": "main", "stage": "generate",
+        "reason": "袖口复制", "attempts": 4,
+        "attempt_reasons": ["整体亮度：均值 20.0", "袖口复制"]}],
+        ensure_ascii=False), encoding="utf-8")
+
+    reason = _failure_map(vdir)[("main", "iron")]
+
+    assert "袖口复制" in reason and "整体亮度" in reason
+
+
 def test_review_js_shows_failure_hint_instead_of_generic_empty():
     js = (ROOT / "scripts/pipeline/static/review.js").read_text(encoding="utf-8")
     assert "hint || '暂无'" in js

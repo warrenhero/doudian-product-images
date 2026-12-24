@@ -164,7 +164,7 @@ def _read_failures(vdir: Path) -> list[str]:
         return []
     if not isinstance(items, list):
         return []
-    return [f"{item.get('file', '')}：{item.get('reason', '')}"
+    return [f"{item.get('file', '')}：{single_pass.failure_text(item)}"
             for item in items if isinstance(item, dict)]
 
 

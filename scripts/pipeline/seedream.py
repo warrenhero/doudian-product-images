@@ -91,14 +91,10 @@ DEFAULT_DETAIL_BG = "#EFEFEF"
 _GREY_BG = (
     "背景是纯色 {hex}（RGB {r},{g},{b}）平涂，像一块纯色卡纸：任何位置颜色完全一致，"
     "不许出现渐变、亮斑、光晕、反光、脏点、纹理、明暗变化。去掉桌面、地板、桌沿、线缆、"
-    "书本、墙面脏点等一切杂物。\n"
+    "书本、墙面脏点等一切杂物；衣服边缘外保持同一纯色，不画投影、接触阴影或地面阴影，"
+    "主体外不要出现任何暗部。\n"
     "背景必须干净均匀：禁止任何涂抹、笔刷/笔触痕迹、修补块、色块、雾化或明暗不均；"
     "清理杂物后背景要平滑一致，不得留下可见的擦除或补画痕迹，不要把背景颜色涂到主体或主体边缘。"
-)
-_GREY_SHADOW = (
-    "阴影只在外沿很小范围：衣服边缘外只保留一圈很窄的接触阴影，从边缘向外快速、平滑地"
-    "淡出到完全消失；阴影边缘羽化值要高，过渡自然，不能有硬边或明显界线；禁止大面积投影、"
-    "禁止拉长阴影、禁止发黑的暗块。"
 )
 _KEEP_BG = "背景保持参考图原样，不换背景、不重绘背景；只处理面料本身的褶皱。"
 _WASH_BG = (
@@ -152,7 +148,7 @@ def background_text(kind: str, has_background: bool,
     if kind == "wash":
         return _WASH_BG
     if has_background:
-        return f"{_detail_bg_text(detail_bg)}\n{_GREY_SHADOW}"
+        return _detail_bg_text(detail_bg)
     return _KEEP_BG
 
 

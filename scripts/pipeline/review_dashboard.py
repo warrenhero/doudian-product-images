@@ -17,7 +17,7 @@ from urllib.parse import quote, unquote
 
 from PIL import Image
 
-from pipeline import size_chart, state
+from pipeline import single_pass, size_chart, state
 from pipeline import staging as staging_mod
 from pipeline.config import Config, UNIFIED_PORT
 from pipeline.proc import no_window
@@ -242,7 +242,7 @@ def _failure_map(vdir: Path) -> dict[tuple[str, str], str]:
             continue
         key = str(item.get("key") or "").strip()
         variant = str(item.get("variant") or "").strip()
-        reason = str(item.get("reason") or "").strip()
+        reason = single_pass.failure_text(item).strip()
         if not key or not reason:
             continue
         pair = (key, variant)

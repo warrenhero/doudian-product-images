@@ -90,6 +90,13 @@ def test_detail_background_prompt_forbids_smears_brush_marks_and_patchiness():
     assert "涂抹" not in material
 
 
+def test_detail_background_prompt_does_not_ask_for_contact_shadow():
+    prompt = _build("detail", "细节图", background=True)
+    assert "只在外沿很小范围" not in prompt
+    assert "只保留一圈" not in prompt
+    assert "不画投影、接触阴影或地面阴影" in prompt
+
+
 def test_detail_prompt_enforces_material_and_part_fidelity():
     for iron in (True, False):
         prompt = _build("detail", "细节图", iron=iron)

@@ -118,7 +118,8 @@ def _failure(job: _Job, stage: str, reason: str, attempts: int,
              assets: list[RefinedAsset] | None = None,
              verdict: verify.Verdict | None = None,
              verdict_name: str | None = None,
-             uncropped_failed: bool = False) -> _Outcome:
+             uncropped_failed: bool = False,
+             attempt_reasons: list[str] | None = None) -> _Outcome:
     record = {
         "file": job.name,
         "variant": job.variant,
@@ -129,11 +130,24 @@ def _failure(job: _Job, stage: str, reason: str, attempts: int,
     }
     if uncropped_failed:
         record["uncropped_failed"] = True
+    if attempt_reasons:
+        record["attempt_reasons"] = list(attempt_reasons)
     if verdict is None:
         verdict = _failure_verdict(verdict_name or ("crop" if stage == "crop" else "visual"),
                                    reason)
     return _Outcome(assets=list(assets or []), failure=record,
                     verdict=(job.name, verdict))
+
+
+def failure_text(item: dict) -> str:
+    """失败记录展示文本：原因之外附上历次尝试，便于追查被覆盖的过程原因。"""
+    reason = str(item.get("reason") or "")
+    history = item.get("attempt_reasons")
+    if isinstance(history, list):
+        attempts = [str(text) for text in history if str(text).strip()]
+        if any(text != reason for text in attempts):
+            return f"{reason}（历次尝试：{' → '.join(attempts)}）"
+    return reason
 
 
 def _verdict_feedback(verdict: verify.Verdict) -> str:
@@ -221,14 +235,18 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
                         root: Path, selection: Selection, work_dir: Path,
                         tone: dict, generate_fn: GenerateFn,
                         detail_bg: str, verify_rules: dict,
-                        vision_fn: VisionFn) -> tuple[Image.Image | Path | None, verify.Verdict | None, str]:
-    """生成循环：返回 (通过候选图，主图为 RGBA PNG 其余为 RGB, 通过时 Verdict, 失败原因)。
+                        vision_fn: VisionFn) -> tuple[
+                            Image.Image | Path | None, verify.Verdict | None,
+                            str, list[str]]:
+    """生成循环：返回 (通过候选图，主图为 RGBA PNG 其余为 RGB, 通过时 Verdict,
+    失败原因, 历次失败原因列表)。
 
     失败时第二项为最后 Verdict。主图保留模型输出 alpha，不用内置抠图。
     """
     tag = job.stem
     last_feedback = ""
     last_verdict: verify.Verdict | None = None
+    attempt_reasons: list[str] = []
     visual_template = (prompt_store.read(root, "visual_check.md")
                        if job.kind != "wash" else "")
     check_visual = bool(job.kind != "wash" and verify_rules.get("visual_check", True))
@@ -263,9 +281,11 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
             if exc.code in _GEN_INFRA_CODES:
                 raise
             last_feedback = f"上次生成失败：{exc}"
+            attempt_reasons.append(last_feedback)
             continue
         except Exception as exc:
             last_feedback = f"上次生成失败：{exc}"
+            attempt_reasons.append(last_feedback)
             continue
 
         if job.kind == "main":
@@ -281,6 +301,7 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
             if job.kind == "main" and "exposure" in verdict.failed:
                 last_feedback = ("主图透明背景必须为真实 alpha=0 透明，不得用黑色或深色不透明底填充；"
                                  + last_feedback)
+            attempt_reasons.append(last_feedback)
             continue
 
         if check_visual:
@@ -306,13 +327,16 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
                 output = _vision_call(vision_fn, check_prompt, image_paths, check_dir)
                 issues = visual_verify.parse_results(output, [job.name])
                 if issues is None:
-                    return None, _failure_verdict("visual", "自检结果无法解析"), "自检结果无法解析"
+                    attempt_reasons.append("自检结果无法解析")
+                    return (None, _failure_verdict("visual", "自检结果无法解析"),
+                            "自检结果无法解析", attempt_reasons)
             if job.name in issues:
                 last_feedback = "；".join(issues[job.name])
                 last_verdict = verify.with_visual_failure(verdict, last_feedback)
+                attempt_reasons.append(last_feedback)
                 continue
-        return rgb, verdict, ""
-    return None, last_verdict, last_feedback or "生图失败"
+        return rgb, verdict, "", attempt_reasons
+    return None, last_verdict, last_feedback or "生图失败", attempt_reasons
 
 
 def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
@@ -327,14 +351,15 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
         brand_avoid="prompt" if job.brand_avoid else "",
         base_color=job.base_color, shape_ref=job.shape_ref is not None)
     tone = _tone_rule(rules)
-    rgb, verdict, reason = _generate_candidate(
+    rgb, verdict, reason, attempt_reasons = _generate_candidate(
         job, base_prompt=base_prompt, feedback=feedback, root=root,
         selection=selection, work_dir=work_dir, tone=tone,
         generate_fn=generate_fn, detail_bg=detail_bg,
         verify_rules=verify_rules, vision_fn=vision_fn)
     if rgb is None:
         return _failure(job, "generate", reason, MAX_GENERATIONS,
-                        verdict=verdict or _failure_verdict("visual", reason))
+                        verdict=verdict or _failure_verdict("visual", reason),
+                        attempt_reasons=attempt_reasons)
 
     # 原比例归档单独超分；此图只用于 uncropped 落盘，不参与下面的裁切
     uncropped_filename = (main_uncropped_name(job.name)
