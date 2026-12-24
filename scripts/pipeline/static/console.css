@@ -444,7 +444,7 @@
   .tag.failed { background: var(--err-bg); color: var(--err); }
   .tag.history { background: #f2f5f9; color: var(--ink-3); }
   .row-actions {
-    display: flex; gap: 6px; row-gap: 5px; justify-content: flex-end; flex-wrap: wrap;
+    display: flex; gap: 6px; justify-content: flex-end; flex-wrap: nowrap;
   }
 
   /* ---------- 空状态 ---------- */

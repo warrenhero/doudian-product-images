@@ -706,6 +706,10 @@ class Orchestrator:
                       else "颜色数超过 4" if selection.multi_color else selection.category)
             self._text_safe(f"{task.product} {version_label(version)} 需人工处理（{reason}）")
             return
+        # 品牌识别可能要调用豆包数十秒到数分钟：先进入运行态，避免已有缓存选图时
+        # 任务在控制台仍显示「排队中」。
+        self._move(tid, state.REFINING, now)
+        flush(stage=state.REFINING)
         brand_avoid: dict = {}
         brand_check = getattr(self.deps, "brand_fn", None)
         if brand_check is not None:
@@ -723,8 +727,6 @@ class Orchestrator:
                 })
                 self._log(f"{task.product} 细节图识别到品牌标志："
                           f"{', '.join(payload)}")
-        self._move(tid, state.REFINING, now)
-        flush(stage=state.REFINING)
 
         names, feedback = self._rerun_scope(tid, version, selection)
         if fresh:

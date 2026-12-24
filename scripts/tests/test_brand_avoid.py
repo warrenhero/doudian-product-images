@@ -87,6 +87,41 @@ def test_orchestrator_runs_brand_check_before_generate_and_passes_hits(tmp_path)
     assert events[0]["brands"]["细节1.jpg"]["brand_id"] == "prada"
 
 
+def test_cached_selection_enters_running_before_slow_brand_check(tmp_path):
+    """续跑/重试已有选图时，耗时的品牌识别期间任务必须已是运行态，而非仍在排队。"""
+    from dataclasses import asdict
+    from pipeline import state
+
+    store = Store(tmp_path / "db.sqlite")
+    store.init()
+    product = tmp_path / "p1"
+    product.mkdir()
+    store.upsert_task(Task("t1", "p1", str(product), state.QUEUED, 1, "fp", 0.0))
+    selection = Selection("主图.jpg", ["细节1.jpg"], category="shirt")
+    store.put_selection("selected", "t1", 1, asdict(selection), 0.0)
+    seen: list[str] = []
+
+    def brand_fn(product_dir, selection, version):
+        seen.append(store.get_task("t1").status)
+        raise RuntimeError("stop-in-brand")
+
+    cfg = SimpleNamespace(
+        staging_root=tmp_path / "staging", input_dir="", variants=("iron",),
+        review=SimpleNamespace(enabled=False, auto_archive=False),
+        feishu=SimpleNamespace(callbacks=False))
+    deps = SimpleNamespace(
+        send_text_fn=lambda *a: "", brand_fn=brand_fn,
+        select_fn=lambda *a: pytest.fail("已有缓存选图不应重新选图"),
+        generate_fn=lambda *a, **k: pytest.fail("品牌识别失败不应进入生图"),
+        layout_fn=lambda *a: [])
+    orch = Orchestrator(cfg, store, deps, rules_fp="x", clock=lambda: 0.0)
+
+    with pytest.raises(RuntimeError, match="stop-in-brand"):
+        orch._process("t1", 0.0)
+
+    assert seen == [state.REFINING]
+
+
 def test_visual_check_prompt_mentions_brand_avoid_exception():
     template = (ROOT / "assets" / "prompts" / "visual_check.md").read_text(encoding="utf-8")
     assert "品牌标志避让" in template

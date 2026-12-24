@@ -33,7 +33,8 @@ def test_visual_check_tolerates_faint_detail_background_tones():
 def test_crop_plan_prompt_requires_normalized_json_without_outpaint():
     text = (ROOT / "assets/prompts/crop_plan.md").read_text(encoding="utf-8")
     for word in ("{{kind}}", "{{image}}", "crop_1x1", "crop_3x4",
-                 "只输出一个 JSON", "不扩画幅", "0", "1"):
+                 "只输出一个 JSON", "不扩画幅", "0", "1",
+                 "直接目视", "不要编写或运行脚本"):
         assert word in text
     assert "[x, y, w, h]" in text
 
@@ -65,3 +66,14 @@ def test_visual_check_rejects_logos_copied_from_multicolor_baseline():
     for word in ("三角标", "版型基准成品上有、而该项原图没有", "视为凭空新增",
                  "不得以版型基准成品为准"):
         assert word in text, word
+
+
+def test_visual_check_main_removes_hanger_and_tolerates_minor_alpha_edges():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("主图挂拍道具", "去除挂拍道具", "不得要求恢复挂钩",
+                 "衣架上原有的品牌字母", "衣架/挂钩上的字母随挂拍道具去除",
+                 "下文关于部件、字母、印花、品牌标志保真的通用要求，不适用于主图的衣架/挂钩及其上的字母",
+                 "不受下文「严重结构错误」及部件保真中与原图位置、遮挡关系一致要求的约束",
+                 "1～2px", "正常抗锯齿", "不算问题", "不要裁切放大", "直接输出 JSON"):
+        assert word in text, word
+    assert "恢复成原图中那根" not in text

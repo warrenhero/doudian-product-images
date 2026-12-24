@@ -17,9 +17,8 @@ from pipeline.doubao import DailyLimitReached, RunResult
 RunFn = Callable[..., RunResult]
 
 _UNCROPPED_PREAMBLE = (
-    "你现在的任务是调用 Seedream 生图模型（图生图）优化商品图。本次必须要求 Seedream 使用最高像素输出"
-    "（最高分辨率、最高质量档），只输出 1 张成品，并严格保持参考图原始宽高比与取景范围："
-    "不裁切、不扩画幅、不加边、不拉伸、不改变主体位置。"
+    "调用 Seedream 图生图（最高像素输出：最高分辨率、最高质量档）优化商品图，只输出 1 张成品；"
+    "严格保持参考图原始宽高比、取景范围与主体位置，不裁切、不扩画幅、不加边、不拉伸。"
 )
 _UNCROPPED_EXECUTION_NOTES = (
     "- 调用 Seedream 时使用最高像素输出（最高分辨率与最高质量档）；保持参考图原始宽高比，"
@@ -28,21 +27,29 @@ _UNCROPPED_EXECUTION_NOTES = (
     "保存后不要执行任何后续动作（包括二次缩放、裁切、拼接、抠图、调色、校验、压缩或重跑）。\n"
     "- 生成并保存结束立即返回。"
 )
+_MAIN_EXECUTION_NOTES = (
+    "- 调用 Seedream 图生图时使用最高像素输出（最高分辨率与最高质量档），并显式选择 Seedream 5.5；"
+    "保持参考图原始宽高比，不裁切、不扩画幅。\n"
+    "- 除保存成图、上传参考图或成图、下载并保存抠图结果、清理临时文件，以及文末流程要求的"
+    "专用抠图（MediaKit remove-image-background）外，禁止调用其他工具、禁止联网搜索、"
+    "禁止编写或运行任何其他程序或脚本；抠图后不要缩放、裁切、拼接、调色、校验或重跑。\n"
+    "- 最终透明 PNG 保存到 `out/成品图.png` 后立即返回。"
+)
 _UNCROPPED_WASH_PREAMBLE = (
     "本次必须使用最高像素输出；保持参考图原始宽高比，不裁切、不扩画幅、不加边。"
 )
 _UNCROPPED_CANVAS = {
     "main": (
         "保持参考图原始宽高比与取景范围，不裁切、不扩画幅、不加边、不拉伸；"
-        "主体位置与画面占比和参考图一致，使用最高像素直接输出。"
+        "主体位置与画面占比和参考图一致，使用最高像素输出。"
     ),
     "detail": (
         "保持参考图原始宽高比与取景范围，不裁切、不扩画幅、不加边、不拉伸；"
-        "只输出 1 张成品，展示部位、主体位置与画面占比和参考图一致，使用最高像素直接输出。"
+        "展示部位、主体位置与画面占比和参考图一致，使用最高像素输出。"
     ),
     "wash": (
         "保持参考图原始宽高比与取景范围，不裁切、不扩画幅、不加边、不拉伸；"
-        "标签位置与画面占比和参考图一致，使用最高像素直接输出。"
+        "标签位置与画面占比和参考图一致，使用最高像素输出。"
     ),
 }
 _UNCROPPED_OUTPUT_MODE = (
@@ -52,16 +59,17 @@ _UNCROPPED_OUTPUT_MODE = (
     "（例如 `out/成品图.png`、`out/成品图.jpg`），确认文件已写入后再结束；"
     "只在回复里返回图片链接不算完成。"
 )
-_UNCROPPED_CANVAS_RULE = (
-    "直接按参考图原始宽高比和构图输出，不自行裁切、加边、拉伸或改变比例；"
-    "一次性用最高像素输出到位。"
+_MAIN_OUTPUT_MODE = (
+    "- 只做一次图生图生成与一次专用抠图，直接产出 1 张透明底成品；不要反复生成、择优或换参数重试。\n"
+    "- 最终成图必须保存为当前工作目录下的 `out/成品图.png`（带 Alpha 的透明 PNG），"
+    "确认文件已写入且主体外透明后再结束；只返回图片链接不算完成。"
 )
 _UNCROPPED_COMPOSITION = {
     "main": (
         "4. 构图与主体占比、取景范围与参考图完全一致，不缩放、不换角度、不裁切、不扩画幅。"
     ),
     "detail": (
-        "4. 构图与主体占比、取景范围与参考图完全一致，不裁切、不扩画幅、不改变原始宽高比；"
+        "4. 构图与主体占比、取景范围与参考图完全一致，不缩放、不换角度、不裁切、不扩画幅；"
         "面料纹理、褶皱、缝线与部件原样保留。"
     ),
     "wash": "4. 标签位置、朝向与画面占比和参考图一致，不缩放、不旋转、不裁切、不扩画幅。",
@@ -77,16 +85,17 @@ _UNCROPPED_MULTI_COLOR_MAIN = """## 多色主图一致性（原图比例版）
 - 取景范围、原始宽高比、主体位置与画面占比仍以本颜色 `in/参考图.jpg` 为准；颜色、面料纹理、缝线、部件结构，以及商标、logo、品牌标志、三角标、印花、刺绣、文字、五金刻字等所有图案与细节，一律以本颜色 `in/参考图.jpg` 为准，只把主推色版型的颜色换成该颜色，不沿用主推色颜色，也不要复制 `in/版型参考.jpg` 的取景。
 - `in/版型参考.jpg` 上出现但本颜色 `in/参考图.jpg` 没有的商标、logo、品牌标志、三角标、印花、刺绣、文字或图案，禁止复制到成品上。"""
 _TRANSPARENT_BG = (
-    "背景是完全透明的透明背景（alpha=0）：主体以外的所有区域必须完全透明，不要画任何底色、"
-    "白底、灰底、渐变、亮斑、光晕、反光、脏点、纹理，不要出现棋盘格图案，"
-    "衣服外不要画投影，也不要画地面。"
+    "最终成品是透明背景（alpha=0）；生成阶段先使用均匀纯白（#FFFFFF）纯色底，"
+    "不要画任何场景、地面、墙面、阴影、渐变、亮斑、光晕、反光、脏点、纹理或棋盘格。"
 )
-_TRANSPARENT_MAIN_OVERRIDE = """## 透明背景输出（最高优先级）
+_TRANSPARENT_MAIN_OVERRIDE = """## 主图透明背景输出流程（最高优先级，覆盖前文冲突要求）
 
-- 成品必须输出为带透明通道的 PNG（RGBA）：主体周围背景完全透明，不铺白底/灰底/纯色底，不画棋盘格、地面或阴影。
-- 透明区域必须是真实的 alpha=0 透明通道，不是用黑色、白色或灰色不透明底填充；不得输出全不透明的黑底/暗底图。
-- 主体边缘保持干净自然，不加白边、灰边或光晕；衣服外的透明区域不要填充任何颜色。
-- 不得为了透明背景删除或改动主体、衣身、袖子、纽扣等服装本身的结构、颜色与细节。"""
+- 最终成品必须是带真实 Alpha 通道的透明 PNG（RGBA，alpha=0）：主体外完全透明，不是用黑色、白色或灰色不透明底填充，不得输出全不透明的黑底/暗底图，不得画棋盘格、地面或阴影；主体边缘干净自然，无白边、灰边或光晕。不得为了透明背景删除或改动服装本身的结构、颜色与细节；挂拍道具按「主图专项要求」去除。
+- 图生图工具不能直接输出 Alpha 时，不得只在提示词里写「透明背景生成」冒充透明，按以下两步执行：
+  1. 生成纯白底成图：调用图生图工具（image_edit）时显式传 `model_version: "seedream_5.5"`（即 Seedream 5.5，不得省略或沿用默认旧版本）；按工具要求先把 `in/参考图.jpg` 上传为可访问 URL 再传入，多色主图同时传入 `in/版型参考.jpg`。只生成 1 张成图，背景为均匀纯白 `#FFFFFF`（单一平涂，无杂物、阴影、渐变），保存到工作目录根目录（如 `raw.png`），不要放进 `out/`。不要向该工具要求透明通道，也不要在其提示词里写「透明背景生成」。
+  2. 专用抠图：对第 1 步纯白底成图执行 `mediakit-cli image remove-image-background --image-url "<第1步成图本地路径>" --scene product --output-format png`（支持本地文件路径，直接传路径即可），下载返回的 `image_url` 透明 PNG，保存为 `out/成品图.png`；不要传 `need-contour` 或 `need-crop-background`。结束后删除临时文件，`out/` 只保留最终透明成品。
+- 仅当当前图生图工具实际同时支持参考输入和透明输出参数时才可一步直出：此时必须在调用参数中开启透明输出（如 `transparent=true`），并在生图提示词末尾原样追加「透明背景生成」六个字；只写提示词或只写模型名不算开启。
+- 只生成一次、只抠图一次；不得反复生成、择优或换参数重试。"""
 DEFAULT_DETAIL_BG = "#EFEFEF"
 _GREY_BG = (
     "背景是纯色 {hex}（RGB {r},{g},{b}）平涂，像一块纯色卡纸：任何位置颜色完全一致，"
@@ -112,14 +121,13 @@ _STITCH_ZIPPER_RULES = (
 )
 _MAIN_GUIDANCE = f"""## 主图专项要求（最高优先级）
 
-- 样式遵循：尽量遵循参考图的原样与整体观感，不凭想象重新设计款式。
-- 可见信息优先：不生成参考图上看不见或不存在的细节，不臆造、不补画结构、纹理、装饰与配件。
+- 去除挂拍道具：去掉参考图中的衣架、挂钩、领标上的衣架钩等挂拍道具，成品中不得出现；被衣架/挂钩遮挡的领口内里、肩线与领标边缘按服装原有结构自然补全，不得因此改动领型、肩线或臆造其他部件。
+- 样式遵循：遵循参考图原样与整体观感，不重新设计款式；除上一条去除挂拍道具后的补全外，不生成参考图上看不见或不存在的细节，不臆造、补画。
 - 结构保真：缝线、绗线、压线、拉链、门襟、口袋、罗纹等结构的位置、走向、粗细、颜色与参考图一致，不加重、不加粗，不新增或删除缝线。
 {_STITCH_ZIPPER_RULES}
-- 版型与比例：版型保持成人款，不画成童装或幼态比例；上衣衣长、袖长、裤长、裙长、外套衣长等长短比例与参考图尽量统一，不擅自拉长或缩短。
-- 轮廓与垂感：衣袖按参考图自然顺直下垂，不要变成弧形、鼓包或向外翘起；衣身保持自然下垂感，不硬撑、不扭曲。遵循原图优先于美化，不得为了左右对称或好看而改变版型、衣袖形状与长短比例。
-- 呈现质量：产品清晰、完整、居中，真实面料质感，不塑料感、不过度平滑；配色高级克制，光影通透自然、不灰不脏不闷。
-- 场景与风格：场景与整体画风贴合目标市场审美；在保持上文背景要求（如透明背景）的前提下，不擅自更换背景或添加原图没有的道具、布景。"""
+- 版型与比例：版型保持成人款，不画成童装或幼态比例；衣长、袖长、裤长、裙长与参考图统一，不擅自拉长或缩短。
+- 轮廓与垂感：衣袖按参考图自然顺直下垂，不变成弧形、鼓包或外翘；衣身保持自然下垂感，不硬撑、不扭曲，不得为了左右对称或好看而改变版型、衣袖形状与长短比例。
+- 呈现质量：产品清晰、完整、居中，真实面料质感，不塑料感、不过度平滑；光影通透自然，配色高级克制，画风贴合目标市场审美，不添加原图没有的道具或布景。"""
 _BRAND_AVOID_UNCROPPED = """## 品牌标志避让（最高优先级，覆盖前文关于保留纽扣、部件数量与完整参考图的要求）
 
 - 参考图原始宽高比、取景范围、主体位置与画面占比必须原样保持，不裁切、不放大、不移动构图。
@@ -187,12 +195,13 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
     avoid_mode = brand_avoid if (kind == "detail" and
                                  brand_avoid in ("crop", "prompt")) else ""
     canvas = _UNCROPPED_CANVAS.get(kind, _UNCROPPED_CANVAS["main"])
-    canvas_rule = _UNCROPPED_CANVAS_RULE
     composition = _UNCROPPED_COMPOSITION.get(
         kind, _UNCROPPED_COMPOSITION["main"])
-    output_mode = _UNCROPPED_OUTPUT_MODE
+    output_mode = (_MAIN_OUTPUT_MODE if kind == "main"
+                   else _UNCROPPED_OUTPUT_MODE)
     preamble = _UNCROPPED_PREAMBLE
-    execution_notes = _UNCROPPED_EXECUTION_NOTES
+    execution_notes = (_MAIN_EXECUTION_NOTES if kind == "main"
+                       else _UNCROPPED_EXECUTION_NOTES)
     if kind == "wash":
         rendered = (_wash_template(template)
                     .replace("{{preamble}}", preamble)
@@ -203,7 +212,7 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
                     .replace("{{color}}", color or "")
                     .replace("{{output_mode}}", output_mode)
                     .replace("{{canvas}}", canvas)
-                    .replace("{{canvas_rule}}", canvas_rule)
+                    .replace("{{canvas_rule}}", "")
                     .replace("{{composition}}", composition)
                     .replace("{{background}}", background_text(kind, has_background)))
         return f"{rendered.rstrip()}\n\n{_UNCROPPED_OVERRIDE}\n"
@@ -263,8 +272,6 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
         fallback = ""
         if "{{output_mode}}" not in template:
             fallback += f"\n{output_mode}"
-        if "{{canvas_rule}}" not in template:
-            fallback += f"\n{canvas_rule}"
         if "{{composition}}" not in template:
             fallback += f"\n{composition}"
         if fallback:
@@ -277,7 +284,7 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
                 .replace("{{color}}", color or "该颜色")
                 .replace("{{output_mode}}", output_mode)
                 .replace("{{canvas}}", canvas)
-                .replace("{{canvas_rule}}", canvas_rule)
+                .replace("{{canvas_rule}}", "")
                 .replace("{{composition}}", composition)
                 .replace("{{background}}", background_text(kind, has_background,
                                                              detail_bg))
@@ -287,9 +294,10 @@ def build_prompt(template: str, *, part: str, kind: str, has_background: bool,
                 .replace("{{main}}", main_text))
     if main_text and "{{main}}" not in template:
         rendered = f"{rendered.rstrip()}\n\n{main_text}\n"
-    blocks = [_BRAND_AVOID_UNCROPPED if avoid_mode else _UNCROPPED_OVERRIDE]
     if kind == "main":
-        blocks.append(_TRANSPARENT_MAIN_OVERRIDE)
+        blocks = [_TRANSPARENT_MAIN_OVERRIDE]
+    else:
+        blocks = [_BRAND_AVOID_UNCROPPED if avoid_mode else _UNCROPPED_OVERRIDE]
     if shape_ref and kind == "main":
         blocks.append(_UNCROPPED_MULTI_COLOR_MAIN.format(
             base_color=base_color or "主推色"))

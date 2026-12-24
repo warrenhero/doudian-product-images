@@ -117,8 +117,10 @@ def test_main_prompt_preserves_seams_stitching_and_style():
     main = _build("main", "主图")
     for text in ("主图专项要求", "版型保持成人款", "自然下垂感",
                  "不生成参考图上看不见或不存在的细节", "光影通透自然",
-                 "目标市场审美"):
+                 "目标市场审美", "去除挂拍道具", "衣架", "挂钩",
+                 "领标上的衣架钩", "成品中不得出现"):
         assert text in main
+    assert "去除挂拍道具" not in _build("detail", "细节图")
     for kind, part in (("main", "主图"), ("detail", "细节图")):
         for iron in (True, False):
             prompt = _build(kind, part, iron=iron)
@@ -178,3 +180,44 @@ def test_main_prompt_requires_real_alpha_transparency_not_opaque_dark_fill():
         assert text in main, text
     detail = _build("detail", "细节图")
     assert "不得输出全不透明的黑底/暗底图" not in detail
+
+
+def test_main_prompt_uses_real_transparent_workflow_without_conflicts():
+    main = _build("main", "主图")
+    for text in ('model_version: "seedream_5.5"',
+                 "mediakit-cli image remove-image-background",
+                 "--scene product", "--output-format png",
+                 "transparent=true", "透明背景生成", "out/成品图.png",
+                 "不要向该工具要求透明通道", "禁止调用其他工具",
+                 "第1步成图本地路径", "上传参考图或成图"):
+        assert text in main, text
+    # 旧约束「禁止抠图/保存后不得抠图」与主图两步透明流程冲突，不能残留
+    assert "拼接、抠图、调色" not in main
+    assert "禁止抠图" not in main
+    detail = _build("detail", "细节图")
+    assert "mediakit-cli" not in detail and "model_version" not in detail
+    assert "拼接、抠图、调色" in detail
+    wash = _build("wash", "水洗标")
+    assert "mediakit-cli" not in wash and "model_version" not in wash
+
+
+def test_main_prompt_has_no_hanger_restore_conflict_and_stays_concise():
+    main = _build("main", "主图")
+    for text in ("保留挂衣钩", "保留挂钩", "恢复成原图"):
+        assert text not in main, text
+    # 去除挂拍道具后的补全是「不要臆造、补画」的明确例外
+    assert "除上一条去除挂拍道具后的补全外" in main
+    # 9850+ 字的长提示词会丢失中段约束：控制各分支长度
+    assert len(main) <= 4000
+    detail = _build("detail", "细节图")
+    assert len(detail) <= 4000
+    assert "展示部位、主体位置与画面占比和参考图一致" in detail
+    assert len(_build("wash", "水洗标")) <= 2000
+
+
+def test_legacy_custom_template_canvas_rule_placeholder_is_cleared():
+    """旧版自定义模板残留 {{canvas_rule}} 时不能把字面量发给模型。"""
+    legacy = PROMPT.read_text(encoding="utf-8").replace("{{canvas}}", "{{canvas}}\n{{canvas_rule}}")
+    for kind, part in (("main", "主图"), ("detail", "细节图"), ("wash", "水洗标")):
+        prompt = build_prompt(legacy, part=part, kind=kind, has_background=True, iron=True)
+        assert "{{" not in prompt, kind
