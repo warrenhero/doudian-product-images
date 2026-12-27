@@ -233,8 +233,10 @@ class ServiceManager:
         try:
             store = Store(db)
             try:
-                orch = Orchestrator(self.cfg, store, None, rules_fp="")
+                orch = Orchestrator(self.cfg, store, self._deps, rules_fp="")
                 now = self.clock()
+                if orch._is_paused():
+                    orch.resume_queue(now)
                 for status in (state.QUEUED, state.RETRYING):
                     for task in store.list_tasks(status):
                         if not orch._immediate_requested(task):

@@ -135,3 +135,28 @@ def test_tick_stops_executor_when_no_immediate_work(tmp_path, monkeypatch):
     mgr.tick()
 
     assert stopped == [True]
+
+
+def test_run_now_resumes_paused_queue(tmp_path, monkeypatch):
+    """/api/service/run-now 等价「立即处理」：手动暂停的队列也要一并恢复。"""
+    from pipeline import state
+    from pipeline.store import Store, Task
+
+    mgr = _manager(tmp_path, auto_enabled=False)
+    store = Store(tmp_path / "state.db")
+    store.init()
+    store.upsert_task(Task("t1", "p1", "d", state.QUEUED, 1, "fp", 0.0))
+    store.append_event("__queue__", "paused", "{}", 1.0)
+    store.close()
+    monkeypatch.setattr(mgr, "_spawn", lambda: None)
+
+    mgr.run_now()
+
+    store = Store(tmp_path / "state.db")
+    try:
+        queue = [e.kind for e in store.list_events("__queue__")]
+        task = [e.kind for e in store.list_events("t1")]
+    finally:
+        store.close()
+    assert queue[-1] == "resumed"
+    assert "run_now" in task

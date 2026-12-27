@@ -135,6 +135,14 @@
           </div>
         </section>
 
+        <section class="queue-paused" id="queue-paused" hidden aria-live="polite">
+          <div class="queue-paused-main">
+            <span class="dot warn"></span>
+            <span><b>队列已暂停</b><span id="queue-paused-text">连续失败后自动暂停，恢复后会继续处理待办款。</span></span>
+          </div>
+          <button class="btn btn-primary btn-mini" id="queue-resume">恢复队列</button>
+        </section>
+
         <section class="roll" id="roll" aria-label="按状态筛选"></section>
 
         <section class="board">

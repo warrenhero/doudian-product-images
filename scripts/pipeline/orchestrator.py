@@ -385,6 +385,10 @@ class Orchestrator:
                         pass
                 version = self.store.new_version(task_id, task.fingerprint, "")
             self._event(task_id, pre_event[0], now, pre_event[1])
+        # 用户明确点击「继续处理 / 重新处理 / 立即处理」：自动解除连续失败暂停，
+        # 否则 run_cycle 会在暂停检查处直接返回，任务永远停在排队中。
+        if self._is_paused():
+            self.resume_queue(now)
         payload = json.dumps({"version": version}, ensure_ascii=False)
         self.store.append_event(task_id, "run_now", payload, now)
         self.store.append_event(task_id, "fresh_request" if fresh else "resume_request",

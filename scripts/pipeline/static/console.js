@@ -9,6 +9,7 @@ const GROUPS = [
 const TAB_KEYS = new Set(["pending", "running", "review", "archive", "done", "failed"]);
 
 const state = { group: "all", query: "", watchRoot: "", view: "queue", service: null,
+                queuePaused: false,
                 promptCategory: "", publicBaseUrl: "", promptFieldLabels: {},
                 promptTemplates: [], promptTemplate: "", promptTemplateLoaded: "",
                 promptSuggestion: null };
@@ -206,18 +207,12 @@ function renderRunning(p) {
   tickElapsed();
 }
 
-function renderSummary(data) {
-  state.summary = data;
-  state.watchRoot = data.watch_root || "";
-  document.getElementById("watch-root").textContent = data.watch_root || "—";
-  renderRunning(data.running_progress || null);
-
-  const svc = data.service || {};
+function renderTopService(svc, queuePaused) {
   const dot = document.getElementById("svc-dot");
   const text = document.getElementById("svc-text");
   const resume = document.getElementById("svc-resume");
-  if (resume) resume.hidden = !data.queue_paused;
-  if (data.queue_paused) {
+  if (resume) resume.hidden = !queuePaused;
+  if (queuePaused) {
     dot.className = "dot warn";
     text.textContent = `队列已暂停 · 待处理 ${svc.queue ?? 0}`;
   } else if (svc.running) {
@@ -228,6 +223,27 @@ function renderSummary(data) {
   } else {
     dot.className = "dot warn";
     text.textContent = svc.paused ? "已停止" : "未运行";
+  }
+}
+
+function renderSummary(data) {
+  state.summary = data;
+  state.watchRoot = data.watch_root || "";
+  document.getElementById("watch-root").textContent = data.watch_root || "—";
+  renderRunning(data.running_progress || null);
+
+  const svc = data.service || {};
+  const paused = !!data.queue_paused;
+  state.queuePaused = paused;
+  renderTopService(svc, paused);
+  const pausedBox = document.getElementById("queue-paused");
+  if (pausedBox) {
+    pausedBox.hidden = !paused;
+    if (paused) {
+      const pausedText = document.getElementById("queue-paused-text");
+      if (pausedText) pausedText.textContent =
+        ` 连续失败后已自动暂停，${svc.queue ?? 0} 款待处理；恢复后会继续处理。`;
+    }
   }
 
   const clearInvalid = document.getElementById("clear-invalid");
@@ -521,17 +537,7 @@ async function loadHealth(force = false) {
 
 function renderService(s) {
   state.service = s;
-  const dot = document.getElementById("svc-dot");
-  const text = document.getElementById("svc-text");
-  if (s.running) {
-    dot.className = "dot ok live";
-    text.textContent = s.stopping
-      ? "正在停止（当前款完成后）"
-      : `运行中 · 队列 ${s.queue ?? 0}`;
-  } else {
-    dot.className = "dot warn";
-    text.textContent = s.paused ? "已停止" : "未运行";
-  }
+  renderTopService(s, !!state.queuePaused);
 
   const editing = ["svc-auto", "svc-win-start", "svc-win-end", "svc-scan"]
     .includes(document.activeElement && document.activeElement.id);
@@ -604,6 +610,21 @@ async function serviceAction(path, body, okText) {
     });
     renderService(data);
     toast(okText || "已提交");
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function resumeQueue() {
+  try {
+    await api("/api/service/resume-queue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    state.queuePaused = false;
+    toast("队列已恢复");
+    await Promise.all([refresh(), loadService()]);
   } catch (err) {
     toast(err.message, true);
   }
@@ -2288,8 +2309,8 @@ document.getElementById("svc-restart").addEventListener("click", () => {
   serviceAction("/api/service/restart", {}, "已请求重启（当前款完成后）");
 });
 document.getElementById("svc-run-now").addEventListener("click", openRunNowModal);
-document.getElementById("svc-resume").addEventListener("click", () =>
-  serviceAction("/api/service/resume-queue", {}, "队列已恢复"));
+document.getElementById("svc-resume").addEventListener("click", resumeQueue);
+document.getElementById("queue-resume").addEventListener("click", resumeQueue);
 document.getElementById("tunnel-start").addEventListener("click", () =>
   tunnelAction("/api/tunnel/start", "已请求启动临时隧道（兜底）"));
 document.getElementById("tunnel-stop").addEventListener("click", () => {

@@ -291,3 +291,23 @@ def test_rerun_scope_drops_legacy_pixel_mismatch_feedback(tmp_path):
 
     assert names == ["detail-1.jpg"]
     assert feedback is None
+
+
+def test_start_task_clears_paused_queue_for_explicit_user_action(tmp_path):
+    """连续失败暂停后，控制台点「继续处理/重新处理/立即处理」要自动恢复队列并能立即执行。"""
+    orch, store, texts = _orch(tmp_path, auto=False)
+    now = NIGHT
+    store.append_event("__queue__", "paused", "{}", now)
+    _task(store, "t1", status=state.QUEUED, at=now)
+    assert orch._is_paused()
+
+    orch.start_task("t1", now + 1)
+
+    assert not orch._is_paused()
+    task = store.get_task("t1")
+    assert orch._immediate_requested(task)
+    called: list[str] = []
+    orch._process = lambda tid, _now: called.append(tid)
+    assert orch.run_cycle(now + 2) == "t1"
+    assert called == ["t1"]
+    assert any("队列已恢复" in text for text in texts)

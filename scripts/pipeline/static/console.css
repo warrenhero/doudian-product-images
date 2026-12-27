@@ -373,6 +373,17 @@
   .running-meta b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
   .running-meta .current { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 
+  /* ---------- 队列暂停提示 ---------- */
+  .queue-paused {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    flex-wrap: wrap; margin-bottom: 14px; padding: 12px 16px;
+    background: var(--warn-bg); border: 1px solid var(--warn-line);
+    border-radius: var(--r-lg); box-shadow: var(--shadow-xs);
+    color: var(--warn); font-size: 13px;
+  }
+  .queue-paused-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .queue-paused-main .dot { background: #f79009; }
+
   /* ---------- 状态筛选 ---------- */
   .roll {
     display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));

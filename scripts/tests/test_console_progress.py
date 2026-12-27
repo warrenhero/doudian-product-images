@@ -72,6 +72,21 @@ def test_run_now_appends_event_for_queued_task(tmp_path):
     assert "resume_request" in kinds  # 默认继续处理：保留已生成的图
 
 
+def test_run_now_clears_paused_queue_and_summary_reports_resumed(tmp_path):
+    server, staging, db = _make(tmp_path)
+    _set_status(db, "queued")
+    store = Store(db)
+    try:
+        store.append_event("__queue__", "paused", "{}", 1.0)
+    finally:
+        store.close()
+    assert server.summary()["queue_paused"] is True
+
+    assert server.run_task_now("t1")["ok"] is True
+
+    assert server.summary()["queue_paused"] is False
+
+
 def test_run_now_fresh_requests_full_regeneration(tmp_path):
     server, staging, db = _make(tmp_path)
     _set_status(db, "queued")
@@ -214,3 +229,19 @@ def test_run_now_route_decodes_chinese_task_id(tmp_path):
         assert any(e.kind == "resume_request" for e in store.list_events(task_id))
     finally:
         store.close()
+
+
+def test_paused_queue_banner_and_top_status_share_paused_state():
+    """队列暂停时队列页要直接显示暂停横幅和恢复按钮，执行器状态轮询不能覆盖成「运行中」。"""
+    root = __import__("pathlib").Path(__file__).resolve().parents[1] / "pipeline"
+    html = (root / "console_ui.html").read_text(encoding="utf-8")
+    js = (root / "static" / "console.js").read_text(encoding="utf-8")
+    css = (root / "static" / "console.css").read_text(encoding="utf-8")
+
+    assert 'id="queue-paused"' in html and 'id="queue-resume"' in html
+    assert 'id="queue-paused-text"' in html
+    assert ".queue-paused" in css
+    assert "renderTopService(s, !!state.queuePaused)" in js
+    assert "renderTopService(svc, paused)" in js
+    assert "async function resumeQueue()" in js
+    assert 'resumeQueue);' in js and '/api/service/resume-queue' in js
