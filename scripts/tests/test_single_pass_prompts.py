@@ -5,6 +5,28 @@ from pipeline import prompts
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_visual_check_enforces_opening_state():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("开合状态保真", "拉头", "拉合到领口顶部", "领口/前襟分开",
+                 "不得拉开", "以本项原图为准"):
+        assert word in text, word
+
+
+def test_visual_check_preserves_real_detail_shadows():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("细节图阴影保真", "接触阴影", "自然投影", "不得抹掉",
+                 "提亮", "抹平", "参考图没有的假阴影", "不得当成",
+                 "passed:false"):
+        assert word in text, word
+
+
+def test_visual_check_enforces_color_fidelity():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("颜色保真", "面料主体本身为准", "冷灰", "香槟", "偏黄", "偏暖",
+                 "饱和度", "套滤镜", "passed:false"):
+        assert word in text, word
+
+
 def test_visual_check_has_severe_structure_rules_and_no_old_pairs():
     text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
     assert "严重结构错误" in text

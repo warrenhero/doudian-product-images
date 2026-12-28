@@ -92,9 +92,16 @@ def test_multicolor_primary_first_shape_ref_and_visual_reference(tmp_path):
     assert (vdir / "refined/白底图-成品图.png").is_file()
     assert (vdir / "refined/规格图-红色-成品图.jpg").is_file()
     assert (vdir / "refined/规格图-蓝色-成品图.jpg").is_file()
-    assert (vdir / "refined/主图-组合-成品图.png").is_file()
+    combo = vdir / "refined/主图-组合-成品图.png"
+    assert combo.is_file()
+    with Image.open(combo) as img:
+        assert img.mode == "RGBA" and img.size == (1200, 1200)
+        assert img.getpixel((0, 0))[3] == 0, "组合图背景必须透明"
+        assert img.getpixel((1199, 1199))[3] == 0
     with Image.open(vdir / "refined/main3x4/主图-组合-成品图.png") as img:
-        assert img.size == (900, 1200) and "A" in img.getbands()
+        assert img.size == (900, 1200) and img.mode == "RGBA"
+        assert img.getpixel((0, 0))[3] == 0, "3:4 组合图背景必须透明"
+        assert img.getpixel((899, 1199))[3] == 0
     assert sum(1 for p in vision_prompts if "crop_1x1" in p) == 2
     assert result.failures == []
 

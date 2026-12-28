@@ -79,6 +79,29 @@ def has_real_alpha(img: Image.Image) -> bool:
     return bool(int(alpha.min()) < 250)
 
 
+def resize_mask(mask: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """最近邻把布尔掩膜缩放到目标 (width, height)。"""
+    return np.asarray(
+        Image.fromarray(mask.astype(np.uint8) * 255).resize(
+            size, Image.Resampling.NEAREST
+        )
+    ) > 0
+
+
+def subject_mask(img: Image.Image) -> np.ndarray | None:
+    """可信主体掩膜（原图尺寸的布尔数组）：只认真实透明通道。
+
+    带真实 alpha 的 PNG 用 alpha>0 作为主体掩膜；不透明图不做颜色/四角
+    背景猜测（浅色衣物、满幅特写、角被主体占据时极易误判），直接返回 None，
+    调用方跳过主体级颜色操作，避免改坏衣物颜色或高光。
+    """
+    if not has_real_alpha(img):
+        return None
+    alpha = np.asarray(img.convert("RGBA"))[:, :, 3]
+    mask = alpha > 0
+    return mask if mask.any() else None
+
+
 def subject_bbox(img: Image.Image, *,
                  min_component_ratio: float = 0.002
                  ) -> tuple[int, int, int, int] | None:

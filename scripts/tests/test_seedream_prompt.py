@@ -90,11 +90,17 @@ def test_detail_background_prompt_forbids_smears_brush_marks_and_patchiness():
     assert "涂抹" not in material
 
 
-def test_detail_background_prompt_does_not_ask_for_contact_shadow():
+def test_detail_background_prompt_preserves_real_shadows():
     prompt = _build("detail", "细节图", background=True)
     assert "只在外沿很小范围" not in prompt
     assert "只保留一圈" not in prompt
-    assert "不画投影、接触阴影或地面阴影" in prompt
+    assert "不画投影、接触阴影或地面阴影" not in prompt
+    assert "主体外不要出现任何暗部" not in prompt
+    for text in ("真实阴影", "接触阴影", "自然投影", "台面", "不得抹掉",
+                 "无影平涂", "不得提亮", "参考图没有的暗影"):
+        assert text in prompt, text
+    # 主图透明底仍然不能带地面投影
+    assert "地面或阴影" in _build("main", "主图")
 
 
 def test_detail_prompt_enforces_material_and_part_fidelity():
@@ -107,6 +113,31 @@ def test_detail_prompt_enforces_material_and_part_fidelity():
             assert text in prompt, (iron, text)
         assert "扩画幅补齐" not in prompt
         assert "双画幅构图" not in prompt
+
+
+def test_prompt_keeps_zipper_opening_state():
+    for kind, part in (("main", "主图"), ("detail", "细节图")):
+        prompt = _build(kind, part)
+        for text in ("开合状态保真", "拉链已拉合到领口顶部", "拉头停在领顶",
+                     "不得把拉链拉开", "领口或前襟分开"):
+            assert text in prompt, (kind, text)
+    main = _build("main", "主图")
+    assert "去除衣架后只自然补全被遮挡的内里" in main
+    shaped = _build("main", "主图", color="藏青色", base_color="咖色", shape_ref=True)
+    assert "开合状态与拉头/纽扣位置以本颜色" in shaped
+    assert "不得沿用 `in/版型参考.jpg` 的开合状态" in shaped
+
+
+def test_prompt_enforces_color_fidelity():
+    for kind, part in (("main", "主图"), ("detail", "细节图")):
+        for background in (True, False):
+            if kind == "main" and not background:
+                continue
+            prompt = _build(kind, part, background=background)
+            for text in ("颜色保真", "保持参考图的色相、冷暖、明度与饱和度",
+                         "不得偏黄、偏暖", "提饱和", "套滤镜", "银灰", "香槟",
+                         "不得改成金黄/暖棕"):
+                assert text in prompt, (kind, background, text)
 
 
 def test_main_prompt_preserves_seams_stitching_and_style():

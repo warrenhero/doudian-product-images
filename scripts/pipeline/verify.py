@@ -41,6 +41,10 @@ _HIGHLIGHT_PIXEL = 250
 _HIGHLIGHT_MIN_RATIO = 0.35
 _HIGHLIGHT_EXCESS = 0.25
 
+# 主体颜色保真：排除背景后主体中位色 ΔE 上限（色差大于约 4 肉眼可辨）
+_COLOR_DELTA_MAX = 4.0
+_COLOR_ASPECT_TOLERANCE = 0.08
+
 # 透明主图对比原图时的主体口径：剔除原图里明亮中性背景（白底/浅灰墙面），
 # 避免拿含白底的原图整图均值把深色衣物判成过暗。
 _BG_LUMA_MIN = 200.0
@@ -65,6 +69,7 @@ _CN_NAMES = {
     "corner": "四角亮度",
     "ab": "中性色偏",
     "delta_e": "色差",
+    "color": "颜色保真",
     "exposure": "整体亮度",
     "highlight": "高光溢出",
     "visual": "视觉自检",
@@ -519,6 +524,75 @@ def _delta_e_result(
     return MetricResult("delta_e", value, ok, detail)
 
 
+def _masked_median_color(
+    img: Image.Image, mask: np.ndarray
+) -> tuple[int, int, int] | None:
+    """掩膜内像素的 RGB 中位色；掩膜为空返回 None。"""
+    arr = np.asarray(img.convert("RGB"), dtype=np.int32)
+    pixels = arr[np.asarray(mask, dtype=bool)]
+    if pixels.size == 0:
+        return None
+    median = np.median(pixels, axis=0)
+    return tuple(int(v) for v in median)
+
+
+def _subject_color_result(
+    product_img: Image.Image,
+    original_img: Image.Image,
+    rules: dict,
+    *,
+    whole_image: bool = False,
+) -> MetricResult:
+    """主体颜色保真：排除背景后比较成品与原图主体中位色 ΔE。
+
+    主体掩膜只认成品真实透明通道（alpha>0），不做不透明图颜色启发式分割；
+    不透明带背景图无法可靠分离主体时跳过该指标，由视觉自检负责。无背景
+    材质特写由调用方显式传入 whole_image=True 按整图中位色比较。
+    """
+    delta_max = rules.get("color_delta_e_max", _COLOR_DELTA_MAX)
+    try:
+        delta_max = float(delta_max)
+    except (TypeError, ValueError):
+        delta_max = _COLOR_DELTA_MAX
+    if whole_image:
+        product_color = _median_color(product_img)
+        original_color = _median_color(original_img)
+        scope = "整图"
+    else:
+        product_mask = imaging.subject_mask(product_img)
+        if product_mask is None:
+            return MetricResult("color", None, None,
+                                "成品无透明主体掩膜，跳过颜色校验")
+        if imaging.has_real_alpha(original_img):
+            original_mask = imaging.subject_mask(original_img)
+        else:
+            product_ratio = product_img.width / product_img.height
+            original_ratio = original_img.width / original_img.height
+            original_mask = None
+            if (abs(product_ratio - original_ratio) / original_ratio
+                    <= _COLOR_ASPECT_TOLERANCE):
+                original_mask = imaging.resize_mask(
+                    product_mask, original_img.size)
+        if original_mask is None:
+            return MetricResult("color", None, None,
+                                "主体掩膜无法对齐原图，跳过颜色校验")
+        product_color = _masked_median_color(product_img, product_mask)
+        original_color = _masked_median_color(original_img, original_mask)
+        if product_color is None or original_color is None:
+            return MetricResult("color", None, None,
+                                "主体掩膜为空，跳过颜色校验")
+        scope = "主体"
+    value = float(metrics.delta_e(product_color, original_color))
+    if not np.isfinite(value):
+        return MetricResult("color", None, False, "颜色 ΔE 为 NaN")
+    ok = bool(value <= delta_max)
+    detail = (
+        f"{scope}ΔE {value:.2f}（上限 {delta_max:.1f}）；"
+        f"成品 {product_color} vs 原图 {original_color}"
+    )
+    return MetricResult("color", value, ok, detail)
+
+
 def verify_main(
     product: Path,
     original: Path,
@@ -619,10 +693,10 @@ def verify_uncropped(product: Path,
 
 def verify_main_original(product: Path, original: Path, rules: dict,
                          category: str) -> Verdict:
-    """原比例主图程序验收：只查可读、曝光与高光废片，不做透明底/掩膜结构拦截。
+    """原比例主图程序验收：查可读、曝光、高光废片与主体颜色保真，不做透明底/掩膜结构拦截。
 
-    透明背景由提示词要求（模型返回不透明图也照常通过）；结构/部件/颜色保真
-    由视觉自检负责。规则参数保留用于兼容调用签名。
+    透明背景由提示词要求（模型返回不透明图也照常通过）；结构/部件由视觉自检
+    负责，主体颜色偏差过大由程序直接拦下。
     """
     product, original = Path(product), Path(original)
     try:
@@ -636,12 +710,18 @@ def verify_main_original(product: Path, original: Path, rules: dict,
     results = [
         _exposure_result(product_img, original_img, subject_compare=True),
         _highlight_result(product_img, original_img, subject_compare=True),
+        _subject_color_result(product_img, original_img, rules),
     ]
     return _verdict(results)
 
 
-def verify_detail_original(product: Path, original: Path, rules: dict) -> Verdict:
-    """原比例细节图程序验收：不查固定尺寸/比例，只查画面指标。"""
+def verify_detail_original(product: Path, original: Path, rules: dict,
+                           *, whole_image: bool = False) -> Verdict:
+    """原比例细节图程序验收：不查固定尺寸/比例，查画面指标与主体颜色保真。
+
+    whole_image=True 用于无背景材质特写，按整图比较颜色；带背景细节图不透明
+    时无透明主体掩膜，颜色指标留空由视觉自检负责。
+    """
     product, original = Path(product), Path(original)
     try:
         with Image.open(product) as img:
@@ -651,7 +731,10 @@ def verify_detail_original(product: Path, original: Path, rules: dict) -> Verdic
     except (OSError, ValueError) as exc:
         return Verdict(False, [MetricResult("size", None, False, str(exc))],
                        ["size"], [])
-    return _verdict(_detail_metric_results(product_img, original_img, rules))
+    results = _detail_metric_results(product_img, original_img, rules)
+    results.append(_subject_color_result(
+        product_img, original_img, rules, whole_image=whole_image))
+    return _verdict(results)
 
 
 def verify_format(path: Path, size: tuple[int, int],

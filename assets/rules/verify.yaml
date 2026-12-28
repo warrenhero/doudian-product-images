@@ -6,6 +6,7 @@ center_tolerance: 0.02
 corner_range: [190, 230]
 corner_target: 212
 delta_e_max: 8
+color_delta_e_max: 4
 ab_max: 3
 texture_delta_max: 0.15
 iou_min: {knit: 0.80}

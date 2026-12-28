@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageOps
 
+from pipeline import imaging
 from pipeline.config import DoubaoConfig
 from pipeline.rules import load_rule
 from pipeline.select import ColorGroup, Selection
@@ -25,6 +26,11 @@ WASH_MARGIN = 60
 _ANCHOR_EDGE = 800
 _ANCHOR_MAX_SHIFT = 64.0
 _ANCHOR_QUANTILES = (5, 50, 95)
+# 带主体掩膜时只做中位色偏平移，幅度更小，并按高光权重衰减以保护高光色
+_ANCHOR_MASK_MAX_SHIFT = 32.0
+_ANCHOR_HIGHLIGHT_REL_START = 25.0
+_ANCHOR_HIGHLIGHT_REL_END = 55.0
+_ANCHOR_HIGHLIGHT_ABS = (246.0, 252.0)
 
 # 版本在文件名里的中文标签；当前只启用 iron（成品图），faith 标签留作兼容旧数据
 VARIANT_LABEL = {"faith": "保真版", "iron": "成品图"}
@@ -163,15 +169,6 @@ def _load_small_reference(reference) -> Image.Image | None:
         return None
 
 
-def _resize_mask(mask: np.ndarray, size: tuple[int, int]) -> np.ndarray:
-    """最近邻把掩膜缩放到目标 (width, height)。"""
-    return np.asarray(
-        Image.fromarray(mask.astype(np.uint8) * 255).resize(
-            size, Image.Resampling.NEAREST
-        )
-    ) > 0
-
-
 def _map_channel(
     values: np.ndarray, src_q: np.ndarray, dst_q: np.ndarray,
     strength: float,
@@ -188,6 +185,51 @@ def _map_channel(
     return values + delta * strength
 
 
+def _highlight_weight(luma: np.ndarray, median_luma: float) -> np.ndarray:
+    """高光保护权重：0 完全保留原像素，1 正常校正。
+
+    相对主体中位亮度明显更高的高光/反光（如中位 +25～+55）逐渐衰减，
+    同时近白像素（绝对亮度 246～252）衰减到 0，避免把高光拉黄或拉亮。
+    """
+    low = min(_ANCHOR_HIGHLIGHT_ABS[0],
+              median_luma + _ANCHOR_HIGHLIGHT_REL_START)
+    high = min(_ANCHOR_HIGHLIGHT_ABS[1],
+               median_luma + _ANCHOR_HIGHLIGHT_REL_END)
+    if high <= low:
+        return np.ones_like(luma)
+    return 1.0 - np.clip((luma - low) / (high - low), 0.0, 1.0)
+
+
+def _anchor_masked_color(
+    rgb: np.ndarray,
+    mask: np.ndarray,
+    ref_stats: np.ndarray,
+    prod_stats: np.ndarray,
+    strength: float,
+) -> np.ndarray:
+    """带主体掩膜的颜色锚定：只平移主体中位色，不做对比度拉伸。
+
+    每个通道采用参考图与成品主体中位色之差并限幅，按像素亮度乘高光保护权重；
+    掩膜外像素保持原值，纹理、阴影层次和相对色彩关系不变。
+    """
+    delta = np.clip(
+        ref_stats[1] - prod_stats[1],
+        -_ANCHOR_MASK_MAX_SHIFT,
+        _ANCHOR_MASK_MAX_SHIFT,
+    ) * strength
+    if not np.any(np.abs(delta) >= 0.01):
+        return rgb
+    region = rgb[mask]
+    luma = (region[:, 0] * 0.299 + region[:, 1] * 0.587
+            + region[:, 2] * 0.114)
+    median_luma = float(prod_stats[1, 0] * 0.299 + prod_stats[1, 1] * 0.587
+                        + prod_stats[1, 2] * 0.114)
+    weights = _highlight_weight(luma, median_luma)
+    out = rgb.copy()
+    out[mask] = region + weights[:, None] * delta[None, :]
+    return out
+
+
 def _anchor_color(
     product_img: Image.Image,
     reference,
@@ -197,9 +239,11 @@ def _anchor_color(
 ) -> Image.Image:
     """把 Seedream 成品颜色锚定到参考原图：校正主体偏色与明暗。
 
-    subject_only=True 时只使用图片自身的真实透明通道（alpha>0）作为主体掩膜，
-    任一侧没有透明通道（或全不透明）时原样返回，不再做颜色分割；subject_only=False
-    （无背景材质特写）按整图分位数映射。关闭或参考图不可读时原样返回。
+    subject_only=True 只处理带真实透明通道的成品（用 alpha 作可信主体掩膜），
+    原图无 alpha 时把同一掩膜按原图比例对齐采样；不透明成品不做颜色启发式
+    分割，直接原样返回，避免误判浅色衣物/满幅特写而改坏主体颜色。该分支只
+    平移中位色并保护高光，不改 alpha 和背景像素。subject_only=False（无背景
+    材质特写）按整图分位数映射。关闭或参考图不可读时原样返回。
     """
     enabled, strength = _anchor_config(tone)
     if not enabled or strength <= 0:
@@ -215,11 +259,17 @@ def _anchor_color(
     prod_small.thumbnail((_ANCHOR_EDGE, _ANCHOR_EDGE), Image.Resampling.LANCZOS)
 
     if subject_only:
-        ref_mask = _alpha_mask(ref_small)
-        prod_mask_full = _alpha_mask(product_img)
-        if ref_mask is None or prod_mask_full is None:
+        prod_mask_full = imaging.subject_mask(product_img)
+        if prod_mask_full is None:
             return product_img
-        prod_mask_small = _resize_mask(prod_mask_full, prod_small.size)
+        prod_mask_small = imaging.resize_mask(prod_mask_full, prod_small.size)
+        ref_mask = _alpha_mask(ref_small)
+        if ref_mask is None:
+            product_ratio = product_img.width / product_img.height
+            reference_ratio = ref_small.width / ref_small.height
+            if abs(product_ratio - reference_ratio) / reference_ratio > 0.08:
+                return product_img
+            ref_mask = imaging.resize_mask(prod_mask_small, ref_small.size)
         ref_stats = _anchor_stats(ref_small, ref_mask)
         prod_stats = _anchor_stats(prod_small, prod_mask_small)
         target_mask = prod_mask_full
@@ -231,16 +281,11 @@ def _anchor_color(
         return product_img
 
     rgb = np.asarray(rgb_img, dtype=np.float32)
-    out = rgb.copy()
     if target_mask is not None:
-        region = out[target_mask]
-        for channel in range(3):
-            region[:, channel] = _map_channel(
-                region[:, channel], prod_stats[:, channel],
-                ref_stats[:, channel], strength,
-            )
-        out[target_mask] = region
+        out = _anchor_masked_color(
+            rgb, target_mask, ref_stats, prod_stats, strength)
     else:
+        out = rgb.copy()
         for channel in range(3):
             out[:, :, channel] = _map_channel(
                 out[:, :, channel], prod_stats[:, channel],
@@ -307,7 +352,8 @@ def _wash_jpg(img: Image.Image, out: Path, side: int = WASH_CANVAS,
 
 def _combo_png(mains: list[Image.Image], out: Path, side: int = 1200,
                gap: int = 40) -> Path:
-    base = Image.new("RGB", (side, side), (220, 219, 213))
+    """多色组合图：各色主图并排居中排布在透明画布上，主体外 alpha=0。"""
+    base = Image.new("RGBA", (side, side), (255, 255, 255, 0))
     columns = 2
     rows = (len(mains) + columns - 1) // columns
     cell_w = (side - gap * (columns + 1)) // columns

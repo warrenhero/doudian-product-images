@@ -1,6 +1,6 @@
 """细节图色差口径：直接比较成品主体与原图主体，不再用旧调色公式预测。"""
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from pipeline import verify
 
@@ -47,3 +47,74 @@ def test_highlight_white_background_from_white_source_passes():
     original = Image.new("RGB", (200, 200), (250, 250, 250))
     result = verify._highlight_result(product, original)
     assert result.passed is True
+
+
+def _subject_scene(bg, subject, size=(200, 200), box=(40, 40, 180, 180)):
+    img = Image.new("RGB", size, bg)
+    ImageDraw.Draw(img).rectangle(box, fill=subject)
+    return img
+
+
+def _transparent_scene(subject, size=(200, 200), box=(40, 40, 180, 180)):
+    img = Image.new("RGBA", size, (0, 0, 0, 0))
+    ImageDraw.Draw(img).rectangle(box, fill=(*subject, 255))
+    return img
+
+
+def test_subject_color_passes_when_subject_matches_despite_background_shift():
+    original = _subject_scene((222, 222, 224), (192, 183, 176))
+    product = _transparent_scene((192, 183, 176))
+    result = verify._subject_color_result(product, original, {})
+    assert result.name == "color"
+    assert result.passed is True
+    assert result.value < 1.0
+
+
+def test_subject_color_fails_on_warm_yellow_shift():
+    original = _subject_scene((222, 222, 224), (192, 183, 176))
+    product = _transparent_scene((196, 158, 105))
+    result = verify._subject_color_result(product, original, {})
+    assert result.passed is False
+    assert result.value > 4.0
+    assert "ΔE" in result.detail
+
+
+def test_subject_color_uses_transparent_product_subject():
+    original = _subject_scene((222, 222, 224), (192, 183, 176))
+    product = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+    ImageDraw.Draw(product).rectangle((40, 40, 180, 180), fill=(196, 158, 105, 255))
+    result = verify._subject_color_result(product, original, {})
+    assert result.passed is False and result.value > 4.0
+    good = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+    ImageDraw.Draw(good).rectangle((40, 40, 180, 180), fill=(192, 183, 176, 255))
+    assert verify._subject_color_result(good, original, {}).passed is True
+
+
+def test_subject_color_skips_opaque_product_without_alpha():
+    original = _subject_scene((222, 222, 224), (192, 183, 176))
+    product = _subject_scene((238, 238, 239), (196, 158, 105))
+    result = verify._subject_color_result(product, original, {})
+    assert result.name == "color"
+    assert result.passed is None
+    assert "跳过" in result.detail
+
+
+def test_subject_color_whole_image_for_material_closeup():
+    original = Image.new("RGB", (200, 200), (160, 185, 215))
+    product = Image.new("RGB", (200, 200), (150, 140, 110))
+    result = verify._subject_color_result(product, original, {}, whole_image=True)
+    assert result.passed is False and result.value > 4.0
+
+
+def test_verify_original_paths_block_color_shift(tmp_path):
+    original = _subject_scene((222, 222, 224), (192, 183, 176))
+    warm = _transparent_scene((196, 158, 105))
+    orig = tmp_path / "orig.jpg"
+    prod = tmp_path / "prod.png"
+    original.save(orig)
+    warm.save(prod)
+    main = verify.verify_main_original(prod, orig, {}, "coat")
+    assert main.passed is False and "color" in main.failed
+    # 无背景材质特写：整图口径同样拦截色偏
+    detail = verify.verify_detail_original(prod, orig, {}, whole_image=True)
+    assert detail.passed is False and "color" in detail.failed

@@ -300,7 +300,9 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
             verdict = verify.verify_main_original(
                 candidate, original, verify_rules, selection.category)
         elif job.kind == "detail":
-            verdict = verify.verify_detail_original(candidate, original, verify_rules)
+            verdict = verify.verify_detail_original(
+                candidate, original, verify_rules,
+                whole_image=not job.has_background)
         else:
             verdict = verify.verify_static(candidate, square=False)
         if not verdict.passed:
@@ -777,6 +779,12 @@ def _derive(vdir: Path, variants: tuple[str, ...], multi: bool, groups: list,
                         images.append(img.convert("RGBA"))
                 _combo_png(images, target)
                 _combo_3x4(target, tall)
+                for path, canvas in ((target, (1200, 1200)),
+                                     (tall, (900, 1200))):
+                    _require_format(path, canvas, (".png",), alpha=True)
+                    with Image.open(path) as img:
+                        if not imaging.has_real_alpha(img):
+                            raise ValueError(f"{path.name} 背景不是透明底")
                 assets.append(RefinedAsset("combo", variant, target, "", ""))
             except Exception as exc:
                 tall.unlink(missing_ok=True)

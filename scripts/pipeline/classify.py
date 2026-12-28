@@ -68,6 +68,14 @@ def images_near_duplicate(a: Path, b: Path) -> bool:
     return hamming <= NEAR_HASH_MAX and color_diff <= NEAR_COLOR_MAX
 
 
+def main_image_names(sel: Selection) -> set[str]:
+    """选图结果里承担主图身份的原图：单色 main、各色 colors[].main 与用途为 main 的图。"""
+    names = {sel.main, *(color.main for color in sel.colors)}
+    names |= {name for name, purpose in (sel.purposes or {}).items()
+              if purpose == "main"}
+    return {name for name in names if name}
+
+
 def validate_duplicates(sel: Selection, image_paths: dict[str, Path]) -> list[str]:
     """复核模型的 duplicates：明显不同角度或不同颜色的图不得判为重复。"""
     errors: list[str] = []
@@ -110,6 +118,11 @@ def canonicalize_selection(sel: Selection, inputs: list[Path]) -> Selection:
     for color in sel.colors:
         color.main = fix(color.main) if color.main else color.main
         color.images = [fix(name) for name in color.images]
+    # 主图只保留主图身份：模型偶尔会把整件正面主图同时列进 details 凑细节图数量，
+    # 这里统一剔除，避免同一张原图既做主图又重新生成成细节图。
+    mains = main_image_names(sel)
+    sel.details = list(dict.fromkeys(name for name in sel.details
+                                     if name not in mains))
     sel.dropped = {fix(name): reason for name, reason in sel.dropped.items()}
     sel.duplicates = {fix(name): fix(kept) for name, kept in sel.duplicates.items()}
     return sel
@@ -129,6 +142,12 @@ def validate_classification(sel: Selection, inputs: list[Path], rule: dict,
     for name in sel.details:
         if name not in names:
             errors.append(f"细节图不存在：{name}")
+    mains = main_image_names(sel)
+    overlap = sorted({name for name in sel.details if name in mains})
+    if overlap:
+        errors.append(
+            f"主图不能同时作为细节图：{'、'.join(overlap)}；"
+            "请从 details 移除，只保留主图身份")
 
     chosen = {name for name in (sel.main, *sel.details,
                                 *(color.main for color in sel.colors)) if name}
@@ -181,8 +200,19 @@ def validate_classification(sel: Selection, inputs: list[Path], rule: dict,
                 seen_mains.add(color.main)
 
     limits = rule.get("details")
-    if limits and not (limits[0] <= len(sel.details) <= limits[1]):
-        errors.append(f"细节图数量 {len(sel.details)} 不在 {limits[0]}–{limits[1]} 之间")
+    if limits:
+        lo, hi = limits
+        # 原图里真正可用的细节图不足下限时（例如只有 2 张局部特写、其余都是主图），
+        # 下限按实际可用的细节图数量收紧，不能用主图或无关图片凑数。
+        if sel.purposes:
+            candidates = {name for name, purpose in sel.purposes.items()
+                          if purpose == "detail" and name in names and name not in mains}
+        else:
+            candidates = names - mains
+        effective_lo = min(lo, len(candidates))
+        if not (effective_lo <= len(sel.details) <= hi):
+            errors.append(
+                f"细节图数量 {len(sel.details)} 不在 {effective_lo}–{hi} 之间")
     if not sel.details and not limits:
         errors.append("缺少细节图(details)")
     return errors
