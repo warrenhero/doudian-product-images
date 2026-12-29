@@ -77,12 +77,17 @@ def test_brand_fn_prepares_images_calls_doubao_and_returns_hits(tmp_path, monkey
     assert hit.boxes == ((0.1, 0.2, 0.3, 0.4),)
     prompt = captured["prompt"]
     assert "细节1.jpg" in prompt and "in/detail-01.jpg" in prompt
-    assert "品牌ID：prada" in prompt and "in/brand-prada.jpg" in prompt
+    assert "品牌ID：prada" in prompt
+    # 每个品牌的所有商标图都导出并写入提示词
+    assert "in/brand-prada-1.jpg" in prompt
+    assert "in/brand-prada-2.jpg" in prompt
+    assert "in/brand-prada-3.jpg" in prompt
     assert "无（按品牌名称识别）" not in prompt  # 默认 9 个都有商标图
     work = captured["cwd"]
     assert (work / "in" / "detail-01.jpg").is_file()
     assert (work / "in" / "detail-02.jpg").is_file()
-    assert (work / "in" / "brand-prada.jpg").is_file()
+    for slot in (1, 2, 3):
+        assert (work / "in" / f"brand-prada-{slot}.jpg").is_file()
 
 
 def test_brand_fn_retries_once_on_unparseable_output(tmp_path, monkeypatch):

@@ -1,11 +1,12 @@
 {
-  "version": 1,
+  "version": 2,
   "items": [
     {
       "id": "annandelman",
       "name": "annandelman",
       "aliases": ["Ann Andelman", "ann andelman", "ANN ANDELMAN"],
       "image": "annandelman.png",
+      "images": ["annandelman.png", "annandelman-2.png", "annandelman-3.png"],
       "builtin": true
     },
     {
@@ -13,6 +14,7 @@
       "name": "MIUMIU",
       "aliases": ["Miu Miu", "miumiu", "缪缪"],
       "image": "miumiu.png",
+      "images": ["miumiu.png", "miumiu-2.png"],
       "builtin": true
     },
     {
@@ -20,6 +22,7 @@
       "name": "PRADA",
       "aliases": ["Prada", "普拉达"],
       "image": "prada.png",
+      "images": ["prada.png", "prada-2.png", "prada-3.png"],
       "builtin": true
     },
     {
@@ -27,6 +30,7 @@
       "name": "YSL",
       "aliases": ["Saint Laurent", "Yves Saint Laurent", "圣罗兰"],
       "image": "ysl.png",
+      "images": ["ysl.png", "ysl-2.png", "ysl-3.png"],
       "builtin": true
     },
     {
@@ -34,6 +38,7 @@
       "name": "alexanderwang",
       "aliases": ["Alexander Wang", "Alexandewang", "亚历山大·王"],
       "image": "alexanderwang.png",
+      "images": ["alexanderwang.png", "alexanderwang-2.png"],
       "builtin": true
     },
     {
@@ -41,6 +46,7 @@
       "name": "celine",
       "aliases": ["Celine", "Céline", "赛琳"],
       "image": "celine.png",
+      "images": ["celine.png", "celine-2.png", "celine-3.png"],
       "builtin": true
     },
     {
@@ -48,6 +54,7 @@
       "name": "alo",
       "aliases": ["Alo Yoga", "Alo"],
       "image": "alo.png",
+      "images": ["alo.png", "alo-2.png"],
       "builtin": true
     },
     {
@@ -55,6 +62,7 @@
       "name": "dior",
       "aliases": ["Dior", "迪奥"],
       "image": "dior.png",
+      "images": ["dior.png", "dior-2.png", "dior-3.png"],
       "builtin": true
     },
     {
@@ -62,6 +70,7 @@
       "name": "香奈儿",
       "aliases": ["CHANEL", "Chanel", "香奈儿"],
       "image": "chanel.png",
+      "images": ["chanel.png", "chanel-2.png", "chanel-3.png"],
       "builtin": true
     }
   ]

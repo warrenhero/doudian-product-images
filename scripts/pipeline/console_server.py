@@ -74,7 +74,7 @@ COOKIE_NAME = "product_image_console"
 MAX_BODY = 64 * 1024
 MAX_FONT_BODY = 40 * 1024 * 1024  # 自定义字体上传：30MB 字体经 base64 后约 40MB
 MAX_BRAND_IMAGE_BYTES = 8 * 1024 * 1024
-MAX_BRAND_BODY = 12 * 1024 * 1024  # 品牌商标上传：8MB 图片经 base64 后约 11MB
+MAX_BRAND_BODY = 40 * 1024 * 1024  # 品牌商标上传：最多 3 张 8MB 图片经 base64 后约 33MB
 FINALS_SUBDIR = "03_成图"
 CATEGORY_ORDER = ("00_新建文件夹", "主图", "主图3x4", "白底图", "细节图", "细节图3x4",
                   "模特尺码图", "模特尺码图3x4", "规格图", "水洗标")
@@ -909,43 +909,61 @@ class ConsoleServer(ReviewRoutesMixin):
         library = brands.load_library(directory)
         items = []
         for brand in library:
-            path = (brand.image_path if brand.image_path is not None
-                    and brand.image_path.is_file() else None)
-            image_url = ""
-            if path is not None:
-                try:
-                    version = path.stat().st_mtime_ns
-                except OSError:
-                    version = 1
-                image_url = (f"/api/brands/image?id={quote(brand.id)}"
-                             f"&v={version}")
+            paths = list(brand.image_paths)
+            while len(paths) < len(brand.images):
+                paths.append(None)
+            images = []
+            for slot, (image, path) in enumerate(zip(brand.images, paths)):
+                has_image = path is not None and path.is_file()
+                image_url = ""
+                if has_image:
+                    try:
+                        version = path.stat().st_mtime_ns
+                    except OSError:
+                        version = 1
+                    image_url = (f"/api/brands/image?id={quote(brand.id)}"
+                                 f"&slot={slot}&v={version}")
+                images.append({
+                    "slot": slot,
+                    "image": image,
+                    "has_image": has_image,
+                    "image_url": image_url,
+                })
+            first = next((img for img in images if img["has_image"]), None)
             items.append({
                 "id": brand.id,
                 "name": brand.name,
                 "aliases": list(brand.aliases),
-                "has_image": path is not None,
+                "has_image": first is not None,
                 "image": brand.image,
-                "image_url": image_url,
+                "image_url": first["image_url"] if first else "",
+                "images": images,
+                "max_images": brands.MAX_LOGOS_PER_BRAND,
                 "builtin": brand.builtin,
             })
-        return {"items": items, "dir": str(directory.resolve())}
+        return {"items": items, "dir": str(directory.resolve()),
+                "max_images": brands.MAX_LOGOS_PER_BRAND}
 
-    def brand_image(self, brand_id: str) -> tuple[bytes, str] | None:
-        """返回当前品牌商标图片与 MIME；未知 id 或路径穿越返回 None。"""
+    def brand_image(self, brand_id: str, slot: int = 0) -> tuple[bytes, str] | None:
+        """返回当前品牌指定位置商标图片与 MIME；未知 id/位置或路径穿越返回 None。"""
         brand_id = str(brand_id or "")
         if (not brand_id or Path(brand_id).name != brand_id
                 or "/" in brand_id or "\\" in brand_id):
             return None
+        if isinstance(slot, bool) or not isinstance(slot, int) or slot < 0:
+            return None
         library = brands.load_library(self._brands_dir())
         item = next((brand for brand in library if brand.id == brand_id), None)
-        if item is None or item.image_path is None or not item.image_path.is_file():
+        if item is None or slot >= len(item.image_paths):
+            return None
+        path = item.image_paths[slot]
+        if path is None or not path.is_file():
             return None
         try:
-            body = item.image_path.read_bytes()
+            body = path.read_bytes()
         except OSError:
             return None
-        ctype = (mimetypes.guess_type(item.image_path.name)[0]
-                 or "image/png")
+        ctype = (mimetypes.guess_type(path.name)[0] or "image/png")
         return body, ctype
 
     @staticmethod
@@ -968,26 +986,49 @@ class ConsoleServer(ReviewRoutesMixin):
         return raw
 
     def save_brand(self, body: dict) -> dict:
-        """新增品牌（商标可选）或替换已有商标图片；修改立即落盘，下一款生效。"""
+        """新增品牌（商标可选，最多 3 张）或上传/替换品牌某位置的商标图片。"""
         if not isinstance(body, dict):
             raise ValueError("请求体必须是 JSON 对象")
         action = str(body.get("action") or "").strip().lower()
         directory = self._brands_dir()
         if action == "add":
-            raw = None
-            if body.get("data") not in (None, ""):
-                raw = self._decode_brand_image(body.get("data"))
+            raws: list[bytes] = []
+            images_value = body.get("images")
+            if isinstance(images_value, list):
+                raws.extend(self._decode_brand_image(value)
+                            for value in images_value
+                            if value not in (None, ""))
+            elif body.get("data") not in (None, ""):
+                raws.append(self._decode_brand_image(body.get("data")))
+            if len(raws) > brands.MAX_LOGOS_PER_BRAND:
+                raise ValueError(f"每个品牌最多上传 {brands.MAX_LOGOS_PER_BRAND} 张商标图片")
             item = brands.add_brand(directory, str(body.get("name") or ""),
-                                    raw_image=raw)
-            if raw is None:
+                                    raw_images=raws)
+            if not raws:
                 message = (f"已新增品牌：{item.name}（未上传商标，"
                            "暂按品牌名称识别，可稍后上传）")
             else:
-                message = f"已新增品牌：{item.name}，已保存商标图片"
+                message = f"已新增品牌：{item.name}，已保存 {len(raws)} 张商标图片"
         elif action == "replace":
+            slot = body.get("slot", 0)
+            if isinstance(slot, bool):
+                raise ValueError("商标位置无效")
+            try:
+                slot = int(slot)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("商标位置无效") from exc
+            if slot < 0:
+                raise ValueError("商标位置无效")
+            brand_id = str(body.get("id") or "")
+            existing = next((b for b in brands.load_library(directory)
+                             if b.id == brand_id), None)
             raw = self._decode_brand_image(body.get("data"))
-            item = brands.replace_logo(directory, str(body.get("id") or ""), raw)
-            message = f"已替换 {item.name} 的商标图片"
+            item = brands.replace_logo(directory, brand_id, raw, index=slot)
+            verb = "替换" if existing is not None and slot < len(existing.images) else "上传"
+            message = f"已{verb} {item.name} 的商标图片（第 {slot + 1} 张）"
+        elif action == "delete":
+            item = brands.remove_brand(directory, str(body.get("id") or ""))
+            message = f"已删除品牌：{item.name}"
         else:
             raise ValueError(f"不支持的操作：{action or '空'}")
         return {"ok": True, "message": message,
@@ -1889,7 +1930,11 @@ def _handler(server: ConsoleServer):
                     self._json(200, server.settings())
                     return
                 if path == "/api/brands/image":
-                    got = server.brand_image((query.get("id") or [""])[0])
+                    try:
+                        slot = int((query.get("slot") or ["0"])[0])
+                    except (TypeError, ValueError):
+                        slot = -1
+                    got = server.brand_image((query.get("id") or [""])[0], slot)
                     if got is None:
                         self._json(404, {"error": "not found"})
                         return

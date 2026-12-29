@@ -267,19 +267,23 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
             images.append((str(name), rel))
         if not images:
             return {}
-        refs: dict[str, str] = {}
+        refs: dict[str, list[str]] = {}
         for brand in library:
-            if brand.image_path is None or not brand.image_path.is_file():
-                continue
-            rel = f"in/brand-{brand.id}.jpg"
-            try:
-                with imaging.open_upright(brand.image_path) as img:
-                    rgb = img.convert("RGB")
-                    rgb.thumbnail((800, 800))
-                    rgb.save(work / rel, "JPEG", quality=92)
-            except (OSError, ValueError):
-                continue
-            refs[brand.id] = rel
+            rels: list[str] = []
+            for slot, image_path in enumerate(brand.image_paths, start=1):
+                if image_path is None or not image_path.is_file():
+                    continue
+                rel = f"in/brand-{brand.id}-{slot}.jpg"
+                try:
+                    with imaging.open_upright(image_path) as img:
+                        rgb = img.convert("RGB")
+                        rgb.thumbnail((800, 800))
+                        rgb.save(work / rel, "JPEG", quality=92)
+                except (OSError, ValueError):
+                    continue
+                rels.append(rel)
+            if rels:
+                refs[brand.id] = rels
         base_prompt = brands.build_prompt(
             prompt_store.read(prompts_root, "brand_check.md"),
             library, images, refs)

@@ -1,9 +1,9 @@
 """受限品牌商标库与细节图避让的纯逻辑。
 
-- 商标库：工作区 `brands/` 目录下的 `brands.json` 清单与商标图片；首次使用时
-  从技能内置 `assets/brands/` 补齐默认 9 个品牌及商标，之后控制台可新增品牌、
-  上传或替换商标图片。
-- 品牌识别：拼提示词、解析豆包返回的命中品牌与标志外接框。
+- 商标库：工作区 `brands/` 目录下的 `brands.json` 清单与商标图片；每个品牌最多
+  3 张商标，首次使用时从技能内置 `assets/brands/` 补齐默认 9 个品牌及商标，
+  之后控制台可新增品牌、上传或替换商标图片。
+- 品牌识别：拼提示词（所有已配置商标都作为参考图）、解析豆包返回的命中品牌与标志外接框。
 - 取景避让：根据标志/纽扣外接框计算新的方形取景窗口，通过移动或放大避开标志，
   不做抠图或像素消除。
 """
@@ -29,6 +29,7 @@ DEFAULT_DIR = ROOT / "assets" / "brands"
 DEFAULT_MANIFEST = "defaults.json"
 MANIFEST_NAME = "brands.json"
 MAX_BRAND_NAME = 40
+MAX_LOGOS_PER_BRAND = 3
 LOGO_MAX_EDGE = 800
 AVOID_MARGIN_RATIO = 0.05
 MIN_CROP_RATIO = 0.25
@@ -36,14 +37,27 @@ MIN_CROP_RATIO = 0.25
 
 @dataclass(frozen=True)
 class Brand:
-    """商标库中的一个品牌条目；image_path 为实际可用的商标图片路径。"""
+    """商标库中的一个品牌条目；images/image_paths 为按上传顺序排列的商标。"""
 
     id: str
     name: str
     aliases: tuple[str, ...] = ()
-    image: str = ""
+    images: tuple[str, ...] = ()
     builtin: bool = False
-    image_path: Path | None = None
+    image_paths: tuple[Path | None, ...] = ()
+
+    @property
+    def image(self) -> str:
+        """兼容旧清单的单个 image 字段：返回第一张商标文件名。"""
+        return self.images[0] if self.images else ""
+
+    @property
+    def image_path(self) -> Path | None:
+        """兼容旧调用：返回第一张实际存在的商标图片路径。"""
+        for path in self.image_paths:
+            if path is not None and path.is_file():
+                return path
+        return None
 
 
 @dataclass(frozen=True)
@@ -92,17 +106,33 @@ def _brand_from_item(item: dict, directory: Path,
     aliases_raw = item.get("aliases")
     aliases = tuple(str(a).strip() for a in (aliases_raw or [])
                     if isinstance(a, (str, int, float)) and str(a).strip())
-    image = str(item.get("image") or "").strip()
-    image_path: Path | None = None
-    if image and Path(image).name == image and image not in (".", ".."):
-        for base in (directory, default_dir):
-            candidate = base / image
-            if candidate.is_file():
-                image_path = candidate
-                break
-    return Brand(id=brand_id, name=name, aliases=aliases, image=image,
-                 builtin=bool(item.get("builtin", False)),
-                 image_path=image_path)
+    images: list[str] = []
+    raw_images = item.get("images")
+    if isinstance(raw_images, (list, tuple)):
+        for value in raw_images:
+            if isinstance(value, str) and value.strip():
+                images.append(value.strip())
+    legacy = str(item.get("image") or "").strip()
+    if not images and legacy:
+        images.append(legacy)
+    deduped: list[str] = []
+    for image in images:
+        if image not in deduped:
+            deduped.append(image)
+    images = deduped[:MAX_LOGOS_PER_BRAND]
+    image_paths: list[Path | None] = []
+    for image in images:
+        found: Path | None = None
+        if Path(image).name == image and image not in (".", ".."):
+            for base in (directory, default_dir):
+                candidate = base / image
+                if candidate.is_file():
+                    found = candidate
+                    break
+        image_paths.append(found)
+    return Brand(id=brand_id, name=name, aliases=aliases,
+                 images=tuple(images), builtin=bool(item.get("builtin", False)),
+                 image_paths=tuple(image_paths))
 
 
 def _read_manifest(path: Path, directory: Path,
@@ -125,13 +155,15 @@ def _read_manifest(path: Path, directory: Path,
 
 def _manifest_payload(items: list[Brand]) -> dict:
     return {
-        "version": 1,
+        "version": 2,
         "items": [
             {
                 "id": item.id,
                 "name": item.name,
                 "aliases": list(item.aliases),
+                # 保留 image 字段供旧版本读取第一张商标，新版本以 images 为准
                 "image": item.image,
+                "images": list(item.images),
                 "builtin": item.builtin,
             }
             for item in items
@@ -160,12 +192,66 @@ def _seed_library(directory: Path, default_dir: Path) -> None:
                               default_dir, default_dir) or []
     directory.mkdir(parents=True, exist_ok=True)
     for item in defaults:
-        if item.image_path is None:
-            continue
-        target = directory / item.image
-        if not target.exists():
-            shutil.copy2(item.image_path, target)
+        for image, path in zip(item.images, item.image_paths):
+            if path is None or not path.is_file():
+                continue
+            target = directory / image
+            if not target.exists():
+                shutil.copy2(path, target)
     _write_manifest(directory, defaults)
+
+
+def _manifest_is_legacy(path: Path) -> bool:
+    """旧版清单（version 1，或条目没有 images 数组）需要补齐内置品牌的多张商标。"""
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
+        return False
+    try:
+        version = int(raw.get("version") or 1)
+    except (TypeError, ValueError):
+        version = 1
+    if version < 2:
+        return True
+    return any(isinstance(item, dict) and "images" not in item
+               for item in raw["items"])
+
+
+def _upgrade_builtin_images(directory: Path, default_dir: Path,
+                            items: list[Brand]) -> list[Brand] | None:
+    """旧工作区清单升级：给内置品牌补齐内置新增的商标图，保留已有图片顺序。"""
+    defaults = {item.id: item for item in (
+        _read_manifest(default_dir / DEFAULT_MANIFEST, default_dir, default_dir) or [])}
+    upgraded: list[Brand] = []
+    changed = False
+    for brand in items:
+        default = defaults.get(brand.id) if brand.builtin else None
+        if default is None or len(brand.images) >= MAX_LOGOS_PER_BRAND:
+            upgraded.append(brand)
+            continue
+        images = list(brand.images)
+        paths = list(brand.image_paths)
+        while len(paths) < len(images):
+            paths.append(None)
+        for image, path in zip(default.images, default.image_paths):
+            if len(images) >= MAX_LOGOS_PER_BRAND:
+                break
+            if image in images or path is None or not path.is_file():
+                continue
+            target = directory / image
+            try:
+                if not target.exists():
+                    shutil.copy2(path, target)
+            except OSError:
+                continue
+            images.append(image)
+            paths.append(target)
+            changed = True
+        upgraded.append(replace(brand, images=tuple(images),
+                                image_paths=tuple(paths)))
+    return upgraded if changed else None
 
 
 def load_library(directory: Path, default_dir: Path = DEFAULT_DIR) -> list[Brand]:
@@ -187,6 +273,17 @@ def load_library(directory: Path, default_dir: Path = DEFAULT_DIR) -> list[Brand
     if manifest.exists():
         loaded = _read_manifest(manifest, directory, default_dir)
         if loaded is not None:
+            if _manifest_is_legacy(manifest):
+                try:
+                    upgraded = _upgrade_builtin_images(directory, default_dir, loaded)
+                except OSError:
+                    upgraded = None
+                if upgraded is not None:
+                    loaded = upgraded
+                try:
+                    _write_manifest(directory, loaded)
+                except OSError:
+                    pass
             return loaded
     # 清单损坏或工作区不可写：退回内置默认，至少保证识别步骤可用
     return _read_manifest(default_dir / DEFAULT_MANIFEST,
@@ -236,8 +333,9 @@ def _new_brand_id(name: str, existing: list[Brand]) -> str:
     return candidate
 
 
-def _store_logo(directory: Path, brand_id: str, raw_image: bytes) -> tuple[str, Path]:
-    normalized = normalize_logo_image(raw_image)
+def _store_logo(directory: Path, brand_id: str,
+                normalized: bytes) -> tuple[str, Path]:
+    """保存已校验并规范化的商标 PNG，返回 (文件名, 路径)。"""
     directory.mkdir(parents=True, exist_ok=True)
     filename = f"{brand_id}-{int(time.time())}-{uuid.uuid4().hex[:6]}.png"
     target = directory / filename
@@ -247,6 +345,7 @@ def _store_logo(directory: Path, brand_id: str, raw_image: bytes) -> tuple[str, 
 
 def add_brand(directory: Path, name: str, *,
               raw_image: bytes | None = None,
+              raw_images: list[bytes] | None = None,
               default_dir: Path = DEFAULT_DIR) -> Brand:
     directory = Path(directory)
     library = load_library(directory, default_dir)
@@ -261,30 +360,80 @@ def add_brand(directory: Path, name: str, *,
         if key and key in keys:
             raise ValueError(f"品牌已存在：{item.name}")
 
-    brand_id = _new_brand_id(clean, library)
-    image = ""
-    image_path: Path | None = None
+    uploads: list[bytes] = []
     if raw_image is not None:
-        image, image_path = _store_logo(directory, brand_id, raw_image)
-    brand = Brand(id=brand_id, name=clean, aliases=(), image=image,
-                  builtin=False, image_path=image_path)
+        uploads.append(raw_image)
+    uploads.extend(raw_images or [])
+    if len(uploads) > MAX_LOGOS_PER_BRAND:
+        raise ValueError(f"每个品牌最多上传 {MAX_LOGOS_PER_BRAND} 张商标图片")
+    normalized = [normalize_logo_image(raw) for raw in uploads]
+
+    brand_id = _new_brand_id(clean, library)
+    images: list[str] = []
+    paths: list[Path] = []
+    for data in normalized:
+        image, path = _store_logo(directory, brand_id, data)
+        images.append(image)
+        paths.append(path)
+    brand = Brand(id=brand_id, name=clean, aliases=(), images=tuple(images),
+                  builtin=False, image_paths=tuple(paths))
     _write_manifest(directory, [*library, brand])
     return brand
 
 
 def replace_logo(directory: Path, brand_id: str, raw_image: bytes, *,
+                 index: int = 0,
                  default_dir: Path = DEFAULT_DIR) -> Brand:
+    """替换品牌指定位置的商标；index 指向空位时追加（最多 3 张）。"""
     directory = Path(directory)
     library = load_library(directory, default_dir)
-    index = next((i for i, item in enumerate(library) if item.id == brand_id), None)
-    if index is None:
+    position = next((i for i, item in enumerate(library) if item.id == brand_id), None)
+    if position is None:
         raise ValueError(f"品牌不存在：{brand_id}")
+    if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+        raise ValueError("商标位置无效")
+    brand = library[position]
+    images = list(brand.images)
+    paths = list(brand.image_paths)
+    while len(paths) < len(images):
+        paths.append(None)
+    if index >= len(images) and len(images) >= MAX_LOGOS_PER_BRAND:
+        raise ValueError(f"每个品牌最多 {MAX_LOGOS_PER_BRAND} 张商标图片，"
+                         "已满，请替换已有商标")
     normalized = normalize_logo_image(raw_image)
     image, image_path = _store_logo(directory, brand_id, normalized)
-    updated = replace(library[index], image=image, image_path=image_path)
-    library[index] = updated
+    if index < len(images):
+        images[index] = image
+        paths[index] = image_path
+    else:
+        images.append(image)
+        paths.append(image_path)
+    updated = replace(brand, images=tuple(images), image_paths=tuple(paths))
+    library[position] = updated
     _write_manifest(directory, library)
     return updated
+
+
+def remove_brand(directory: Path, brand_id: str, *,
+                 default_dir: Path = DEFAULT_DIR) -> Brand:
+    """删除品牌及其商标图片文件；内置默认模板中的图片不受影响。"""
+    directory = Path(directory)
+    library = load_library(directory, default_dir)
+    position = next((i for i, item in enumerate(library) if item.id == brand_id), None)
+    if position is None:
+        raise ValueError(f"品牌不存在：{brand_id}")
+    removed = library[position]
+    _write_manifest(directory, [*library[:position], *library[position + 1:]])
+    root = directory.resolve()
+    for path in removed.image_paths:
+        if path is None or not path.is_file():
+            continue
+        try:
+            if path.resolve().is_relative_to(root):
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return removed
 
 
 def _iter_json_objects(text: str):
@@ -393,13 +542,21 @@ def parse_results(raw: str, expected_files: list[str],
 
 def build_prompt(template: str, library: list[Brand],
                  images: list[tuple[str, str]],
-                 refs: dict[str, str] | None = None) -> str:
-    """填充品牌识别提示词；images 为 (原图文件名, 工作目录内检查图相对路径)。"""
+                 refs: dict[str, str | list[str]] | None = None) -> str:
+    """填充品牌识别提示词；images 为 (原图文件名, 检查图相对路径)。
+
+    refs 中每个品牌可以是单张参考图路径，或多张商标参考图路径列表。
+    """
     refs = refs or {}
     brand_lines = []
     for brand in library:
         aliases = "、".join(brand.aliases) if brand.aliases else "无"
-        ref = refs.get(brand.id) or "无（按品牌名称识别）"
+        raw_ref = refs.get(brand.id)
+        if isinstance(raw_ref, (list, tuple)):
+            parts = [str(item).strip() for item in raw_ref if str(item).strip()]
+            ref = "、".join(parts) if parts else "无（按品牌名称识别）"
+        else:
+            ref = str(raw_ref or "").strip() or "无（按品牌名称识别）"
         brand_lines.append(
             f"- 品牌ID：{brand.id}｜名称：{brand.name}｜别名：{aliases}｜商标参考图：{ref}")
     image_lines = [

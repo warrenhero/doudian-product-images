@@ -27,15 +27,54 @@ def test_default_library_seeds_nine_brands_with_logos(tmp_path):
     assert ids == ["annandelman", "miumiu", "prada", "ysl", "alexanderwang",
                    "celine", "alo", "dior", "chanel"]
     assert all(item.image_path and Path(item.image_path).is_file() for item in library)
+    assert all(1 <= len(item.images) <= brands.MAX_LOGOS_PER_BRAND for item in library)
+    prada = next(item for item in library if item.id == "prada")
+    assert prada.images == ("prada.png", "prada-2.png", "prada-3.png")
+    assert len(prada.image_paths) == 3
+    assert all(path is not None and path.is_file() for path in prada.image_paths)
     manifest = tmp_path / "brands" / "brands.json"
     assert manifest.is_file()
     raw = json.loads(manifest.read_text(encoding="utf-8"))
-    assert len(raw["items"]) == 9
+    assert raw["version"] == 2 and len(raw["items"]) == 9
+    assert raw["items"][2]["images"] == ["prada.png", "prada-2.png", "prada-3.png"]
     # 重复加载不覆盖用户修改过的清单
     raw["items"][0]["name"] = "自定义名称"
     manifest.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
     again = brands.load_library(tmp_path / "brands")
     assert again[0].name == "自定义名称"
+
+
+def test_legacy_manifest_upgrades_builtin_brands_with_new_default_images(tmp_path):
+    directory = tmp_path / "brands"
+    directory.mkdir()
+    defaults = brands.load_library(brands.DEFAULT_DIR)
+    prada = next(item for item in defaults if item.id == "prada")
+    first = prada.images[0]
+    (directory / first).write_bytes((brands.DEFAULT_DIR / first).read_bytes())
+    legacy = {
+        "version": 1,
+        "items": [{
+            "id": "prada", "name": "自定义PRADA", "aliases": ["Prada"],
+            "image": first, "builtin": True,
+        }, {
+            "id": "custom", "name": "Custom", "aliases": [],
+            "image": "custom.png", "builtin": False,
+        }],
+    }
+    (directory / "brands.json").write_text(
+        json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+
+    upgraded = brands.load_library(directory)
+
+    by_id = {item.id: item for item in upgraded}
+    assert by_id["prada"].name == "自定义PRADA"
+    assert by_id["prada"].images[:3] == prada.images[:3]
+    assert all(path is not None and path.is_file()
+               for path in by_id["prada"].image_paths)
+    assert by_id["custom"].images == ("custom.png",)
+    raw = json.loads((directory / "brands.json").read_text(encoding="utf-8"))
+    assert raw["version"] == 2
+    assert raw["items"][0]["images"] == list(prada.images[:3])
 
 
 def test_default_assets_can_be_read_without_writing_into_skill_dir():
@@ -116,6 +155,75 @@ def test_replace_logo_can_fill_brand_without_image(tmp_path):
     assert updated.image_path is not None and Path(updated.image_path).is_file()
 
 
+def test_add_brand_supports_multiple_logos_and_limits_to_three(tmp_path):
+    directory = tmp_path / "brands"
+    added = brands.add_brand(
+        directory, "Multi Logo",
+        raw_images=[_png_bytes((10, 10, 10), (40, 20)),
+                    _png_bytes((20, 20, 20), (50, 30))])
+    assert len(added.images) == 2 and len(added.image_paths) == 2
+    assert all(path is not None and path.is_file() for path in added.image_paths)
+
+    with pytest.raises(ValueError, match="最多上传 3 张"):
+        brands.add_brand(directory, "Too Many",
+                         raw_images=[_png_bytes()] * 4)
+    with pytest.raises(ValueError, match="图片"):
+        brands.add_brand(directory, "Bad Multi",
+                         raw_images=[_png_bytes(), b"broken"])
+    assert all(item.name not in {"Too Many", "Bad Multi"}
+               for item in brands.load_library(directory))
+
+
+def test_replace_logo_slot_upload_and_limit_three(tmp_path):
+    directory = tmp_path / "brands"
+    added = brands.add_brand(directory, "Slots", raw_images=[_png_bytes()])
+
+    second = brands.replace_logo(directory, added.id,
+                                 _png_bytes((1, 2, 3), (60, 60)), index=1)
+    assert len(second.images) == 2
+    third = brands.replace_logo(directory, added.id,
+                                _png_bytes((4, 5, 6), (70, 70)), index=2)
+    assert len(third.images) == 3
+    with pytest.raises(ValueError, match="最多 3 张"):
+        brands.replace_logo(directory, added.id, _png_bytes(), index=3)
+    with pytest.raises(ValueError, match="位置无效"):
+        brands.replace_logo(directory, added.id, _png_bytes(), index=-1)
+
+    old_second = third.image_paths[1]
+    replaced = brands.replace_logo(directory, added.id,
+                                   _png_bytes((9, 9, 9), (90, 90)), index=1)
+    assert len(replaced.images) == 3
+    assert replaced.image_paths[1] != old_second
+    assert replaced.image_paths[0] == third.image_paths[0]
+    assert replaced.image_paths[2] == third.image_paths[2]
+    with Image.open(replaced.image_paths[1]) as img:
+        assert img.size == (90, 90)
+    reloaded = {item.id: item for item in brands.load_library(directory)}
+    assert reloaded[added.id].images == replaced.images
+
+
+def test_remove_brand_deletes_entry_and_workspace_logo_files_only(tmp_path):
+    directory = tmp_path / "brands"
+    library = brands.load_library(directory)
+    prada = next(item for item in library if item.id == "prada")
+    files = [path for path in prada.image_paths if path is not None]
+    assert files and all(path.is_file() for path in files)
+
+    removed = brands.remove_brand(directory, "prada")
+
+    assert removed.id == "prada"
+    assert all(not path.exists() for path in files)
+    assert (brands.DEFAULT_DIR / "prada.png").is_file()
+    assert (brands.DEFAULT_DIR / "prada-2.png").is_file()
+    remaining = [item.id for item in brands.load_library(directory)]
+    assert "prada" not in remaining and len(remaining) == len(library) - 1
+    raw = json.loads((directory / "brands.json").read_text(encoding="utf-8"))
+    assert all(item["id"] != "prada" for item in raw["items"])
+
+    with pytest.raises(ValueError, match="不存在"):
+        brands.remove_brand(directory, "prada")
+
+
 def test_parse_results_matches_aliases_boxes_and_ignores_non_matches():
     library = brands.load_library(brands.DEFAULT_DIR)
     raw = json.dumps({
@@ -172,6 +280,21 @@ def test_build_prompt_lists_brands_images_and_reference_paths():
     assert "{{" not in prompt
     assert "拉链头/拉片" in prompt
     assert "不属于排查范围" in prompt
+
+
+def test_build_prompt_lists_all_trademark_reference_images():
+    library = brands.load_library(brands.DEFAULT_DIR)
+    template = (Path(__file__).resolve().parents[2] / "assets" / "prompts"
+                / "brand_check.md").read_text(encoding="utf-8")
+
+    prompt = brands.build_prompt(
+        template, library, [("细节1.jpg", "in/detail-01.jpg")],
+        refs={"prada": ["in/brand-prada-1.jpg", "in/brand-prada-2.jpg",
+                        "in/brand-prada-3.jpg"]})
+
+    assert ("商标参考图：in/brand-prada-1.jpg、in/brand-prada-2.jpg、"
+            "in/brand-prada-3.jpg") in prompt
+    assert "所有商标参考图逐一对照" in prompt
 
 
 def test_avoid_crop_box_moves_or_zooms_away_from_logo_boxes():

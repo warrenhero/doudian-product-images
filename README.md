@@ -9,7 +9,7 @@
 
 设计文档：`docs/superpowers/specs/2026-12-01-商品图自动处理链路-design.md`
 
-日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.21.md`。
+日常操作、配置项与依赖清单见 `抖店商品图自动处理-使用说明-v1.6.22.md`。
 
 ## 目录约定（单品）
 
@@ -192,24 +192,33 @@
 ## 品牌与商标（受限品牌避让）
 
 - 默认内置 9 个受限品牌及其商标参考图：annandelman、MIUMIU、PRADA、YSL、alexanderwang、
-  celine、alo、dior、香奈儿；素材在技能 `assets/brands/`（`defaults.json` + 9 张白底 PNG）。
+  celine、alo、dior、香奈儿；每个品牌最多 3 张商标（覆盖文字标、字母/图形徽标、缩写等不同形态），
+  素材在技能 `assets/brands/`（`defaults.json` + 白底 PNG）。
 - 工作区商标库在 `<工作区>/brands/`（与 `prompts/` 同级）：首次使用时自动从内置默认复制图片并生成
-  `brands.json`，之后由控制台管理；每次处理/打开设置都读取磁盘，修改后下一款生效，不需要重启。
-- 品牌识别：`deps.brand_fn` 把每个细节图缩略图与各品牌商标参考图放进 `<staging>/_brands/<款>/v<版本>/in/`，
-  按 `prompts/brand_check.md` 由豆包返回命中品牌与归一化标志框 `[x,y,w,h]`（模型输出 JSON，兼容别名/大小写，
-  忽略 `none` 与未知品牌）；没有细节图时不调用豆包。识别结果写入 `brand_detected` 事件与 `brand_check` 审计。
+  `brands.json`，之后由控制台管理；旧版工作区清单（仅单张 `image`）首次读取时自动升级为 `images`
+  列表并补齐内置品牌新增商标，之后以 `images` 为准。每次处理/打开设置都读取磁盘，修改后下一款生效，不需要重启。
+- 品牌识别：`deps.brand_fn` 把每个细节图缩略图与各品牌的全部商标参考图放进
+  `<staging>/_brands/<款>/v<版本>/in/`，按 `prompts/brand_check.md` 由豆包返回命中品牌与归一化标志框
+  `[x,y,w,h]`（模型输出 JSON，兼容别名/大小写，忽略 `none` 与未知品牌；所有品牌的全部商标参考图同时参与
+  比对，命中该品牌任意一张即判命中）；没有细节图时不调用豆包。识别结果写入 `brand_detected` 事件与 `brand_check` 审计。
 - 标志避让：只处理命中的细节图，**不抠图、不做像素涂抹，也不在生成阶段扣除商标**。生成提示词保持原样，
   原比例成品必须完整保留原图商标（视觉自检会核对，商标被移除或替换成素面判不合格）。
   商标只在 1:1 / 3:4 裁切阶段通过取景避开：`crop_plan.build_prompt` 把标志框写入“商标避让（最高优先级）”段，
   要求裁切规划移动裁切框或收紧取景；解析出裁切框后程序再用 `brands.avoid_crop_box` 按目标比例复核，
   原框已避开则不动，重叠时优先等尺寸平移，放不下再逐步收紧取景（放大主体），确保成品不含商标。
   拉链头/拉片等五金上的普通图案、字母、数字、刻纹不属于排查范围（不判品牌命中），成品须原样保留。
-- 控制台：`系统设置 → 品牌与商标` 可查看全部品牌与商标预览、新增品牌（名称必填，图片可选）、
-  为任意品牌替换商标图片（PNG/JPG/WEBP，最大 8MB）。新增未上传图片的品牌先按名称/别名参与识别，
-  并提示“未上传”；后续可随时补传或替换。替换图片生成新文件名、保留旧文件，不修改 `id`/`name`。
-- 接口：`GET /api/settings` 的 `brands` 字段返回列表与目录；`GET /api/brands/image?id=<id>` 返回当前商标 PNG；
-  `POST /api/settings/brands` 支持 `{"action":"add","name":...,"data":...}` 与
-  `{"action":"replace","id":...,"data":...}`（`data` 为 base64 或 data URL）。失败返回 400 且不改动清单。
+- 控制台：`系统设置 → 品牌与商标` 可查看全部品牌与每个品牌的 3 个商标位；新增品牌（名称必填，
+  可一次选择 1–3 张图片，也可不选稍后补传）、对任意品牌的任意商标位上传或替换图片
+  （PNG/JPG/WEBP，每张最大 8MB；空位显示“上传”，已有图片显示“替换”；已满 3 张后只能替换，
+  不能再新增）。每个品牌右侧有「删除」按钮，确认后从清单移除该品牌并删除工作区内其商标图片文件
+  （内置默认模板不受影响），下一款生效。新增未上传图片的品牌先按名称/别名参与识别，并提示“未上传”；
+  后续可随时补传或替换。替换图片生成新文件名、保留旧文件，不修改 `id`/`name`。
+- 接口：`GET /api/settings` 的 `brands` 字段返回列表、目录与 `max_images: 3`，每个品牌包含 `images`
+  数组（每项有 `slot`、`has_image`、`image_url`）；`GET /api/brands/image?id=<id>&slot=<0..2>` 返回对应
+  商标 PNG（省略 `slot` 默认 0）；`POST /api/settings/brands` 支持
+  `{"action":"add","name":...,"images":[dataUrl,...]}`（也兼容旧的单张 `data`）与
+  `{"action":"replace","id":...,"slot":<0..2>,"data":...}`（`slot` 指向空位时追加）与
+  `{"action":"delete","id":...}`。失败返回 400 且不改动清单。
 
 ## 目录结构
 
@@ -218,9 +227,9 @@
 ```
 SKILL.md                   技能入口
 README.md                  本文件（技术细节）
-抖店商品图自动处理-使用说明-v1.6.21.md   使用手册
+抖店商品图自动处理-使用说明-v1.6.22.md   使用手册
 交付清单.md                 交给客户/管理员时的打包与装机清单
-VERSION                    当前版本号（1.6.21，发布 tag 为 vX.Y.Z）
+VERSION                    当前版本号（1.6.22，发布 tag 为 vX.Y.Z）
 .github/workflows/release.yml  推送 v*.*.* tag 时自动测试、构建并发布 GitHub Release
 app.bat                   统一命令行入口（转发到 scripts/app.py，按需定位 Python）
 安装.bat                   一键安装（依赖 + 工作区 + 计划任务；转发 app.bat install）
@@ -394,7 +403,7 @@ python scripts/run_once.py --open-console
 `work_api.py update` 只允许 supervisor 托管模式（通过 `app.py start` / `启动控制台.bat` /
 开机自启运行）；直接调试启动 `console.py` 时先 `stop` 再 `start --no-open` 后重试。
 完整自然语言映射见 `SKILL.md`「用户常用口令」，面向最终用户的通俗版本见
-`抖店商品图自动处理-使用说明-v1.6.21.md`。
+`抖店商品图自动处理-使用说明-v1.6.22.md`。
 
 ## 交付与安装
 
@@ -438,7 +447,7 @@ lark-cli 首次使用要先 `lark-cli config init --new`（输出授权链接）
 
 ## 远程更新
 
-- 版本号在根目录 `VERSION`（当前 `1.6.21`）；`scripts/pipeline/updater.py` 的
+- 版本号在根目录 `VERSION`（当前 `1.6.22`）；`scripts/pipeline/updater.py` 的
   `GITHUB_REPO` 已配置为公开仓库 `warrenhero/doudian-product-images`，也可在工作区 `config.yaml`
   的 `update.repo` 填写其他仓库（优先于代码常量）。仓库未配置或仍是占位 `OWNER/REPO` 时控制台检查更新会直接提示「未配置更新仓库」。
 - 控制台「系统设置 → 版本与更新」和页面右上角显示 GitHub 仓库链接（`update.repo` 可覆盖），
@@ -590,6 +599,14 @@ python scripts/run_once.py --max-tasks 1
 ```
 
 ## 版本变更记录
+
+### v1.6.22（2026-12-29）
+
+- 品牌多商标管理：每个品牌最多支持 3 张商标图，控制台可一次上传多张、按商标位替换或追加，旧版 `brands.json` 首次加载自动升级为 version 2 并补齐内置品牌新增商标。
+- 品牌删除：控制台「品牌与商标」每个已填写品牌新增删除按钮，确认后移除品牌及工作区商标文件（默认模板受保护），下一款生效。
+- 内置品牌商标补齐：为 9 个内置品牌联网补充官方/公开商标参考图（共 24 张，Miu Miu、Alexander Wang、alo 各 2 张，其余 6 个品牌各 3 张）。
+- 品牌识别同时比对全部商标：识别阶段导出每个品牌所有商标参考图，提示词要求逐张对照，命中任意一张即判定为该品牌。
+- 补充多商标存储与升级、按位替换、删除品牌、多参考图识别与控制台接口/页面回归测试。
 
 ### v1.6.21（2026-12-28）
 
