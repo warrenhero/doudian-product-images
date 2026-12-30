@@ -14,11 +14,16 @@ fonts:
   chinese_medium: ["C:/Windows/Fonts/Noto Sans SC Medium (TrueType).otf", "C:/Windows/Fonts/msyh.ttc",
                    "/System/Library/Fonts/PingFang.ttc",
                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc"]
-  chinese_light: ["C:/Windows/Fonts/msyhl.ttc", "/System/Library/Fonts/PingFang.ttc",
+  # 备注行用客户 PSD 的阿里巴巴普惠体 Light（内置精简子集，仅含默认备注文字；
+  # 备注改成其他文字时自动回退到系统细体）
+  chinese_light: ["builtin:AlibabaPuHuiTi-Light-note.ttf", "C:/Windows/Fonts/msyhl.ttc",
+                  "/System/Library/Fonts/PingFang.ttc",
                   "/usr/share/fonts/opentype/noto/NotoSansCJK-Light.ttc"]
   chinese_bold: ["C:/Windows/Fonts/msyhbd.ttc", "/System/Library/Fonts/PingFang.ttc",
                  "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"]
-  latin: ["C:/Windows/Fonts/georgia.ttf", "/System/Library/Fonts/Georgia.ttf",
+  # 标题 MODEL 用 Times New Roman 常规体（与 PSD 一致，不是粗体）
+  latin: ["C:/Windows/Fonts/times.ttf", "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+          "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
           "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"]
   latin_bold: ["C:/Windows/Fonts/timesbd.ttf", "C:/Windows/Fonts/georgiab.ttf",
                "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",

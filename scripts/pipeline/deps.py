@@ -29,7 +29,7 @@ from pipeline.settle import input_root
 from pipeline.state_paths import DAILY_LIMIT_FILE as _STATE_DAILY_LIMIT_FILE, state_file
 
 ROOT = Path(__file__).resolve().parents[2]
-OCCUPIED_ATTEMPTS = 3
+OCCUPIED_ATTEMPTS = 5
 OCCUPIED_WAIT_SECONDS = 10
 DAILY_LIMIT_FILE = "daily_limit.json"  # 豆包每日出图计数，落在 staging.root 下
 
@@ -62,9 +62,9 @@ def _failure_detail(output: str) -> str:
 def _exec_doubao(cmd: list[str], cwd: Path, timeout: int, remind: Callable[[], None],
                  stdin_text: str | None = None,
                  limit: DailyLimit | None = None) -> tuple[int, str]:
-    """调用豆包；被占用或共享服务超时则等待 10 秒重试，共 3 次。
+    """调用豆包；被占用或共享服务超时则等待 10 秒重试，共 5 次。
 
-    被占用 3 次仍占用则提醒群并抛 DoubaoOccupied；共享服务超时 3 次仍失败则
+    被占用 5 次仍占用则提醒群并抛 DoubaoOccupied；共享服务超时 5 次仍失败则
     返回最后一次 (code, output)，由调用方报错（属暂时故障，不触发群提醒）。
     limit 非空时先取一个当日额度，今天的出图次数已用完则抛 DailyLimitReached。
     """

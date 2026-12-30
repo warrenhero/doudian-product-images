@@ -54,7 +54,8 @@ def reason_stats(store: Store, category: str = "", *, events: int = REASON_EVENT
             continue
         for item in payload.get("issues") or []:
             reason = str(item.get("reason") or "").strip()
-            if reason and reason != UNLABELED_REASON:
+            if (reason and reason != UNLABELED_REASON
+                    and not single_pass.is_legacy_detail_failure(reason)):
                 counts[reason] += 1
     return [{"reason": reason, "count": count} for reason, count in counts.most_common(top)]
 
@@ -324,12 +325,15 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
                 "layout": None,
                 "failure": failures.get((key, variant), ""),
             })
+        uncropped = vdir / "uncropped" / staging_mod.main_uncropped_name(
+            Path(group.main).name)
         cards.append({
             "key": key,
             "kind": "main",
             "title": "主图" if not group.name else f"主图 · {group.name}",
             "subtitle": "" if not group.name else group.name,
             "original": _image(token, "original", original),
+            "uncropped": _image(token, "uncropped", uncropped),
             "items": items,
             "failure": _card_failure(failures, key, cfg.variants),
             "selected": chosen.get(key, cfg.variants[0]),
@@ -359,6 +363,8 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
             "title": f"细节图 {index}",
             "subtitle": Path(name).name,
             "original": _image(token, "original", original),
+            "uncropped": _image(token, "uncropped",
+                                vdir / "uncropped" / Path(name).name),
             "items": items,
             "failure": _card_failure(failures, key, cfg.variants),
             "selected": chosen.get(key, cfg.variants[0]),
@@ -385,6 +391,8 @@ def build_manifest(cfg: Config, store: Store, task: Task, payload: dict) -> dict
             "title": f"水洗标 {index}",
             "subtitle": Path(name).name,
             "original": _image(token, "original", source / name),
+            "uncropped": _image(token, "uncropped",
+                                vdir / "uncropped" / Path(name).name),
             "items": items,
             "failure": _card_failure(failures, f"wash:{index}", cfg.variants),
             "selectable": False,
@@ -464,6 +472,8 @@ def media_path(cfg: Config, task: Task, kind: str, name: str) -> Path | None:
         return None
     if kind == "original":
         base = input_root(Path(task.dir), cfg.input_dir)
+    elif kind == "uncropped":
+        base = version_dir(cfg, task) / "uncropped"
     elif kind == "refined":
         base = version_dir(cfg, task) / "refined"
     elif kind == "main3x4":

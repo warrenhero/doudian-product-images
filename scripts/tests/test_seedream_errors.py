@@ -45,3 +45,18 @@ def test_generate_puts_shape_reference_as_banshing_reference(tmp_path):
                             shape_reference=shape)
     assert out.is_file()
     assert seen["files"] == ["参考图.jpg", "版型参考.jpg"]
+
+
+def test_run_seedream_includes_error_detail(tmp_path):
+    src = tmp_path / "a.jpg"
+    Image.new("RGB", (40, 30), "white").save(src)
+
+    def run_fn(work, prompt, cfg):
+        return RunResult(False, [], "service_unavailable", 0.1, 3,
+                         "service_unavailable: 连接共享服务超时，请稍后重试")
+
+    with pytest.raises(seedream.SeedreamError) as err:
+        seedream._run_seedream(src, tmp_path / "w", "p", object(),
+                               run_fn, "t")
+    assert err.value.code == "service_unavailable"
+    assert "连接共享服务超时" in str(err.value)

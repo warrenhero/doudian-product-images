@@ -872,12 +872,12 @@ class Orchestrator:
         if not product_issues and not size_issues:
             return None, None
         names = list(dict.fromkeys(base for base, _ in product_issues))
-        # 旧版像素数精确校验已由 refine 改为比例校验+代码缩放；历史失败原因里的
-        # “成品比例/像素不符”不能再塞回 Seedream 提示词，否则模型会为凑像素反复自检重跑。
+        # 旧版细节图像素数/双画幅配对校验已由单链路本地裁切缩放替代；历史失败原因
+        # 不能再塞回 Seedream 提示词，否则模型会为凑像素或双画幅反复自检重跑。
         feedback_items = []
         for _base, item in product_issues:
             reason = str(item.get("reason") or "")
-            if reason.startswith("细节图生成失败：") and "成品比例/像素不符" in reason:
+            if single_pass.is_legacy_detail_failure(reason):
                 continue
             feedback_items.append(f"{item['file']}：{reason}")
         feedback = "；".join(feedback_items) if feedback_items else None

@@ -7,7 +7,9 @@
 - ``quota_exhausted``：输出含额度用尽标记（免费/付费额度耗尽，CLI 退出码仍为 0），不重试
 - ``timeout``：默认 exec 在 TimeoutExpired 时返回 ``(124, "timeout")``，
   与占用共用重试额度（默认最多再重试 ``occupied_retries`` 次），仍超时才放弃
-- ``crashed``：非零退出码且不是占用
+- ``service_unavailable``：豆包 CLI 共享服务连接超时（退出码 3），
+  与占用共用重试额度，等待后重试；耗尽后返回该分类并附带输出首行
+- ``crashed``：非零退出码且不是占用/共享服务超时（不重试，detail 保留输出首行）
 - ``no_products``：命令成功但工作目录下没有 png/jpg 产物
   （CLI 偶发以退出码 0 返回「出了点问题，请稍后重试」，按此分类并按占用
   重试额度重试；并发会话下 CLI 偶尔把图落在工作目录根层而不是 ``out/``，
@@ -47,6 +49,7 @@ class RunResult:
     error: str | None
     elapsed_s: float
     attempts: int
+    detail: str = ""
 
 
 class DailyLimitReached(RuntimeError):
@@ -66,8 +69,18 @@ def is_occupied(output: str) -> bool:
 
 
 def is_service_unavailable(output: str) -> bool:
-    """输出含 service_unavailable：豆包 CLI 连接共享服务超时（退出码 3），属暂时故障。"""
-    return "service_unavailable" in output
+    """输出表明豆包 CLI 连接共享服务超时（退出码 3），属暂时故障。"""
+    return "service_unavailable" in output or "连接共享服务超时" in output
+
+
+def _error_detail(output: str, *keywords: str) -> str:
+    """取输出中与故障相关的首行（优先包含关键字的行），截断后用于报错。"""
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    for keyword in keywords:
+        for line in lines:
+            if keyword in line:
+                return line[:200]
+    return lines[0][:200] if lines else ""
 
 
 def is_quota_exhausted(output: str) -> bool:
@@ -350,8 +363,8 @@ def run_task(
 ) -> RunResult:
     """执行一次豆包任务，按占用额度重试，可选在结束后强杀客户端补跑一次。
 
-    每次真实 exec 计 1 次 attempts；占用、无产物与超时共用占用重试额度，
-    kill_gui 之后的补跑也计 1。崩溃与成功不再重试。
+    每次真实 exec 计 1 次 attempts；占用、无产物、超时、共享服务连接超时共用
+    占用重试额度，kill_gui 之后的补跑也计 1。崩溃与成功不再重试。
     limit 非空时每次真实 exec 前取一个当日额度，取不到直接返回 daily_limit。
     """
     started = time.perf_counter()
@@ -360,19 +373,21 @@ def run_task(
     exec_ = exec_fn or _default_exec
     attempts = 0
 
-    def result(ok: bool, products: list[Path], error: str | None) -> RunResult:
+    def result(ok: bool, products: list[Path], error: str | None,
+               detail: str = "") -> RunResult:
         return RunResult(
             ok=ok,
             products=products,
             error=error,
             elapsed_s=time.perf_counter() - started,
             attempts=attempts,
+            detail=detail,
         )
 
     def finish(returncode: int, output: str) -> RunResult:
         """非占用结果：先判崩溃，再收集产物，最后判空。"""
         if returncode != 0:
-            return result(False, [], "crashed")
+            return result(False, [], "crashed", _error_detail(output))
         products = _collect_products(work_dir)
         if not products:
             products = _fetch_products(work_dir, output, fetch_fn)
@@ -400,6 +415,14 @@ def run_task(
                 sleep_fn(cfg.occupied_retry_delay)
                 continue
             return result(False, [], "timeout")
+        if is_service_unavailable(output):
+            # 共享服务连接超时（CLI 退出码 3）：按暂时故障等待后重试
+            if attempt < cfg.occupied_retries:
+                sleep_fn(cfg.occupied_retry_delay)
+                continue
+            return result(False, [], "service_unavailable",
+                          _error_detail(output, "service_unavailable",
+                                        "连接共享服务超时"))
         if is_quota_exhausted(output):
             return result(False, [], "quota_exhausted")  # 额度用尽：重试无意义
         if not is_occupied(output):

@@ -137,6 +137,31 @@ def test_visual_check_prompt_mentions_brand_avoid_exception():
 
 
 
+def test_build_jobs_emblem_keeps_preserve_flag_without_crop_obstacles():
+    from pipeline import brands, single_pass
+    from pipeline.select import Selection
+
+    emblem = BrandHit(
+        file="d.jpg", brand_id=brands.UNLISTED_BRAND_ID,
+        brand_name=brands.UNLISTED_BRAND.name,
+        boxes=((0.4, 0.4, 0.2, 0.2),),
+        crops={"crop_1x1": (0.1, 0.1, 0.5, 0.5)})
+    configured = BrandHit(
+        file="b.jpg", brand_id="prada", brand_name="PRADA",
+        boxes=((0.1, 0.1, 0.2, 0.2),),
+        crops={"crop_1x1": (0.4, 0.1, 0.5, 0.5)})
+    sel = Selection(main="", details=["d.jpg", "b.jpg"], category="top")
+    jobs = single_pass._build_jobs(
+        sel, ("iron",), Path("src"), Path("vdir"),
+        {"d.jpg": emblem, "b.jpg": configured})
+    by_name = {job.name: job for job in jobs if job.kind == "detail"}
+    assert by_name["d.jpg"].brand_avoid is True
+    assert by_name["d.jpg"].brand_boxes == ()
+    assert by_name["d.jpg"].brand_crops == {}
+    assert by_name["b.jpg"].brand_boxes == configured.boxes
+    assert by_name["b.jpg"].brand_crops == configured.crops
+
+
 def test_preplanned_brand_crops_used_only_as_detail_fallback():
     from pipeline import crop_plan, single_pass
     hit = BrandHit(

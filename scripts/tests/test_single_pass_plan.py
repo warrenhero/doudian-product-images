@@ -370,6 +370,52 @@ def test_brand_hit_keeps_logo_and_avoids_it_by_crop(tmp_path):
         assert red_count(vdir / rel) == 0, rel
 
 
+def test_unlisted_emblem_does_not_push_detail_crop_away_from_focus(tmp_path):
+    from pipeline import brands
+    src = tmp_path / "src"
+    _image(src / "d.jpg")
+    with Image.open(src / "d.jpg") as img:
+        from PIL import ImageDraw
+        ImageDraw.Draw(img).rectangle((300, 250, 500, 350), fill=(255, 0, 0))
+        img.save(src / "d.jpg")
+    sel = _sel(main="", details=["d.jpg"], has_background={"d.jpg": True})
+    hit = BrandHit(
+        file="d.jpg", brand_id=brands.UNLISTED_BRAND_ID,
+        brand_name=brands.UNLISTED_BRAND.name,
+        boxes=((0.375, 0.417, 0.25, 0.167),))
+    check_prompts, crop_prompts = [], []
+
+    def generate_fn(original, work_dir, prompt, tag, shape_reference=None):
+        return original
+
+    def vision_fn(prompt, images, work_dir):
+        if "crop_1x1" in prompt:
+            crop_prompts.append(prompt)
+            return 0, CROP
+        check_prompts.append(prompt)
+        return 0, _pass(_file_of(prompt))
+
+    vdir = tmp_path / "vdir"
+    result = single_pass.generate(
+        src, sel, vdir, tmp_path / "work", _cfg(), {},
+        generate_fn=generate_fn, vision_fn=vision_fn, variants=("iron",),
+        brand_avoid={"d.jpg": hit})
+    assert result.failures == []
+    assert crop_prompts and "商标避让" not in crop_prompts[0]
+    assert check_prompts and "品牌标志避让" in check_prompts[0]
+
+    import numpy as np
+
+    def red_count(path):
+        with Image.open(path) as img:
+            arr = np.asarray(img.convert("RGB"))
+        return int(((arr[:, :, 0] > 180) & (arr[:, :, 1] < 80)
+                    & (arr[:, :, 2] < 80)).sum())
+
+    for rel in ("refined/细节图-1-成品图.jpg", "detail3x4/细节图-1-成品图.jpg"):
+        assert red_count(vdir / rel) > 0, rel
+
+
 def test_crop_failure_preserves_uncropped_and_other_images_continue(tmp_path):
     src = tmp_path / "src"
     for name in ("main.jpg", "d1.jpg"):
@@ -398,3 +444,85 @@ def test_crop_failure_preserves_uncropped_and_other_images_continue(tmp_path):
     assert [(f["file"], f["stage"]) for f in result.failures] == [("d1.jpg", "crop")]
     assert any(a.kind == "uncropped" and a.original == "d1.jpg"
                for a in result.assets)
+
+
+def _brand_origin_and_generated(tmp_path):
+    """原图主体为紫色、生成图为绿色且分辨率更低，用来区分裁切来源。"""
+    from PIL import ImageDraw
+
+    src = tmp_path / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    orig = Image.new("RGB", (1800, 1200), (245, 245, 245))
+    draw = ImageDraw.Draw(orig)
+    draw.rectangle((500, 350, 1300, 850), fill=(140, 20, 200))
+    draw.rectangle((30, 24, 170, 130), fill=(255, 0, 0))
+    orig.save(src / "d.jpg", quality=95)
+    generated = tmp_path / "generated.jpg"
+    gen = Image.new("RGB", (600, 400), (245, 245, 245))
+    ImageDraw.Draw(gen).rectangle((166, 116, 433, 283), fill=(20, 160, 20))
+    gen.save(generated, quality=95)
+    return src, generated
+
+
+def test_brand_hit_detail_crops_original_with_brand_marked_preview(tmp_path):
+    src, generated = _brand_origin_and_generated(tmp_path)
+    sel = _sel(main="", details=["d.jpg"], has_background={"d.jpg": True})
+    hit = BrandHit(file="d.jpg", brand_id="b", brand_name="B",
+                   boxes=((0.02, 0.02, 0.08, 0.08),))
+    crop_previews = []
+
+    def generate_fn(original, work_dir, prompt, tag, shape_reference=None):
+        return generated
+
+    def vision_fn(prompt, images, work_dir):
+        if "crop_1x1" in prompt:
+            crop_previews.append(Path(images[0]))
+            return 0, CROP
+        return 0, _pass(_file_of(prompt))
+
+    vdir = tmp_path / "vdir"
+    result = single_pass.generate(
+        src, sel, vdir, tmp_path / "work", _cfg(), {},
+        generate_fn=generate_fn, vision_fn=vision_fn, variants=("iron",),
+        brand_avoid={"d.jpg": hit})
+    assert result.failures == []
+    assert len(crop_previews) == 1
+    with Image.open(crop_previews[0]) as img:
+        preview = img.convert("RGB")
+    assert max(preview.size) <= 1280
+    r, g, b = preview.getpixel((preview.width // 2, preview.height // 2))
+    assert r > 100 and b > 150 and g < 80, (r, g, b)
+    reds = [preview.getpixel((x, y))
+            for x in range(round(0.15 * preview.width))
+            for y in range(round(0.2 * preview.height))]
+    assert any(px[0] > 160 and px[1] < 110 and px[2] < 110 for px in reds)
+
+    for rel, size, point in (
+            ("refined/细节图-1-成品图.jpg", (1200, 1200), (600, 600)),
+            ("detail3x4/细节图-1-成品图.jpg", (900, 1200), (450, 600))):
+        with Image.open(vdir / rel) as img:
+            assert img.size == size
+            r, g, b = img.convert("RGB").getpixel(point)
+        assert r > 100 and b > 150 and g < 80, (rel, (r, g, b))
+
+
+def test_non_brand_detail_still_crops_generated_image(tmp_path):
+    src, generated = _brand_origin_and_generated(tmp_path)
+    sel = _sel(main="", details=["d.jpg"], has_background={"d.jpg": True})
+
+    def generate_fn(original, work_dir, prompt, tag, shape_reference=None):
+        return generated
+
+    def vision_fn(prompt, images, work_dir):
+        if "crop_1x1" in prompt:
+            return 0, CROP
+        return 0, _pass(_file_of(prompt))
+
+    vdir = tmp_path / "vdir"
+    result = single_pass.generate(
+        src, sel, vdir, tmp_path / "work", _cfg(), {},
+        generate_fn=generate_fn, vision_fn=vision_fn, variants=("iron",))
+    assert result.failures == []
+    with Image.open(vdir / "refined/细节图-1-成品图.jpg") as img:
+        r, g, b = img.convert("RGB").getpixel((600, 600))
+    assert g > 120 and r < 80 and b < 80, (r, g, b)

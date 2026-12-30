@@ -62,13 +62,52 @@ def test_detail_material_fold_prompt_and_background_scope():
     assert "不要熨平" in material
     assert "不要整烫、熨平或抹平" in material
     assert "不旋转、不裁切、不扩画幅" in material
-    assert "斜对角 45 度" not in material
     assert "参考图已预先旋转" not in material
     background = _build("detail", "细节图", background=True)
-    assert "背景、画面边缘和不重要的角落做平整、柔化处理" in background
+    assert "背景与角落平整柔化" in background
     assert "人工特意做的折痕" not in background
     assert "明显的褶皱、压痕必须熨平" in background
     assert "人工特意做的折痕" not in _build("main", "主图")
+
+
+def test_detail_pure_texture_macro_folds_run_diagonally_45_degrees():
+    for background in (True, False):
+        for iron in (True, False):
+            detail = _build("detail", "细节图", background=background, iron=iron)
+            for text in ("所有纹理细节图主褶皱走向（最高优先级",
+                         "主褶皱/主折痕必须沿从左下角到右上角的斜45°方向走向布局",
+                         "不得从左上到右下", "不要水平或垂直平行排列",
+                         "允许重排主褶皱的走向", "覆盖前文保留原图折痕",
+                         "针织/罗纹等竖向织纹", "织纹必须沿布面连续贯通，不得拉丝、错位、断层",
+                         "不得随褶皱旋转、斜切、重绘或改向"):
+                assert text in detail, (background, iron, text)
+            assert "纹理细节图主褶皱走向可按下方专项规则调整为左下→右上45°" in detail
+    main = _build("main", "主图")
+    assert "所有纹理细节图主褶皱走向" not in main
+    assert "斜45°" not in main
+
+
+def test_detail_texture_rule_is_always_included_for_detail_images():
+    # 材质不再豁免：所有细节图都必须带 45° 主褶皱与织纹方向/连续性保真要求
+    for background in (True, False):
+        for iron in (True, False):
+            detail = _build("detail", "细节图", background=background, iron=iron)
+            assert "主褶皱/主折痕必须沿从左下角到右上角的斜45°方向走向布局" in detail
+            assert "不得随褶皱旋转、斜切、重绘或改向" in detail
+            assert "织纹必须沿布面连续贯通" in detail
+
+
+def test_main_hanging_garment_is_symmetrized_without_unfolding_sleeves():
+    for iron in (True, False):
+        main = _build("main", "主图", iron=iron)
+        for text in ("挂拍或垂挂保持垂挂轮廓并做左右对称整理",
+                     "袖子向内收拢贴身", "整体扶正不歪斜",
+                     "不得改成展开平铺", "不得向外展开或抬高袖子、撑宽衣身、压短"):
+            assert text in main, (iron, text)
+        if iron:
+            for text in ("必须把左右调对称", "挂拍或垂挂只向内收拢对齐",
+                         "不得改成平铺、向外展开袖子、撑宽衣身或压短"):
+                assert text in main, text
 
 
 def test_detail_background_defaults_to_efefef_and_respects_config():
@@ -96,11 +135,32 @@ def test_detail_background_prompt_preserves_real_shadows():
     assert "只保留一圈" not in prompt
     assert "不画投影、接触阴影或地面阴影" not in prompt
     assert "主体外不要出现任何暗部" not in prompt
-    for text in ("真实阴影", "接触阴影", "自然投影", "台面", "不得抹掉",
-                 "无影平涂", "不得提亮", "参考图没有的暗影"):
+    for text in ("真实接触阴影", "自然投影", "台面", "不得抹掉",
+                 "无影平涂", "可适度减淡", "不得过黑、过硬或明显加重",
+                 "参考图没有的暗影"):
         assert text in prompt, text
     # 主图透明底仍然不能带地面投影
     assert "地面或阴影" in _build("main", "主图")
+
+
+def test_prompts_require_soft_indoor_studio_lighting():
+    for kind, part in (("main", "主图"), ("detail", "细节图")):
+        for background in (True, False):
+            if kind == "main" and not background:
+                continue
+            for iron in (True, False):
+                prompt = _build(kind, part, background=background, iron=iron)
+                for text in ("柔光棚拍", "室内摄影棚柔光漫反射",
+                             "整体低到中等对比", "亮面不过曝、保留纹理颜色",
+                             "暗部阴影浅淡柔和、不过黑过硬",
+                             "不用强烈侧光/聚光/硬阴影或高对比",
+                             "颜色材质纹理仍按参考图保真"):
+                    assert text in prompt, (kind, background, iron, text)
+    main = _build("main", "主图")
+    detail = _build("detail", "细节图")
+    for text in ("光影柔和均匀、低对比，亮面不过曝", "细节图真实接触阴影与自然投影浅淡柔和"):
+        assert text in detail, text
+    assert "光影柔和均匀、低对比，亮面不过曝" in main
 
 
 def test_detail_prompt_enforces_material_and_part_fidelity():
@@ -128,6 +188,65 @@ def test_prompt_keeps_zipper_opening_state():
     assert "不得沿用 `in/版型参考.jpg` 的开合状态" in shaped
 
 
+def test_prompt_keeps_collar_and_placket_edge_by_edge_for_main_and_detail():
+    for kind, part in (("main", "主图"), ("detail", "细节图")):
+        prompt = _build(kind, part)
+        for text in ("领口与门襟逐边保真", "逐边按参考图同侧保留", "翻折方向",
+                     "不得把左领与右领对调", "不得把参考图敞开的领口强行合拢",
+                     "门襟的左右搭叠方向", "不得擅自合拢"):
+            assert text in prompt, (kind, text)
+    detail = _build("detail", "细节图")
+    for text in ("细节图领口逐边保真", "不得镜像、对称化、拉平、合并或重画成其他领型",
+                 "参考图领口本身左右不对称敞开的", "保持原样不对称", "不要强行整理对称"):
+        assert text in detail, text
+    main = _build("main", "主图")
+    assert "细节图领口逐边保真" not in main
+
+
+def test_main_prompt_symmetrizes_collar_while_preserving_type_and_opening_state():
+    main = _build("main", "主图")
+    for text in ("主图领口对称整理", "仅主图，覆盖上条对领口外形的保真限制",
+                 "保持原领型（立领/翻领/毛领）、领高领宽、翻折方向与开合状态不变",
+                 "把凌乱、歪斜的领口/立领/毛领整理得规整对称",
+                 "左右领片与毛领的高度、宽度、外翻角度、轮廓弧线、毛量蓬松度左右一致",
+                 "消除一边高一低", "单侧外翻过大、塌陷或堆叠杂乱",
+                 "敞开的领口不得借此合拢", "以衣身中轴为基准",
+                 "领口/立领/毛领、门襟、兜帽、口袋左右一致",
+                 "衣身不一边宽一边窄、不歪斜"):
+        assert text in main, text
+    detail = _build("detail", "细节图")
+    assert "主图领口对称整理" not in detail
+    assert "细节图领口逐边保真" in detail
+
+
+def test_prompt_enforces_hardware_material_and_topstitching_and_forbids_invented_labels():
+    for kind, part in (("main", "主图"), ("detail", "细节图")):
+        prompt = _build(kind, part)
+        for text in ("不得新增参考图没有的领标、标签、织带、挂耳、小标、贴布",
+                     "金属/树脂/尼龙", "齿距与大小比例", "不得放大、加粗、改细或改材质",
+                     "明线/压线/绗线/肩缝明线保持明线做法", "不得改成暗线、藏线、消失或弱化",
+                     "不得把暗线改成明线"):
+            assert text in prompt, (kind, text)
+    main = _build("main", "主图")
+    for text in ("原图服装本身可见的领标", "其余暴露处按周围面料素净延续",
+                 "不得把衣架上的字母/品牌字样画到衣物上"):
+        assert text in main, text
+
+
+def test_prompt_preserves_color_brightness_and_matte_or_glossy_finish():
+    for kind, part in (("main", "主图"), ("detail", "细节图")):
+        prompt = _build(kind, part)
+        for text in ("不得整体压暗、加深、变深灰/炭灰/黑色",
+                     "不得提亮、偏黄、偏暖、偏棕、提饱和、加对比度或套滤镜",
+                     "不得为了立体感/高级感加深颜色或加重阴影",
+                     "中性色不得改成深灰/黑",
+                     "面料光泽保真", "哑光面料保持哑光柔和漫反射",
+                     "不得变成光面、油亮、塑料感或出现镜面高光/强烈反光",
+                     "光面/漆皮/缎面保持原有光泽与反射",
+                     "不得新增高光、提亮反光或抛光褶皱"):
+            assert text in prompt, (kind, text)
+
+
 def test_prompt_enforces_color_fidelity():
     for kind, part in (("main", "主图"), ("detail", "细节图")):
         for background in (True, False):
@@ -136,8 +255,21 @@ def test_prompt_enforces_color_fidelity():
             prompt = _build(kind, part, background=background)
             for text in ("颜色保真", "保持参考图的色相、冷暖、明度与饱和度",
                          "不得偏黄、偏暖", "提饱和", "套滤镜", "银灰", "香槟",
-                         "不得改成金黄/暖棕"):
+                         "不得改成深灰/黑或金黄/暖棕"):
                 assert text in prompt, (kind, background, text)
+
+
+def test_prompt_preserves_cuff_and_hem_edge_finish_design():
+    for kind, part in (("main", "主图"), ("detail", "细节图")):
+        for background in (True, False):
+            if kind == "main" and not background:
+                continue
+            for iron in (True, False):
+                prompt = _build(kind, part, background=background, iron=iron)
+                for text in ("袖口/下摆收边保真", "收边方式（锁边/包边/卷边/折边/罗纹收口）",
+                             "锁边线圈针脚", "边缘轮廓与织纹延伸",
+                             "不得改成平滑折边或光面无针脚", "不得抹平边缘罗纹"):
+                    assert text in prompt, (kind, background, iron, text)
 
 
 def test_main_prompt_preserves_seams_stitching_and_style():
@@ -238,10 +370,10 @@ def test_main_prompt_has_no_hanger_restore_conflict_and_stays_concise():
         assert text not in main, text
     # 去除挂拍道具后的补全是「不要臆造、补画」的明确例外
     assert "除上一条去除挂拍道具后的补全外" in main
-    # 9850+ 字的长提示词会丢失中段约束：控制各分支长度（含主图轮廓比例/帽领约束）
-    assert len(main) <= 4200
+    # 9850+ 字的长提示词会丢失中段约束：控制各分支长度（含主图轮廓比例/帽领/领口门襟逐边/无中生有与走线五金/颜色光泽约束）
+    assert len(main) <= 5100
     detail = _build("detail", "细节图")
-    assert len(detail) <= 4000
+    assert len(detail) <= 4500
     assert "展示部位、主体位置与画面占比和参考图一致" in detail
     assert len(_build("wash", "水洗标")) <= 2000
 

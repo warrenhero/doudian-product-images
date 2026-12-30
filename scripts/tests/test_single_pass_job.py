@@ -44,7 +44,8 @@ def _run(tmp_path, prod, **kw):
     sel = Selection(main=name if kw.pop("main", False) else "",
                     details=[name] if kw.pop("detail", False) else [],
                     purposes={name: "wash_label"} if kw.pop("wash", False) else {},
-                    category="top", material="cotton", has_background={name: True})
+                    category="top", material=kw.pop("material", "cotton"),
+                    has_background={name: kw.pop("has_background", True)})
     calls = {"gen": 0, "vision": [], "shape": [], "prompts": []}
 
     def generate_fn(original, work_dir, prompt, tag, shape_reference=None):
@@ -249,6 +250,116 @@ def test_main_3x4_expands_box_to_keep_subject_within_source(tmp_path, monkeypatc
         assert bottom - top >= 1100
 
 
+def test_main_edge_touch_keeps_subject_touching_without_extra_blank(
+        tmp_path, monkeypatch):
+    from pipeline import single_pass as sp_mod
+
+    def fake_up(img, edge):
+        scale = edge / max(img.size)
+        return img.resize((max(1, round(img.width * scale)),
+                           max(1, round(img.height * scale))),
+                          Image.Resampling.LANCZOS)
+
+    monkeypatch.setattr(sp_mod.upscale, "upscale", fake_up)
+
+    def output(_n, _original):
+        return _wide_subject_png(tmp_path / "edge.png", size=(1000, 600),
+                                 box=(0, 60, 1000, 600))
+
+    result, _calls, vdir = _run(
+        tmp_path, lambda r: _image(r / "m.jpg", bg=(239, 239, 239)),
+        name="m.jpg", main=True, output=output)
+    assert result.failures == []
+    for path, (width, height) in (
+            (vdir / "refined/主图-成品图.png", (1200, 1200)),
+            (vdir / "refined/main3x4/主图-成品图.png", (900, 1200))):
+        with Image.open(path) as img:
+            assert img.size == (width, height)
+            left, top, right, bottom = img.getchannel("A").getbbox()
+            # 原图左/右/下贴边，扩画布后仍贴边；只有原本有留白的顶部补透明画布
+            assert (left, right, bottom) == (0, width, height)
+            assert top > 0
+
+
+def test_detail_background_edge_touch_extends_with_bg_color(tmp_path, monkeypatch):
+    from pipeline import single_pass as sp_mod
+
+    def fake_up(img, edge):
+        scale = edge / max(img.size)
+        return img.resize((max(1, round(img.width * scale)),
+                           max(1, round(img.height * scale))),
+                          Image.Resampling.LANCZOS)
+
+    monkeypatch.setattr(sp_mod.upscale, "upscale", fake_up)
+
+    def output(_n, _original):
+        path = tmp_path / "detail_edge.jpg"
+        img = Image.new("RGB", (1000, 600), (239, 239, 239))
+        ImageDraw.Draw(img).rectangle((0, 60, 999, 599), fill=(30, 60, 200))
+        img.save(path)
+        return path
+
+    result, _calls, vdir = _run(tmp_path, lambda r: _image(r / "d.jpg"),
+                                name="d.jpg", detail=True, output=output)
+    assert result.failures == []
+    with Image.open(vdir / "refined/细节图-1-成品图.jpg") as img:
+        assert img.size == (1200, 1200)
+        bg = img.getpixel((600, 10))
+        subject = img.getpixel((5, 1195))
+        assert bg == pytest.approx((239, 239, 239), abs=8)
+        assert subject == pytest.approx((30, 60, 200), abs=25)
+    with Image.open(vdir / "detail3x4/细节图-1-成品图.jpg") as img:
+        assert img.size == (900, 1200)
+        # 上下 10px 为细节图标准白边，主体底部保持贴边不被白边裁掉
+        assert img.getpixel((5, 1195)) == pytest.approx((255, 255, 255), abs=5)
+        assert img.getpixel((5, 1180)) == pytest.approx((30, 60, 200), abs=25)
+        assert img.getpixel((600, 80)) == pytest.approx((239, 239, 239), abs=8)
+
+
+def test_detail_crop_keeps_planned_framing_when_foreground_touches_all_edges():
+    from pipeline import crop_plan, single_pass as sp_mod
+
+    img = Image.new("RGB", (1000, 600), (30, 60, 200))
+    ImageDraw.Draw(img).rectangle((0, 0, 299, 299), fill=(220, 30, 30))
+    box = crop_plan.CropBox(0.0, 0.0, 0.3, 0.5)
+    out = sp_mod._detail_crop(
+        img, box, (1200, 1200), (0, 0, 1000, 600), (239, 239, 239), (10, 10))
+    assert out.size == (1200, 1200)
+    # 四边都贴边的细节前景没有可补空白的边，直接按模型框取景（左上红块）
+    r, g, b = out.getpixel((100, 100))
+    assert r > 180 and b < 80
+
+
+def test_detail_crop_protects_non_touching_foreground_edge():
+    from pipeline import crop_plan, single_pass as sp_mod
+
+    img = Image.new("RGB", (1000, 600), (239, 239, 239))
+    ImageDraw.Draw(img).rectangle((0, 100, 999, 599), fill=(30, 60, 200))
+    box = crop_plan.CropBox(0.3, 0.3, 0.4, 400 / 600)
+    out = sp_mod._detail_crop(
+        img, box, (1200, 1200), (0, 100, 1000, 600), (239, 239, 239), (10, 10))
+    # 顶部原本有背景留白，模型框不能裁掉前景顶部；扩框保留顶部边界并带背景
+    assert out.getpixel((600, 10)) == pytest.approx((239, 239, 239), abs=10)
+    assert out.getpixel((600, 100)) == pytest.approx((30, 60, 200), abs=10)
+
+
+def test_detail_without_background_skips_foreground_extension(tmp_path, monkeypatch):
+    from pipeline import single_pass as sp_mod
+
+    calls = []
+    monkeypatch.setattr(
+        sp_mod.imaging, "foreground_bbox",
+        lambda *a, **kw: calls.append((a, kw)) or (100, 100, 700, 500))
+    orig = _image(tmp_path / "src" / "d.jpg", bg=(239, 239, 239))
+    result, _calls, vdir = _run(
+        tmp_path, lambda r: orig, name="d.jpg", detail=True,
+        has_background=False, output=lambda n, original: original)
+    assert result.failures == []
+    assert calls == []
+    with Image.open(vdir / "refined/细节图-1-成品图.jpg") as img:
+        assert img.size == (1200, 1200)
+
+
 def test_main_3x4_is_cropped_directly_from_original_ratio_not_from_1x1(tmp_path):
     def make(r):
         p = r / "m.jpg"
@@ -355,8 +466,9 @@ def test_self_check_failure_regenerates_with_feedback(tmp_path):
     result, calls, vdir = _run(tmp_path, lambda r: _image(r / "m.jpg"),
                                name="m.jpg", main=True, check_fn=check)
     assert calls["gen"] == 2
-    # 视觉调用顺序：check(a1)、check(a2)、crop；第 2 次 check 应带上一轮失败原因
-    assert "一只衣袖变成两只" in calls["vision"][1][1]
+    # 视觉调用顺序：check(a1)、check(a2)、crop；失败原因反馈给生图模型，但不回灌给自检模型
+    assert "一只衣袖变成两只" in calls["prompts"][1]
+    assert "一只衣袖变成两只" not in calls["vision"][1][1]
     assert result.failures == [] and (vdir / "refined/主图-成品图.png").is_file()
 
 
@@ -457,3 +569,137 @@ def test_main_exposure_retry_feeds_back_transparency_requirement(tmp_path):
     assert "不得用黑色或深色不透明底填充" in calls["prompts"][1]
     assert "主图透明背景必须为真实 alpha=0 透明" not in calls["prompts"][0]
     assert result.failures and result.failures[0]["stage"] == "generate"
+
+
+def test_seedream_service_unavailable_aborts_without_burning_attempts(tmp_path):
+    from pipeline.seedream import SeedreamError
+
+    def fail(_attempt, _original):
+        raise SeedreamError("service_unavailable",
+                            "service_unavailable: 连接共享服务超时，请稍后重试")
+
+    with pytest.raises(SeedreamError, match="service_unavailable"):
+        _run(tmp_path, lambda r: _image(r / "m.jpg"), name="m.jpg", main=True,
+             output=fail)
+
+
+def test_visual_failure_on_hat_triggers_local_repair_before_full_regen(tmp_path):
+    def check(prompt, n):
+        if n == 1:
+            return 0, json.dumps({"results": [{"file": "m.jpg", "passed": False,
+                                               "issues": ["帽子偏高，帽型不对"]}]})
+        return 0, json.dumps({"results": [{"file": "m.jpg", "passed": True,
+                                           "issues": []}]})
+
+    result, calls, _ = _run(tmp_path, lambda r: _image(r / "m.jpg"),
+                            name="m.jpg", main=True, check_fn=check)
+    assert calls["gen"] == 2
+    assert "局部修补" in calls["prompts"][1]
+    assert "帽子偏高" in calls["prompts"][1]
+    assert calls["shape"][1] is not None and Path(calls["shape"][1]).is_file()
+    assert result.failures == []
+
+
+def test_structure_failure_on_large_sides_skips_local_repair_and_regenerates_full(tmp_path):
+    orig = _image(tmp_path / "src" / "m.jpg")
+    narrow = tmp_path / "narrow.png"
+    sg = Image.new("RGBA", (800, 600), (0, 0, 0, 0))
+    ImageDraw.Draw(sg).rectangle((300, 150, 500, 450), fill=(30, 60, 200, 255))
+    sg.save(narrow)
+    good = _transparent(tmp_path / "good.png")
+
+    def output(attempt, original):
+        if attempt == 1:
+            return narrow
+        if attempt == 2:
+            return original  # 整图重生成返回与原图轮廓一致的结果
+        return good
+
+    result, calls, _ = _run(tmp_path, lambda r: orig, name="m.jpg", main=True,
+                            output=output)
+    assert calls["gen"] == 2
+    assert "局部修补" not in calls["prompts"][1]
+    checks = [kind for kind, _ in calls["vision"] if kind == "check"]
+    assert len(checks) == 1  # 第 1 次结构校验直接被拦，不浪费视觉自检
+    assert result.failures == []
+
+
+def test_misaligned_local_repair_is_discarded_and_full_regeneration_follows(tmp_path):
+    orig = _image(tmp_path / "src" / "m.jpg")
+    bad_patch = tmp_path / "mini.png"
+    mini = Image.new("RGB", (800, 600), (255, 255, 255))
+    ImageDraw.Draw(mini).rectangle((360, 270, 440, 330), fill=(220, 30, 30))
+    mini.save(bad_patch)
+    good = _transparent(tmp_path / "good.png")
+
+    def output(attempt, original):
+        if attempt == 1:
+            return orig  # 轮廓比例正常，但视觉自检报帽子问题
+        if attempt == 2:
+            return bad_patch  # 局部修补返回缩小居中的整件小图，与裁切框不对齐
+        return good
+
+    def check(prompt, n):
+        if n == 1:
+            return 0, json.dumps({"results": [{"file": "m.jpg", "passed": False,
+                                               "issues": ["帽子偏高，帽型不对"]}]})
+        return 0, json.dumps({"results": [{"file": "m.jpg", "passed": True,
+                                           "issues": []}]})
+
+    result, calls, _ = _run(tmp_path, lambda r: orig, name="m.jpg", main=True,
+                            output=output, check_fn=check)
+    assert calls["gen"] == 3
+    assert "局部修补" in calls["prompts"][1]
+    assert "上次局部修补失败" in calls["prompts"][2]
+    assert result.failures == []
+
+
+def test_near_identical_candidate_ignores_contradicted_texture_and_tint_issues(tmp_path):
+    orig = _image(tmp_path / "src" / "d.jpg", bg=(239, 239, 239),
+                  shape=(230, 230, 228))
+    issue = "竖向细罗纹被弱化，表面平滑发亮出现缎面高光，整体偏暖偏黄"
+    result, calls, _ = _run(
+        tmp_path, lambda r: orig, name="d.jpg", detail=True,
+        output=lambda attempt, original: original,
+        check_fn=lambda prompt, n: (0, json.dumps(
+            {"results": [{"file": "d.jpg", "passed": False,
+                          "issues": [issue]}]})))
+    assert calls["gen"] == 1 and result.failures == []
+    filtered = list((tmp_path / "work").rglob("filtered_issues.json"))
+    assert filtered and issue in filtered[0].read_text(encoding="utf-8")
+
+
+def test_local_edge_rib_change_keeps_visual_issue_and_retries(tmp_path):
+    orig = _image(tmp_path / "src" / "d.jpg", bg=(239, 239, 239),
+                  shape=(230, 230, 228))
+    changed = tmp_path / "changed.jpg"
+    img = Image.open(orig).copy()
+    ImageDraw.Draw(img).rectangle((200, 150, 270, 190), fill=(160, 160, 158))
+    img.save(changed)
+    issue = "袖口边缘罗纹被抹平发亮，锁边针脚消失，改成了平滑折边"
+
+    def output(attempt, original):
+        return changed if attempt == 1 else original
+
+    def check(prompt, n):
+        passed = n > 1
+        return 0, json.dumps({"results": [{"file": "d.jpg", "passed": passed,
+                                           "issues": [] if passed else [issue]}]})
+
+    result, calls, _ = _run(
+        tmp_path, lambda r: orig, name="d.jpg", detail=True,
+        output=output, check_fn=check)
+    assert calls["gen"] == 2
+    assert issue in calls["prompts"][1]
+    assert result.failures == []
+    assert not list((tmp_path / "work").rglob("filtered_issues.json"))
+
+
+def test_knit_detail_prompt_includes_45_degree_fold_rule(tmp_path):
+    result, calls, _ = _run(tmp_path, lambda r: _image(r / "d.jpg", (239, 239, 239)),
+                            name="d.jpg", detail=True, material="knit")
+    assert result.failures == []
+    prompt = calls["prompts"][0]
+    assert "斜45°" in prompt
+    assert "针织/罗纹等竖向织纹" in prompt
+    assert "织纹必须沿布面连续贯通" in prompt

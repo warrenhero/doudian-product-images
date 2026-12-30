@@ -111,3 +111,23 @@ def test_verify_format_checks_size_suffix_and_alpha(tmp_path):
     rgb_png = tmp_path / "rgb.png"
     Image.new("RGB", (1200, 1200), "white").save(rgb_png)
     assert verify.verify_format(rgb_png, (1200, 1200), (".png",), alpha=True).passed is False
+
+
+def test_near_identical_detects_near_copy_and_rejects_changed_scene(tmp_path):
+    orig = _scene(tmp_path / "orig.jpg", (255, 255, 255))
+    copy = tmp_path / "copy.png"
+    Image.open(orig).resize((900, 675), Image.Resampling.LANCZOS).save(copy)
+    assert verify.near_identical(copy, orig) is True
+    changed = _scene(tmp_path / "changed.png", (255, 255, 255),
+                     box=(320, 150, 620, 450))
+    assert verify.near_identical(changed, orig) is False
+
+
+def test_near_identical_rejects_local_edge_change_despite_low_global_mean(tmp_path):
+    orig = _scene(tmp_path / "orig.jpg", (239, 239, 239), shape=(230, 230, 228))
+    img = Image.open(orig).copy()
+    # 仅在边缘局部改动一小块：全图平均差仍小于 4，但局部像素差异明显
+    ImageDraw.Draw(img).rectangle((200, 150, 270, 190), fill=(150, 150, 148))
+    changed = tmp_path / "changed.jpg"
+    img.save(changed)
+    assert verify.near_identical(changed, orig) is False

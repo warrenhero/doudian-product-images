@@ -39,7 +39,7 @@ def _bbox(img: Image.Image, threshold: int = 245):
 
 def test_embedded_template_is_small_and_complete():
     data = json.dumps(size_chart.TEMPLATE, ensure_ascii=False)
-    assert len(data.encode("utf-8")) < 3000
+    assert len(data.encode("utf-8")) < 3400
     assert "psd" not in data.lower()
     texts = size_chart.TEMPLATE["texts"]
     assert texts["title_latin"] == "MODEL"
@@ -53,6 +53,28 @@ def test_embedded_template_is_small_and_complete():
     assert size_chart.TEMPLATE["colors"]["note"] == "#1B1B1B"
     assert RULE["note"] == texts["note"]
     assert RULE["colors"]["note"] == "#1B1B1B"
+
+
+def test_fonts_match_customer_psd_title_times_regular_and_note_puhuiti_light():
+    """客户 PSD：MODEL 是 Times 常规体（非粗体），备注是阿里巴巴普惠体 Light 带字距。"""
+    layout = size_chart.TEMPLATE["layout"]
+    title = next(e for e in layout["elements"] if e["field"] == "title_latin")
+    assert title["font"] == "latin"
+    assert size_chart.TEMPLATE["fonts"]["latin"][0] == "C:/Windows/Fonts/times.ttf"
+    assert RULE["fonts"]["latin"][0] == "C:/Windows/Fonts/times.ttf"
+    assert layout["note"]["font"] == "chinese_light"
+    assert layout["note"]["tracking"] == 1.5
+    builtin = next(c for c in RULE["fonts"]["chinese_light"] if c.startswith("builtin:"))
+    assert size_chart.TEMPLATE["fonts"]["chinese_light"][0] == builtin
+    font_path = size_chart.BUILTIN_FONTS[builtin.split(":", 1)[1]]
+    assert font_path.is_file() and font_path.stat().st_size < 30_000
+
+    note = RULE["note"]
+    chosen = size_chart._font(RULE["fonts"]["chinese_light"], 21.75, note)
+    assert Path(chosen.path) == font_path
+    # 备注改成内置子集缺少的字时回退到系统字体，不出现缺字方框
+    fallback = size_chart._font(RULE["fonts"]["chinese_light"], 21.75, "自定义文案")
+    assert Path(fallback.path) != font_path
 
 
 def test_render_matches_psd_centering_and_spacing(tmp_path):

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 from PIL import Image
 
@@ -9,10 +11,33 @@ RAW = '{"crop_1x1":[0.2,0.2,0.5,0.2],"crop_3x4":[0.2,0.2,0.5,0.5]}'
 def test_parse_plan_returns_exact_ratio_boxes_expanding_only():
     boxes = cp.parse_plan(RAW)
     sq, tall = boxes["crop_1x1"], boxes["crop_3x4"]
-    assert (sq.x, sq.y, sq.w, sq.h) == pytest.approx((0.2, 0.05, 0.5, 0.5))
+    assert (sq.x, sq.y, sq.w, sq.h) == pytest.approx((0.2, 1 / 12, 0.5, 0.5))
     assert tall.w == pytest.approx(tall.h * 0.75)
-    assert tall.y == pytest.approx(0.45 - (0.5 / 0.75) / 2)
+    assert tall.x == pytest.approx(0.2)
+    assert tall.y == pytest.approx(0.0)
     assert tall.h == pytest.approx(0.5 / 0.75)
+
+
+def test_parse_plan_unifies_1x1_and_3x4_at_same_focus_center():
+    raw = ('{"crop_1x1":[0.05,0.55,0.36,0.36],'
+           '"crop_3x4":[0.50,0.10,0.30,0.40]}')
+    boxes = cp.parse_plan(raw, aspect=4 / 3)
+    sq, tall = boxes["crop_1x1"], boxes["crop_3x4"]
+    sq_center = (sq.x + sq.w / 2, sq.y + sq.h / 2)
+    tall_center = (tall.x + tall.w / 2, tall.y + tall.h / 2)
+    assert sq_center == pytest.approx((0.23, 0.73))
+    assert tall_center == pytest.approx(sq_center)
+    for box, ratio in ((sq, 1.0), (tall, 0.75)):
+        assert (box.w / box.h) * (4 / 3) == pytest.approx(ratio)
+        assert box.x >= 0 and box.y >= 0
+        assert box.x + box.w <= 1 + 1e-9 and box.y + box.h <= 1 + 1e-9
+
+
+def test_parse_plan_can_keep_main_crop_centers_independent():
+    boxes = cp.parse_plan(RAW, align_3x4=False)
+    sq, tall = boxes["crop_1x1"], boxes["crop_3x4"]
+    assert (sq.x, sq.y) == pytest.approx((0.2, 0.05))
+    assert tall.y == pytest.approx(0.45 - (0.5 / 0.75) / 2)
 
 
 def test_parse_plan_scales_overflow_then_clamps_center():
@@ -88,6 +113,38 @@ def test_crop_to_upscales_only_the_crop_block_when_smaller_than_target():
     assert calls == [((200, 200), 1200)]
 
 
+def test_crop_prompt_prioritizes_visual_focus_and_keeps_parts_complete():
+    root = Path(__file__).resolve().parents[2]
+    text = (root / "assets/prompts/crop_plan.md").read_text(encoding="utf-8")
+    for word in ("细节图视觉焦点优先（最高优先级）", "中间的拉链与拉头", "中间拉链及拉头一带",
+                 "让拉链处于画面视觉中心", "不得把裁切框放在纯面料平面、侧边袖身、口袋一角",
+                 "细节图关键部件必须完整（最高优先级）", "至少约画面 5% 的边距",
+                 "不得让裁切框边缘切过、截断或只露出一部分领口/毛领、袖口/毛边",
+                 "宁可画面里多留一些背景，也不要截断领口、毛领和袖口"):
+        assert word in text, word
+
+
+def test_crop_prompt_unifies_1x1_and_3x4_framing_and_keeps_subject_clear():
+    root = Path(__file__).resolve().parents[2]
+    text = (root / "assets/prompts/crop_plan.md").read_text(encoding="utf-8")
+    for word in ("1:1 与 3:4 取景位置必须统一（最高优先级）", "同一个视觉焦点与中心点",
+                 "不得把其中任一框移到不同部位、背景、空白或边角", "斜向拉链",
+                 "主体清晰、画面美观"):
+        assert word in text, word
+
+
+def test_brand_avoid_note_keeps_visual_focus_and_complete_parts():
+    note = cp.brand_avoid_note([(0.1, 0.1, 0.1, 0.1)])
+    for word in ("构图美观、有视觉焦点", "以细节焦点和关键部件完整为先", "中间的拉链与拉头",
+                 "不得为了避开商标把裁切框移到无特征的侧边、角落、纯面料平面或大片空白处",
+                 "不得裁断领口/毛领、袖口等关键部件",
+                 "只框中间拉链与拉头，避开两侧带商标的纽扣",
+                 "让拉链等焦点仍处于画面中心",
+                 "1:1 与 3:4 仍必须围绕同一视觉焦点与中心",
+                 "同步平移或同步收紧", "不得让其中一个框移到纯面料、空白或边角"):
+        assert word in note, word
+
+
 def test_build_prompt_replaces_placeholders():
     text = cp.build_prompt("{{kind}}|{{image}}|crop_1x1", "主图", "in/a.jpg")
     assert text == "主图|in/a.jpg|crop_1x1"
@@ -102,10 +159,23 @@ def test_build_prompt_inserts_brand_avoid_note_only_when_hit():
     assert "商标避让" in text
     assert "[0.828,0.125,0.076,0.082]" in text
     assert "移动裁切框或收紧取景" in text
+    assert "红色矩形框" in text
+    assert "构图美观、有视觉焦点" in text
     assert "不得要求擦除" in text
     from pathlib import Path
     root = Path(__file__).resolve().parents[2] / "assets" / "prompts"
     assert "{{brand_avoid}}" in (root / "crop_plan.md").read_text(encoding="utf-8")
+
+
+def test_mark_brand_boxes_outlines_avoid_regions_and_ignores_invalid():
+    img = Image.new("RGB", (400, 300), (255, 255, 255))
+    marked = cp.mark_brand_boxes(
+        img, [(0.25, 0.25, 0.5, 0.5), (0.9, 0.9, 0, 0), ("bad",)])
+    assert img.getpixel((200, 150)) == (255, 255, 255)
+    assert marked.getpixel((200, 150)) == (255, 255, 255)
+    assert marked.getpixel((100, 150)) == (255, 0, 0)
+    assert marked.getpixel((200, 75)) == (255, 0, 0)
+    assert cp.mark_brand_boxes(img, []) is img
 
 
 def test_box_contains_subject():
@@ -154,6 +224,42 @@ def test_extend_main_canvas_places_complete_subject_on_transparent_canvas():
     assert (right - left) / (bottom - top) == pytest.approx(800 / 460, abs=0.05)
     assert out.getpixel((0, 0))[3] == 0
     assert out.getpixel((450, 600))[3] == 255
+
+
+def test_extend_main_canvas_keeps_touching_edges_without_extra_blank():
+    # 现实案例：主体贴左/右/下边，仅顶部有空白；扩 3:4 只补顶部，不补其他方向
+    size = (1881, 1254)
+    subject = (0, 119, 1881, 1254)
+    img = Image.new("RGBA", size, (0, 0, 0, 0))
+    img.paste((30, 40, 60, 255), subject)
+    out = cp.extend_main_canvas(img, subject, (900, 1200))
+    left, top, right, bottom = out.getchannel("A").getbbox()
+    assert (left, right, bottom) == (0, 900, 1200)
+    assert top > 0
+    assert (right - left) / (bottom - top) == pytest.approx(
+        1881 / 1135, abs=0.05)
+    assert out.getpixel((450, 0))[3] == 0
+    assert out.getpixel((450, 1199))[3] == 255
+
+
+def test_extend_main_canvas_only_pads_non_touching_sides():
+    # 仅底部贴边：左右按常规留白、顶部仍保留，底部保持贴边
+    img = Image.new("RGBA", (1000, 600), (0, 0, 0, 0))
+    subject = (100, 100, 900, 600)
+    img.paste((30, 40, 60, 255), subject)
+    out = cp.extend_main_canvas(img, subject, (900, 1200))
+    left, top, right, bottom = out.getchannel("A").getbbox()
+    assert bottom == 1200 and top > 0
+    assert left > 0 and right < 900
+    assert (right - left) / (bottom - top) == pytest.approx(
+        800 / 500, abs=0.05)
+
+
+def test_extend_main_canvas_fills_canvas_when_all_edges_touch():
+    # 四边贴边且比例不同：无法无损完整容纳，铺满裁切而不额外补空白
+    img = Image.new("RGBA", (1000, 600), (30, 40, 60, 255))
+    out = cp.extend_main_canvas(img, (0, 0, 1000, 600), (900, 1200))
+    assert out.getchannel("A").getbbox() == (0, 0, 900, 1200)
 
 
 def test_parse_plan_skips_cli_session_metadata_before_crop_json():

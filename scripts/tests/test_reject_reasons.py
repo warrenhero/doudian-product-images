@@ -33,6 +33,23 @@ def test_reason_stats_counts_and_skips_unlabeled(tmp_path):
     ]
 
 
+def test_reason_stats_skips_legacy_detail_pixel_and_pair_failures(tmp_path):
+    """旧版原生像素数/双画幅配对校验属于历史正常现象，不再计入最近打回原因。"""
+    store = _store(tmp_path)
+    issues = [
+        {"file": "a", "reason": "细节图生成失败：细节图 1:1 成品比例/像素不符："
+                                "1536×1536（比例 1.000，要求 1200×1200，比例 1.000）"},
+        {"file": "b", "reason": "细节图生成失败：Seedream 未同时产出 1:1 与 3:4 两张细节图成品"
+                                "（缺少 1:1、3:4，收到：参考图_1x1.jpg(1536×1536)、"
+                                "参考图_3x4.jpg(1330×1773)）"},
+        {"file": "c", "reason": "颜色偏黄"},
+    ]
+    store.append_event("t1", "verify_failed", json.dumps({
+        "category": "top", "issues": issues}, ensure_ascii=False), 0.0)
+
+    assert reason_stats(store, "top") == [{"reason": "颜色偏黄", "count": 1}]
+
+
 def test_reason_stats_filters_by_category(tmp_path):
     store = _store(tmp_path)
     store.append_event("t1", "reject_items", json.dumps({

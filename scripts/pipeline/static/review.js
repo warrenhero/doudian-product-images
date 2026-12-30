@@ -25,13 +25,18 @@ function shot(ref, tag, hint) {
   </div>`;
 }
 
+// 1:1、3:4 成品有抖音排版图时优先展示抖音排版
+const squareOf = (it) => it.layout || it.refined;
+const tallOf = (it) => it.layout3x4 || it.main3x4;
+
 function groupCard(g) {
-  const itemHtml = g.items.map(it => [
-    shot(it.refined, it.label, it.failure || g.failure),
-    g.kind === 'main' ? shot(it.main3x4, `主图3:4 · ${it.label}`, it.failure || g.failure) : '',
-    g.kind === 'detail' ? shot(it.layout, `抖音排版 · ${it.label}`, it.failure || g.failure) +
-      shot(it.layout3x4, `抖音排版·${it.label}3x4`, it.failure || g.failure) : ''
-  ].join('')).join('');
+  const multi = g.items.length > 1;
+  const itemHtml = g.items.map(it => {
+    const suffix = multi ? ` · ${it.label}` : '';
+    const failure = it.failure || g.failure;
+    return shot(squareOf(it), `成品图·1:1${suffix}`, failure) +
+      shot(tallOf(it), `成品图·3:4${suffix}`, failure || '暂无3:4成品');
+  }).join('');
   const only = g.items.length === 1 ? g.items[0] : null;
   const radios = g.items.map(it => {
     const checked = g.selected === it.variant ? 'checked' : '';
@@ -42,12 +47,13 @@ function groupCard(g) {
     ? `<div class="radios"><span class="fixed-version" data-variant="${esc(only.variant)}" title="当前仅一个版本，无需选择">${esc(only.label)}</span></div>`
     : `<div class="radios">${radios}</div>`;
   const original = shot(g.original, '原图');
+  const uncropped = shot(g.uncropped, '成品图·原比例', g.failure || '暂无原比例成品');
   return `<section class="card" data-key="${esc(g.key)}">
     <div class="card-head">
       <h3>${esc(g.title)}</h3>
       <span class="sub">${esc(g.subtitle || '')}</span>
     </div>
-    <div class="grid">${original}${itemHtml}</div>
+    <div class="grid">${original}${uncropped}${itemHtml}</div>
     <div class="choose">
       ${versionPick}
       <label class="reject-toggle"><input type="checkbox" class="reject-box"> 本图不合格</label>
@@ -118,9 +124,9 @@ function render() {
   const washes = data.groups.filter(g => g.kind === 'wash');
   const sizes = data.groups.filter(g => g.kind === 'size');
   $('#content').innerHTML =
-    `<div class="section-title"><h2>主图</h2><span>原图 / 成品图</span></div>` +
+    `<div class="section-title"><h2>主图</h2><span>原图 / 成品图·原比例 / 成品图·1:1 / 成品图·3:4</span></div>` +
     mainGroups.map(groupCard).join('') +
-    `<div class="section-title"><h2>细节图</h2><span>原图 / 成品图精修 / 成品图排版 / 抖音排版3:4</span></div>` +
+    `<div class="section-title"><h2>细节图</h2><span>原图 / 成品图·原比例 / 成品图·1:1 / 成品图·3:4（优先抖音排版）</span></div>` +
     details.map(groupCard).join('') +
     washSection(washes) +
     sizeSection(sizes) +
@@ -144,18 +150,44 @@ function bindCards() {
       r.addEventListener('change', updateSummary));
   });
   document.querySelectorAll('.shot[data-full]').forEach(node =>
-    node.addEventListener('click', () => openModal(node.dataset.full, node.dataset.cap)));
+    node.addEventListener('click', () => {
+      const scope = node.closest('.card') || node.parentElement || document;
+      const nodes = [...scope.querySelectorAll('.shot[data-full]')];
+      const shots = nodes.map(n => ({ full: n.dataset.full, cap: n.dataset.cap }));
+      openModal(shots, nodes.indexOf(node));
+    }));
 }
 
-function openModal(src, cap) {
-  $('#modal-img').src = src;
-  $('#modal-cap').textContent = cap || '';
+let modalShots = [];
+let modalIndex = -1;
+
+function showModal(index) {
+  if (!modalShots.length) return;
+  modalIndex = (index + modalShots.length) % modalShots.length;
+  const cur = modalShots[modalIndex];
+  $('#modal-img').src = cur.full;
+  const count = modalShots.length > 1 ? `（${modalIndex + 1}/${modalShots.length}）` : '';
+  $('#modal-cap').textContent = (cur.cap || '') + count;
+  $('#modal-prev').hidden = modalShots.length < 2;
+  $('#modal-next').hidden = modalShots.length < 2;
+}
+
+function openModal(shots, index) {
+  modalShots = shots;
+  showModal(index);
   $('#modal').classList.add('open');
+}
+
+function stepModal(delta) {
+  if (modalIndex < 0) return;
+  showModal(modalIndex + delta);
 }
 
 function closeModal() {
   $('#modal').classList.remove('open');
   $('#modal-img').src = '';
+  modalShots = [];
+  modalIndex = -1;
 }
 
 function rejectedCards() {
@@ -261,8 +293,18 @@ function rejectAll() {
 $('#submit').addEventListener('click', submit);
 $('#reject-all').addEventListener('click', rejectAll);
 $('#modal-close').addEventListener('click', closeModal);
+$('#modal-prev').addEventListener('click', (e) => { e.stopPropagation(); stepModal(-1); });
+$('#modal-next').addEventListener('click', (e) => { e.stopPropagation(); stepModal(1); });
 $('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if ($('#modal').classList.contains('open')) closeModal();
+    return;
+  }
+  if (!$('#modal').classList.contains('open')) return;
+  if (e.key === 'ArrowLeft') { e.preventDefault(); stepModal(-1); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); stepModal(1); }
+});
 
 (async () => {
   try {

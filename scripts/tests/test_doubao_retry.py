@@ -102,3 +102,47 @@ def test_non_cdn_image_url_is_not_downloaded(tmp_path):
 
     assert not result.ok and result.error == "no_products"
     assert called == []
+
+
+def test_service_unavailable_retried_until_success(tmp_path: Path):
+    """共享服务连接超时属暂时故障：等待后重试，恢复后继续成功。"""
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.png").write_bytes(b"png")
+    sleeps: list[float] = []
+
+    exec_, calls = _exec_returning(
+        (3, "service_unavailable: 连接共享服务超时，请稍后重试"),
+        (3, "service_unavailable: 连接共享服务超时，请稍后重试"),
+        (0, "done"),
+    )
+    result = run_task(tmp_path, "prompt", _cfg(4), exec_fn=exec_,
+                      sleep_fn=sleeps.append)
+
+    assert result.ok and result.error is None
+    assert result.attempts == 3
+    assert len(calls) == 3
+    assert len(sleeps) == 2
+
+
+def test_service_unavailable_gives_up_after_retries_and_keeps_reason(tmp_path: Path):
+    """只有中文超时提示也应识别为暂时故障；耗尽重试后带上真实原因。"""
+    exec_, calls = _exec_returning((3, "连接共享服务超时，请稍后重试"))
+    result = run_task(tmp_path, "prompt", _cfg(2), exec_fn=exec_,
+                      sleep_fn=lambda _: None)
+
+    assert (result.ok, result.error) == (False, "service_unavailable")
+    assert result.attempts == 3
+    assert len(calls) == 3
+    assert "连接共享服务超时" in result.detail
+
+
+def test_crashed_not_retried_and_keeps_output_detail(tmp_path: Path):
+    """真正的崩溃不重试，但保留输出首行便于排查。"""
+    exec_, calls = _exec_returning((1, "fatal boom\nstack trace"))
+    result = run_task(tmp_path, "prompt", _cfg(4), exec_fn=exec_,
+                      sleep_fn=lambda _: None)
+
+    assert (result.ok, result.error) == (False, "crashed")
+    assert result.attempts == 1 and len(calls) == 1
+    assert result.detail == "fatal boom"

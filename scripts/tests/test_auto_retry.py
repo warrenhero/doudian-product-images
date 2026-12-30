@@ -265,27 +265,31 @@ def test_rerun_scope_normalizes_3x4_visual_failure_name(tmp_path):
 
 
 def test_rerun_scope_drops_legacy_pixel_mismatch_feedback(tmp_path):
-    """旧版像素数精确校验的失败原因不能回灌给 Seedream，避免模型为凑像素反复自检重跑。"""
+    """旧版像素数精确校验与双画幅配对失败原因不能回灌给 Seedream，避免模型反复重跑。"""
     orch, store, _texts = _orch(tmp_path)
     now = NIGHT
     _task(store, "t1", status=state.QUEUED, at=now)
-    legacy = ("细节图生成失败：细节图 1:1 成品比例/像素不符：1536×1536"
-              "（比例 1.000，要求 1200×1200，比例 1.000）")
+    legacy_pixel = ("细节图生成失败：细节图 1:1 成品比例/像素不符：1536×1536"
+                    "（比例 1.000，要求 1200×1200，比例 1.000）")
+    legacy_pair = ("细节图生成失败：Seedream 未同时产出 1:1 与 3:4 两张细节图成品"
+                   "（缺少 1:1、3:4，收到：参考图_1x1.jpg(1536×1536)、"
+                   "参考图_3x4.jpg(1330×1773)）")
     store.append_event("t1", "blocked", json.dumps({
         "version": 1, "issues": [
-            {"file": "detail-1.jpg", "reason": legacy},
-            {"file": "detail-2.jpg", "reason": "颜色偏黄"},
+            {"file": "detail-1.jpg", "reason": legacy_pixel},
+            {"file": "detail-2.jpg", "reason": legacy_pair},
+            {"file": "detail-3.jpg", "reason": "颜色偏黄"},
         ]}, ensure_ascii=False), now)
-    selection = Selection("main.jpg", ["detail-1.jpg", "detail-2.jpg"],
+    selection = Selection("main.jpg", ["detail-1.jpg", "detail-2.jpg", "detail-3.jpg"],
                           category="shirt")
 
     names, feedback = orch._rerun_scope("t1", 1, selection)
 
-    assert names == ["detail-1.jpg", "detail-2.jpg"]
-    assert feedback == "detail-2.jpg：颜色偏黄"
+    assert names == ["detail-1.jpg", "detail-2.jpg", "detail-3.jpg"]
+    assert feedback == "detail-3.jpg：颜色偏黄"
 
     store.append_event("t1", "blocked", json.dumps({
-        "version": 1, "issues": [{"file": "detail-1.jpg", "reason": legacy}],
+        "version": 1, "issues": [{"file": "detail-1.jpg", "reason": legacy_pixel}],
     }, ensure_ascii=False), now + 1)
     names, feedback = orch._rerun_scope("t1", 1, selection)
 

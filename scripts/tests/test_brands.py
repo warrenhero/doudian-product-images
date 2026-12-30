@@ -280,6 +280,7 @@ def test_build_prompt_lists_brands_images_and_reference_paths():
     assert "{{" not in prompt
     assert "拉链头/拉片" in prompt
     assert "不属于排查范围" in prompt
+    assert "裁切取景时不得为了避开它移离拉链等视觉焦点" in prompt
 
 
 def test_build_prompt_lists_all_trademark_reference_images():

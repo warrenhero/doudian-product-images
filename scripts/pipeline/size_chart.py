@@ -10,12 +10,19 @@
 
 import json
 import shutil
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from pipeline.select import _iter_json_objects, _strip_fence
+
+ROOT = Path(__file__).resolve().parents[2]
+# 客户 PSD 备注行用的阿里巴巴普惠体 Light；仅内嵌备注文字所需的精简子集
+BUNDLED_NOTE_FONT = ROOT / "assets" / "fonts" / "AlibabaPuHuiTi-Light-note.ttf"
+BUILTIN_FONTS = {BUNDLED_NOTE_FONT.name: BUNDLED_NOTE_FONT}
+BUILTIN_PREFIX = "builtin:"
 
 # 尺码从小到大；识别结果必须落在这个序列里且严格递增
 SIZE_ORDER = ("XXS", "XS", "S", "M", "L", "XL", "XXL", "XXXL")
@@ -60,14 +67,17 @@ TEMPLATE = {
                            "C:/Windows/Fonts/msyh.ttc",
                            "/System/Library/Fonts/PingFang.ttc",
                            "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc"],
-        "chinese_light": ["C:/Windows/Fonts/msyhl.ttc",
+        "chinese_light": ["builtin:AlibabaPuHuiTi-Light-note.ttf",
+                          "C:/Windows/Fonts/msyhl.ttc",
                           "/System/Library/Fonts/PingFang.ttc",
                           "/usr/share/fonts/opentype/noto/NotoSansCJK-Light.ttc"],
         "chinese_bold": ["C:/Windows/Fonts/msyhbd.ttc",
                          "/System/Library/Fonts/PingFang.ttc",
                          "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"],
-        "latin": ["C:/Windows/Fonts/georgia.ttf",
-                  "/System/Library/Fonts/Georgia.ttf",
+        # 客户 PSD 的 MODEL 实际为 Times New Roman 常规体（非粗体）
+        "latin": ["C:/Windows/Fonts/times.ttf",
+                  "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+                  "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
                   "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"],
         "latin_bold": ["C:/Windows/Fonts/timesbd.ttf",
                        "C:/Windows/Fonts/georgiab.ttf",
@@ -80,7 +90,7 @@ TEMPLATE = {
     },
     "layout": {
         "elements": [
-            {"field": "title_latin", "font": "latin_bold", "size": 58, "center_y": 141.5, "color": "title"},
+            {"field": "title_latin", "font": "latin", "size": 60.5, "center_y": 141.5, "color": "title"},
             {"field": "title_cn", "font": "chinese", "size": 37, "center_y": 193.5, "color": "title"},
             {"field": "model_name", "font": "chinese", "size": 33.5, "center_y": 267, "color": "pill_text",
              "pill": {"top": 235, "width": 168, "height": 63, "fill": "pill_bg"}},
@@ -94,7 +104,7 @@ TEMPLATE = {
             "header_bg": "header_bg", "cell_font": "chinese_medium", "cell_size": 26.5,
             "cell_color": "body", "row_alt": "row_alt",
         },
-        "note": {"font": "chinese_light", "size": 22.5, "color": "note"},
+        "note": {"font": "chinese_light", "size": 21.75, "color": "note", "tracking": 1.5},
     },
 }
 
@@ -360,28 +370,84 @@ def with_font(rule: dict, font: str | Path | None) -> dict:
     return updated
 
 
-def _font(paths, size: float) -> ImageFont.FreeTypeFont:
+def _has_glyphs(path: Path, text: str) -> bool:
+    """读 TTF cmap 检查字符是否都有字形；用于内置精简字体缺少自定义文案时回退。"""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return False
+    if len(data) < 12:
+        return False
+    cmap = None
+    for i in range(struct.unpack(">H", data[4:6])[0]):
+        tag, _, offset, _ = struct.unpack(">4sIII", data[12 + i * 16:28 + i * 16])
+        if tag == b"cmap":
+            cmap = offset
+            break
+    if cmap is None:
+        return False
+    todo = {ord(ch) for ch in text}
+    for i in range(struct.unpack(">H", data[cmap + 2:cmap + 4])[0]):
+        _, _, offset = struct.unpack(">HHI", data[cmap + 4 + i * 8:cmap + 12 + i * 8])
+        sub = cmap + offset
+        fmt = struct.unpack(">H", data[sub:sub + 2])[0]
+        if fmt == 4:
+            seg = struct.unpack(">H", data[sub + 6:sub + 8])[0] // 2
+            ends = struct.unpack(f">{seg}H", data[sub + 14:sub + 14 + seg * 2])
+            starts = struct.unpack(f">{seg}H", data[sub + 16 + seg * 2:sub + 16 + seg * 4])
+            for cp in list(todo):
+                if any(start <= cp <= end for start, end in zip(starts, ends)):
+                    todo.discard(cp)
+        elif fmt == 12:
+            count = struct.unpack(">I", data[sub + 12:sub + 16])[0]
+            for g in range(count):
+                start, end, _ = struct.unpack(">III", data[sub + 16 + g * 12:sub + 28 + g * 12])
+                for cp in list(todo):
+                    if start <= cp <= end:
+                        todo.discard(cp)
+        if not todo:
+            return True
+    return False
+
+
+def _font(paths, size: float, text: str = "") -> ImageFont.FreeTypeFont:
     """按顺序找第一个可用的字体文件；都没有时报错，不退回点阵字体。"""
     if isinstance(paths, str):
         paths = [paths]
-    for path in paths or []:
-        if path and Path(path).is_file():
-            try:
-                return ImageFont.truetype(str(path), size)
-            except OSError:
-                continue
+    for raw in paths or []:
+        raw = str(raw or "")
+        path = BUILTIN_FONTS.get(raw[len(BUILTIN_PREFIX):]) if raw.startswith(BUILTIN_PREFIX) else Path(raw)
+        if not path or not path.is_file():
+            continue
+        if path == BUNDLED_NOTE_FONT and text and not _has_glyphs(path, text):
+            continue
+        try:
+            return ImageFont.truetype(str(path), size)
+        except OSError:
+            continue
     raise SizeChartError("找不到可用字体，请检查内嵌模板或 rules/size.yaml 的 fonts")
 
 
-def _tracked(draw: ImageDraw.ImageDraw, text: str, font, cx: float, top: float,
-             fill: str, tracking: float) -> None:
-    """带字距的居中文本，用于标题 MODEL。"""
-    widths = [draw.textlength(ch, font=font) for ch in text]
-    total = sum(widths) + tracking * (len(text) - 1)
-    x = cx - total / 2
-    for ch, width in zip(text, widths):
-        draw.text((x, top), ch, font=font, fill=fill)
-        x += width + tracking
+def _tracked_bbox(draw: ImageDraw.ImageDraw, text: str, font, tracking: float):
+    """逐字加字距排布的墨迹包围盒（相对首字原点）。"""
+    x = 0.0
+    boxes = []
+    for ch in text:
+        box = draw.textbbox((0, 0), ch, font=font)
+        boxes.append((box[0] + x, box[1], box[2] + x, box[3]))
+        x += draw.textlength(ch, font=font) + tracking
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes),
+            max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+
+def _draw_tracked(draw: ImageDraw.ImageDraw, text: str, font, cx: float, cy: float,
+                  fill: str, tracking: float) -> None:
+    """带字距、按墨迹包围盒居中的文本，用于客稿备注行。"""
+    x0, y0, x1, y1 = _tracked_bbox(draw, text, font, tracking)
+    x, y = cx - (x0 + x1) / 2, cy - (y0 + y1) / 2
+    for ch in text:
+        draw.text((x, y), ch, font=font, fill=fill)
+        x += draw.textlength(ch, font=font) + tracking
 
 
 def _draw_center(draw: ImageDraw.ImageDraw, text: str, font, cx: float, top: float,
@@ -446,11 +512,11 @@ def _render(table: SizeTable, rule: dict, width: int, height: int) -> Image.Imag
 
     font_cache: dict[tuple[str, float], ImageFont.FreeTypeFont] = {}
 
-    def font(role: str, base_size: float) -> ImageFont.FreeTypeFont:
+    def font(role: str, base_size: float, text: str = "") -> ImageFont.FreeTypeFont:
         px = max(1.0, round(base_size * scale, 2))
-        key = (role, px)
+        key = (role, px, text if role == "chinese_light" else "")
         if key not in font_cache:
-            font_cache[key] = _font(fonts.get(role), px)
+            font_cache[key] = _font(fonts.get(role), px, text)
         return font_cache[key]
 
     def span(base: float) -> float:
@@ -458,8 +524,9 @@ def _render(table: SizeTable, rule: dict, width: int, height: int) -> Image.Imag
 
     probe = ImageDraw.Draw(Image.new("L", (1, 1)))
     note = texts.get("note")
-    note_font = font(layout["note"]["font"], layout["note"]["size"]) if note else None
-    note_box = probe.textbbox((0, 0), note, font=note_font) if note else None
+    note_font = font(layout["note"]["font"], layout["note"]["size"], note) if note else None
+    note_tracking = span(layout["note"].get("tracking") or 0)
+    note_box = _tracked_bbox(probe, note, note_font, note_tracking) if note else None
 
     # 先按视觉包围盒计算整块内容的上下边界，再整体垂直居中
     top_edges: list[float] = []
@@ -534,7 +601,11 @@ def _render(table: SizeTable, rule: dict, width: int, height: int) -> Image.Imag
     if note and note_font and note_box:
         note_top = y_at(table_bottom_base) + span(gap_base)
         note_center = note_top + (note_box[3] - note_box[1]) / 2
-        draw_centered(note, note_font, cx, note_center, colors[layout["note"]["color"]])
+        if note_tracking:
+            _draw_tracked(draw, note, note_font, cx, note_center,
+                          colors[layout["note"]["color"]], note_tracking)
+        else:
+            draw_centered(note, note_font, cx, note_center, colors[layout["note"]["color"]])
 
     # 按实际非背景像素的视觉 bbox 重新居中，确保上下、左右留白相等
     blank = Image.new("RGB", (width, height), background)

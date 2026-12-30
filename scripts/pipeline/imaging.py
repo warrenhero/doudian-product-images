@@ -128,6 +128,36 @@ def subject_bbox(img: Image.Image, *,
     return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
 
 
+def foreground_bbox(img: Image.Image, *,
+                    bg_color: tuple[int, int, int] | None = None,
+                    tolerance: int = 18,
+                    min_component_ratio: float = 0.002
+                    ) -> tuple[int, int, int, int] | None:
+    """前景外接框：有真实 alpha 用透明主体；不透明纯色背景图按背景色差值估计。"""
+    if has_real_alpha(img):
+        return subject_bbox(img)
+    rgb = np.asarray(img.convert("RGB"))
+    bg = plain_background_color(rgb)
+    if bg is None:
+        if bg_color is None:
+            return None
+        bg = tuple(int(v) for v in bg_color[:3])
+    diff = np.abs(rgb.astype(np.int16) - np.array(bg, dtype=np.int16)).max(axis=2)
+    mask = (diff > tolerance).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if count <= 1:
+        return None
+    min_area = max(64, int(mask.size * min_component_ratio))
+    keep = np.zeros_like(mask)
+    for index in range(1, count):
+        if stats[index, cv2.CC_STAT_AREA] >= min_area:
+            keep[labels == index] = 1
+    if not keep.any() or float(keep.mean()) > 0.97:
+        return None
+    ys, xs = np.nonzero(keep)
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
 def plain_background_color(
     rgb: np.ndarray,
     *,

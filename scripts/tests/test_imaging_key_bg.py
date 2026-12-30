@@ -58,3 +58,27 @@ def test_key_plain_background_skips_image_with_real_alpha():
 def test_key_plain_background_rejects_same_color_subject_as_background():
     keyed = imaging.key_plain_background(_scene((0, 0, 0), shape=(0, 0, 0)))
     assert keyed is None
+
+
+def test_foreground_bbox_detects_subject_on_plain_background():
+    img = _scene((239, 239, 239), shape=(30, 60, 200))
+    assert imaging.foreground_bbox(img) == (100, 60, 301, 241)
+
+
+def test_foreground_bbox_uses_given_background_color_when_border_not_plain():
+    # 主体贴左/右/下边时边缘不是纯背景，按传入背景色估计前景
+    img = Image.new("RGB", (400, 300), (239, 239, 239))
+    ImageDraw.Draw(img).rectangle((0, 60, 399, 299), fill=(30, 60, 200))
+    assert imaging.foreground_bbox(img, bg_color=(239, 239, 239)) == (0, 60, 400, 300)
+
+
+def test_foreground_bbox_returns_none_when_foreground_fills_image():
+    img = Image.new("RGB", (400, 300), (255, 255, 255))
+    ImageDraw.Draw(img).rectangle((1, 1, 398, 298), fill=(30, 60, 200))
+    assert imaging.foreground_bbox(img, bg_color=(255, 255, 255)) is None
+
+
+def test_foreground_bbox_uses_real_alpha_subject():
+    rgba = Image.new("RGBA", (400, 300), (0, 0, 0, 0))
+    ImageDraw.Draw(rgba).rectangle((100, 60, 300, 240), fill=(30, 40, 220, 255))
+    assert imaging.foreground_bbox(rgba) == imaging.subject_bbox(rgba)

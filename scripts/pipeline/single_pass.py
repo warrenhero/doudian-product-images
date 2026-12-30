@@ -13,10 +13,11 @@ from pathlib import Path
 from threading import Event, Lock
 from typing import Callable
 
-from PIL import Image
+from PIL import Image, ImageColor
 
-from pipeline import (brands, crop_plan, imaging, prompts as prompt_store,
-                      seedream, upscale, verify, visual_verify)
+from pipeline import (brands, crop_plan, imaging, main_repair,
+                      prompts as prompt_store, seedream, upscale, verify,
+                      visual_verify)
 from pipeline.brands import BrandHit
 from pipeline.config import DoubaoConfig
 from pipeline.doubao import (DailyLimitReached, DoubaoOccupied,
@@ -30,6 +31,7 @@ from pipeline.staging import main_uncropped_name
 
 MAX_REVISIONS = 3
 MAX_GENERATIONS = 4
+MAX_LOCAL_REPAIRS = 2
 TARGET_LONG_EDGE = 4096
 MARKER = ".single_pass_v1"
 FAILURES_FILE = "failures.json"
@@ -45,7 +47,20 @@ DETAIL_CANVAS = (1200, 1200)
 DETAIL_3X4_CANVAS = (900, 1200)
 WASH_CANVAS = 1200
 
-_GEN_INFRA_CODES = frozenset({"occupied", "quota_exhausted", "timeout", "crashed"})
+# 旧版细节图链路把模型原生像素数/双画幅配对当成失败；单链路已改为本地裁切缩放对齐
+_LEGACY_DETAIL_FAILURE_MARKERS = (
+    "成品比例/像素不符",
+    "Seedream 未同时产出 1:1 与 3:4 两张细节图成品",
+)
+
+
+def is_legacy_detail_failure(reason: str) -> bool:
+    """是否为旧版细节图链路的历史正常失败原因（当前链路不再产生，不计入打回）。"""
+    text = str(reason or "")
+    return any(marker in text for marker in _LEGACY_DETAIL_FAILURE_MARKERS)
+
+_GEN_INFRA_CODES = frozenset({"occupied", "quota_exhausted", "timeout", "crashed",
+                                   "service_unavailable"})
 _FEEDBACK_HEADER = "\n\n## 上次未通过的原因（请针对性修正）\n"
 
 GenerateFn = Callable[..., Path]
@@ -215,14 +230,18 @@ def _build_jobs(selection: Selection, variants: tuple[str, ...],
         background = selection.has_background.get(
             name, selection.has_background.get(raw, True))
         hit = hits.get(name)
+        # 未配置徽章（emblem）只保留原样和识别记录，不作为裁切硬避让障碍，
+        # 否则会把取景推离拉链等主体焦点
+        crop_hit = (hit if hit is not None
+                    and hit.brand_id != brands.UNLISTED_BRAND_ID else None)
         for variant in variants:
             jobs.append(_Job(
                 kind="detail", label="细节图", variant=variant, name=name,
                 key=f"detail:{index}", stem=f"细节图-{index}-{variant_label(variant)}",
                 original=Path(original_root) / name, index=index,
                 has_background=bool(background), brand_avoid=hit is not None,
-                brand_boxes=hit.boxes if hit else (),
-                brand_crops=dict(hit.crops) if hit else {},
+                brand_boxes=crop_hit.boxes if crop_hit else (),
+                brand_crops=dict(crop_hit.crops) if crop_hit else {},
             ))
     for index, raw in enumerate(_wash_names(selection), start=1):
         name = Path(raw).name
@@ -236,6 +255,42 @@ def _build_jobs(selection: Selection, variants: tuple[str, ...],
     return jobs
 
 
+def _pick_repair_region(feedback: str,
+                        structure: main_repair.StructureResult | None,
+                        counts: dict[str, int]) -> str | None:
+    regions = [region for region
+               in main_repair.choose_regions(feedback, structure)
+               if main_repair.repairable(region)]
+    if not regions:
+        return None
+    return min(regions, key=lambda region: counts.get(region, 0))
+
+
+# 视觉自检问题里属于“变软/变暗/发亮/偏色”的主观描述：候选与原图接近逐像素
+# 一致时（ΔRGB 均值很小）这些说法与像素事实矛盾，不采信，避免自检锚定误杀。
+_NEAR_IDENTICAL_LIMIT = 4.0
+_SUBJECTIVE_SOFT_OR_TINT = (
+    "弱化", "不清晰", "不够清楚", "模糊", "平滑", "发亮", "偏亮", "缎面",
+    "高光", "反光", "光面", "油亮", "塑料感", "光滑",
+    "偏暖", "偏黄", "奶油", "泛黄", "发黄", "色偏", "偏冷",
+)
+# 涉及收边、边缘针脚或织构改变的问题属于结构设计改动，不能因图接近原图就过滤
+_EDGE_OR_STRUCTURE_CHANGE = (
+    "袖口", "下摆", "裤脚", "布边", "边缘", "收边", "锁边", "包边", "卷边",
+    "折边", "针脚", "线圈", "缝线", "车线", "消失", "抹平", "断层", "错位",
+    "结构",
+)
+
+
+def _visual_issue_contradicted(issue: str, candidate: Path,
+                               original: Path) -> bool:
+    if any(word in issue for word in _EDGE_OR_STRUCTURE_CHANGE):
+        return False
+    if not any(word in issue for word in _SUBJECTIVE_SOFT_OR_TINT):
+        return False
+    return verify.near_identical(candidate, original, _NEAR_IDENTICAL_LIMIT)
+
+
 def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
                         root: Path, selection: Selection, work_dir: Path,
                         tone: dict, generate_fn: GenerateFn,
@@ -247,7 +302,9 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
     失败原因, 历次失败原因列表)。
 
     失败时第二项为最后 Verdict。主图优先使用模型输出 alpha；模型返回不透明
-    纯黑/纯白等纯色底时，程序兜底抠图转真透明，避免反复重试。
+    纯黑/纯白等纯色底时，程序兜底抠图转真透明，避免反复重试。主图结构校验
+    或视觉自检不通过时优先针对问题区域局部修补（最多 MAX_LOCAL_REPAIRS 次），
+    其余情况整图重跑。
     """
     tag = job.stem
     last_feedback = ""
@@ -257,46 +314,97 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
                        if job.kind != "wash" else "")
     check_visual = bool(job.kind != "wash" and verify_rules.get("visual_check", True))
     original = job.original
+    last_candidate: Path | None = None
+    last_structure: main_repair.StructureResult | None = None
+    repair_counts: dict[str, int] = {}
+    repairs_done = 0
     for attempt in range(1, MAX_GENERATIONS + 1):
         fb = feedback if attempt == 1 else last_feedback
-        prompt = base_prompt + _feedback_block(fb)
-        try:
-            product = generate_fn(
-                original, work_dir / "seedream" / f"{_sanitize(tag)}-a{attempt}",
-                prompt, tag, shape_reference=job.shape_ref)
-            with imaging.open_upright(Path(product)) as img:
-                if job.kind == "main":
-                    rgba = img.convert("RGBA")
-                    if not imaging.has_real_alpha(rgba):
-                        keyed = imaging.key_plain_background(rgba)
-                        if keyed is not None:
-                            rgba = keyed
-                    rgb = _anchor_color(rgba, original, subject_only=True, tone=tone)
-                    candidate = (work_dir / "candidates"
-                                 / f"{_sanitize(tag)}-a{attempt}.png")
-                    candidate.parent.mkdir(parents=True, exist_ok=True)
-                    rgb.save(candidate, "PNG", dpi=(300, 300))
-                else:
-                    rgb = img.convert("RGB")
-                    if job.kind == "detail":
-                        rgb = _anchor_color(
-                            rgb, original, subject_only=job.has_background,
-                            tone=tone)
-                    candidate = (work_dir / "candidates"
-                                 / f"{_sanitize(tag)}-a{attempt}.jpg")
-                    _save_jpeg(rgb, candidate)
-        except (DailyLimitReached, DoubaoOccupied):
-            raise
-        except seedream.SeedreamError as exc:
-            if exc.code in _GEN_INFRA_CODES:
+        region = None
+        if (job.kind == "main" and attempt > 1 and last_candidate is not None
+                and last_candidate.is_file()
+                and repairs_done < MAX_LOCAL_REPAIRS):
+            region = _pick_repair_region(last_feedback, last_structure,
+                                         repair_counts)
+        if region is not None:
+            repairs_done += 1
+            repair_counts[region] = repair_counts.get(region, 0) + 1
+            repair_dir = work_dir / "repair" / f"{_sanitize(tag)}-a{attempt}"
+            candidate = (work_dir / "candidates"
+                         / f"{_sanitize(tag)}-a{attempt}.png")
+            try:
+                repaired = main_repair.local_repair(
+                    last_candidate, original, region, last_feedback,
+                    generate_fn, repair_dir,
+                    f"{_sanitize(tag)}-r{attempt}", candidate)
+            except (DailyLimitReached, DoubaoOccupied):
                 raise
-            last_feedback = f"上次生成失败：{exc}"
-            attempt_reasons.append(last_feedback)
-            continue
-        except Exception as exc:
-            last_feedback = f"上次生成失败：{exc}"
-            attempt_reasons.append(last_feedback)
-            continue
+            except seedream.SeedreamError as exc:
+                if exc.code in _GEN_INFRA_CODES:
+                    raise
+                last_feedback = f"上次局部修补失败：{exc}"
+                attempt_reasons.append(last_feedback)
+                last_candidate = None
+                last_structure = None
+                continue
+            except Exception as exc:
+                last_feedback = f"上次局部修补失败：{exc}"
+                attempt_reasons.append(last_feedback)
+                last_candidate = None
+                last_structure = None
+                continue
+            if repaired is None or not Path(repaired).is_file():
+                last_feedback = "上次局部修补失败：修补区域不允许、主体过浅、补丁未对齐或无法分离主体，改回整图重新生成"
+                attempt_reasons.append(last_feedback)
+                last_candidate = None
+                last_structure = None
+                continue
+            with imaging.open_upright(candidate) as img:
+                rgb = img.convert("RGBA")
+        else:
+            prompt = base_prompt + _feedback_block(fb)
+            try:
+                product = generate_fn(
+                    original, work_dir / "seedream" / f"{_sanitize(tag)}-a{attempt}",
+                    prompt, tag, shape_reference=job.shape_ref)
+                with imaging.open_upright(Path(product)) as img:
+                    if job.kind == "main":
+                        rgba = img.convert("RGBA")
+                        if not imaging.has_real_alpha(rgba):
+                            keyed = imaging.key_plain_background(rgba)
+                            if keyed is not None:
+                                rgba = keyed
+                        rgb = _anchor_color(rgba, original, subject_only=True,
+                                            tone=tone)
+                        candidate = (work_dir / "candidates"
+                                     / f"{_sanitize(tag)}-a{attempt}.png")
+                        candidate.parent.mkdir(parents=True, exist_ok=True)
+                        rgb.save(candidate, "PNG", dpi=(300, 300))
+                    else:
+                        rgb = img.convert("RGB")
+                        if job.kind == "detail":
+                            rgb = _anchor_color(
+                                rgb, original, subject_only=job.has_background,
+                                tone=tone)
+                        candidate = (work_dir / "candidates"
+                                     / f"{_sanitize(tag)}-a{attempt}.jpg")
+                        _save_jpeg(rgb, candidate)
+            except (DailyLimitReached, DoubaoOccupied):
+                raise
+            except seedream.SeedreamError as exc:
+                if exc.code in _GEN_INFRA_CODES:
+                    raise
+                last_feedback = f"上次生成失败：{exc}"
+                attempt_reasons.append(last_feedback)
+                last_candidate = None
+                last_structure = None
+                continue
+            except Exception as exc:
+                last_feedback = f"上次生成失败：{exc}"
+                attempt_reasons.append(last_feedback)
+                last_candidate = None
+                last_structure = None
+                continue
 
         if job.kind == "main":
             verdict = verify.verify_main_original(
@@ -314,7 +422,21 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
                 last_feedback = ("主图透明背景必须为真实 alpha=0 透明，不得用黑色或深色不透明底填充；"
                                  + last_feedback)
             attempt_reasons.append(last_feedback)
+            last_candidate = None
+            last_structure = None
             continue
+
+        structure: main_repair.StructureResult | None = None
+        if job.kind == "main":
+            structure = main_repair.check_structure(candidate, original)
+            if structure.checked and not structure.passed:
+                last_verdict = verify.with_structure_failure(
+                    verdict, structure.detail)
+                last_feedback = structure.detail
+                attempt_reasons.append(last_feedback)
+                last_candidate = candidate
+                last_structure = structure
+                continue
 
         if check_visual:
             check_dir = work_dir / "selfcheck" / f"{_sanitize(tag)}-a{attempt}"
@@ -330,7 +452,6 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
                 item["brand_avoid"] = True
             check_prompt = visual_verify.build_prompt(
                 visual_template, selection.category, [item])
-            check_prompt += _feedback_block(fb)
             rels = [orig_rel, gen_rel] + ([ref_rel] if ref_rel else [])
             image_paths = [str(check_dir / rel) for rel in rels]
             output = _vision_call(vision_fn, check_prompt, image_paths, check_dir)
@@ -343,26 +464,91 @@ def _generate_candidate(job: _Job, *, base_prompt: str, feedback: str,
                     return (None, _failure_verdict("visual", "自检结果无法解析"),
                             "自检结果无法解析", attempt_reasons)
             if job.name in issues:
-                last_feedback = "；".join(issues[job.name])
-                last_verdict = verify.with_visual_failure(verdict, last_feedback)
-                attempt_reasons.append(last_feedback)
-                continue
+                kept = [text for text in issues[job.name]
+                        if not _visual_issue_contradicted(
+                            text, candidate, original)]
+                dropped = [text for text in issues[job.name] if text not in kept]
+                if dropped:
+                    (check_dir / "filtered_issues.json").write_text(
+                        json.dumps(dropped, ensure_ascii=False), encoding="utf-8")
+                if kept:
+                    last_feedback = "；".join(kept)
+                    last_verdict = verify.with_visual_failure(verdict, last_feedback)
+                    attempt_reasons.append(last_feedback)
+                    last_candidate = candidate
+                    last_structure = structure
+                    continue
         return rgb, verdict, "", attempt_reasons
     return None, last_verdict, last_feedback or "生图失败", attempt_reasons
 
 
-def _main_crop(rgb: Image.Image, box: crop_plan.CropBox,
-               canvas: tuple[int, int],
-               subject: tuple[int, int, int, int] | None) -> Image.Image:
-    """主图裁切：主体完整优先；模型框未完整包含主体时先扩框，原图放不下则扩背景画布。"""
+def _detail_rgb(detail_bg: str) -> tuple[int, int, int]:
+    """解析细节图背景色；非法值回落默认 #EFEFEF。"""
+    try:
+        rgb = ImageColor.getrgb(str(detail_bg or "").strip())
+        if len(rgb) == 3:
+            return rgb
+    except (ValueError, AttributeError):
+        pass
+    return ImageColor.getrgb(seedream.DEFAULT_DETAIL_BG)
+
+
+def _subject_crop(rgb: Image.Image, box: crop_plan.CropBox,
+                  canvas: tuple[int, int],
+                  subject: tuple[int, int, int, int] | None,
+                  background: tuple[int, int, int] | None = None
+                  ) -> Image.Image:
+    """主体完整优先的裁切：模型框未完整包含主体时先扩框，原图放不下则扩背景画布。
+
+    主图与带背景的细节图共用此逻辑；扩画布时主体原本贴边的一侧保持贴边，
+    不额外补空白画布。background 为 None 时按图片自身透明/纯色背景扩展。
+    """
     if subject is not None and not crop_plan.box_contains_subject(
             rgb.size, box, subject):
         fixed = crop_plan.expand_box_for_subject(
             rgb.size, box, subject, canvas[0] / canvas[1])
         if fixed is None:
-            return crop_plan.extend_main_canvas(rgb, subject, canvas)
+            return crop_plan.extend_main_canvas(
+                rgb, subject, canvas, background=background)
         box = fixed
     return crop_plan.crop_to(rgb, box, canvas)
+
+
+def _detail_crop(rgb: Image.Image, box: crop_plan.CropBox,
+                 canvas: tuple[int, int],
+                 foreground: tuple[int, int, int, int],
+                 background: tuple[int, int, int],
+                 padding: tuple[int, int]) -> Image.Image:
+    """细节图裁切：与主图同原则保护主体完整，但只在原图有背景留白的边补画布。
+
+    前景贴住原图边缘的边视为本来就没有空白：该侧不额外加空白画布，也允许
+    模型框按视觉焦点继续取景；未贴边的一侧若会被裁掉前景，先尝试在原图内扩框，
+    原图放不下再扩大纯色背景画布。3:4 需调整时按上下留白后的内容区尺寸计算。
+    """
+    target = canvas
+    if canvas == DETAIL_3X4_CANVAS:
+        pad_top, pad_bottom = imaging.normalize_vertical_padding(padding)
+        target = (canvas[0], max(1, canvas[1] - pad_top - pad_bottom))
+    width, height = rgb.size
+    left, top, right, bottom = box.pixel_box(width, height)
+    fg_left, fg_top, fg_right, fg_bottom = foreground
+    tol_x = max(2.0, width * crop_plan.MAIN_EDGE_TOUCH_TOLERANCE)
+    tol_y = max(2.0, height * crop_plan.MAIN_EDGE_TOUCH_TOLERANCE)
+    # 贴边侧保持模型框边界；未贴边侧要求裁切框完整包含前景边界
+    req = (
+        left if fg_left <= tol_x else min(left, fg_left),
+        top if fg_top <= tol_y else min(top, fg_top),
+        right if fg_right >= width - tol_x else max(right, fg_right),
+        bottom if fg_bottom >= height - tol_y else max(bottom, fg_bottom),
+    )
+    if req == (left, top, right, bottom):
+        return crop_plan.crop_to(rgb, box, target)
+    fixed = crop_plan.expand_box_for_subject(
+        rgb.size, box, req, target[0] / target[1])
+    if fixed is not None:
+        return crop_plan.crop_to(rgb, fixed, target)
+    return crop_plan.extend_main_canvas(
+        rgb, foreground, target, background=background)
 
 
 def _avoid_brand_crop(size: tuple[int, int], box: crop_plan.CropBox,
@@ -377,7 +563,7 @@ def _avoid_brand_crop(size: tuple[int, int], box: crop_plan.CropBox,
 
 
 def _preplanned_brand_crops(job: _Job, size: tuple[int, int]):
-    """裁切规划失败时使用品牌识别阶段预生成的构图框，按生成图尺寸校正画幅比例。"""
+    """裁切规划失败时使用品牌识别阶段预生成的构图框，按裁切源图尺寸校正画幅比例。"""
     if job.kind != "detail" or not job.brand_crops:
         return None
     out = {}
@@ -392,6 +578,17 @@ def _preplanned_brand_crops(job: _Job, size: tuple[int, int]):
         except (TypeError, ValueError):
             return None
     return out
+
+
+def _brand_detail_original(job: _Job) -> Image.Image | None:
+    """品牌规避命中的细节图直接基于原图裁切，返回原图 RGB；读取失败返回 None。"""
+    if job.kind != "detail" or not job.brand_boxes:
+        return None
+    try:
+        with imaging.open_upright(job.original) as img:
+            return img.convert("RGB")
+    except (OSError, ValueError):
+        return None
 
 
 def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
@@ -438,11 +635,16 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
             uncropped_asset = _job_asset(job, "uncropped", uncropped_target)
     base_assets = [uncropped_asset] if uncropped_asset is not None else []
 
-    # 裁切规划：基于未超分的原比例成品缩出 1280 预览
+    # 裁切规划：基于裁切源图缩出 1280 预览。品牌规避命中的细节图从原图缩预览并
+    # 在原图上全分辨率裁切，避免生成图裁切后再放大导致画质模糊
+    brand_original = _brand_detail_original(job)
+    crop_source = brand_original if brand_original is not None else rgb
     tag = job.stem
     crop_dir = work_dir / "crop" / _sanitize(tag)
-    preview = rgb.copy()
+    preview = crop_source.copy()
     preview.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+    if brand_original is not None:
+        preview = crop_plan.mark_brand_boxes(preview, job.brand_boxes)
     preview_rel = "in/原图比例.jpg"
     _save_jpeg(preview, crop_dir / preview_rel, quality=90)
     crop_template = prompt_store.read(root, "crop_plan.md")
@@ -456,12 +658,13 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
         try:
             boxes = crop_plan.parse_plan(
                 output, need_3x4=(job.kind != "wash"),
-                aspect=rgb.width / rgb.height)
+                aspect=crop_source.width / crop_source.height,
+                align_3x4=(job.kind == "detail"))
             break
         except crop_plan.CropPlanError as exc:
             crop_error = exc
     if boxes is None:
-        boxes = _preplanned_brand_crops(job, rgb.size)
+        boxes = _preplanned_brand_crops(job, crop_source.size)
     if boxes is None:
         reason = f"裁切规划失败：{crop_error}"
         if uncropped_error:
@@ -478,7 +681,7 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
             target = vdir / REFINED_DIR / stem_name
             if not target.parent.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
-            img1 = _main_crop(
+            img1 = _subject_crop(
                 rgb, boxes[crop_plan.CROP_1X1], MAIN_CANVAS, subject)
             if img1.mode != "RGBA":
                 img1 = img1.convert("RGBA")
@@ -488,7 +691,7 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
             tall_target = vdir / REFINED_DIR / MAIN_3X4_DIR / stem_name
             if not tall_target.parent.exists():
                 tall_target.parent.mkdir(parents=True, exist_ok=True)
-            img2 = _main_crop(
+            img2 = _subject_crop(
                 rgb, boxes[crop_plan.CROP_3X4], MAIN_3X4_CANVAS, subject)
             if img2.mode != "RGBA":
                 img2 = img2.convert("RGBA")
@@ -501,20 +704,39 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
             if job.brand_boxes:
                 boxes = {
                     crop_plan.CROP_1X1: _avoid_brand_crop(
-                        rgb.size, boxes[crop_plan.CROP_1X1], job.brand_boxes,
+                        crop_source.size, boxes[crop_plan.CROP_1X1], job.brand_boxes,
                         crop_plan.RATIO_1X1),
                     crop_plan.CROP_3X4: _avoid_brand_crop(
-                        rgb.size, boxes[crop_plan.CROP_3X4], job.brand_boxes,
+                        crop_source.size, boxes[crop_plan.CROP_3X4], job.brand_boxes,
                         crop_plan.RATIO_3X4),
                 }
+            detail_subject = None
+            detail_rgb = _detail_rgb(detail_bg)
+            if job.has_background and not job.brand_boxes:
+                detail_subject = imaging.foreground_bbox(
+                    crop_source, bg_color=detail_rgb)
             target = vdir / REFINED_DIR / f"{job.stem}.jpg"
-            img1 = crop_plan.crop_to(rgb, boxes[crop_plan.CROP_1X1], DETAIL_CANVAS)
+            if detail_subject is None:
+                img1 = crop_plan.crop_to(
+                    crop_source, boxes[crop_plan.CROP_1X1], DETAIL_CANVAS)
+            else:
+                img1 = _detail_crop(
+                    crop_source, boxes[crop_plan.CROP_1X1], DETAIL_CANVAS,
+                    detail_subject, detail_rgb, detail_padding)
             _save_jpeg(img1, target)
             written.append(target)
             _require_format(target, DETAIL_CANVAS, (".jpg",))
             tall_target = vdir / DETAIL_3X4_DIR / f"{job.stem}.jpg"
-            img2 = crop_plan.crop_to(rgb, boxes[crop_plan.CROP_3X4], DETAIL_3X4_CANVAS)
-            img2 = imaging.pad_detail_image(img2, detail_padding)
+            if detail_subject is None:
+                img2 = crop_plan.crop_to(
+                    crop_source, boxes[crop_plan.CROP_3X4], DETAIL_3X4_CANVAS)
+                img2 = imaging.pad_detail_image(img2, detail_padding)
+            else:
+                img2 = _detail_crop(
+                    crop_source, boxes[crop_plan.CROP_3X4], DETAIL_3X4_CANVAS,
+                    detail_subject, detail_rgb, detail_padding)
+                img2 = imaging.detail_canvas(
+                    img2, DETAIL_3X4_CANVAS, detail_padding)
             _save_jpeg(img2, tall_target)
             written.append(tall_target)
             _require_format(tall_target, DETAIL_3X4_CANVAS, (".jpg",))

@@ -370,6 +370,45 @@ async function refresh() {
 
 /* ---------------- 成品总览 ---------------- */
 
+const galleryPhotos = new Map();
+const galleryLightbox = { shots: [], index: -1 };
+
+function showGalleryShot(index) {
+  const total = galleryLightbox.shots.length;
+  if (!total) return;
+  galleryLightbox.index = ((index % total) + total) % total;
+  const cur = galleryLightbox.shots[galleryLightbox.index];
+  const img = document.getElementById("gallery-lightbox-img");
+  img.src = cur.url;
+  img.alt = cur.caption || "";
+  const count = total > 1 ? `（${galleryLightbox.index + 1}/${total}）` : "";
+  document.getElementById("gallery-lightbox-cap").textContent = (cur.caption || "") + count;
+  const single = total < 2;
+  document.getElementById("gallery-lightbox-prev").hidden = single;
+  document.getElementById("gallery-lightbox-next").hidden = single;
+}
+
+function openGalleryLightbox(shots, index) {
+  if (!shots.length) return;
+  galleryLightbox.shots = shots;
+  showGalleryShot(index);
+  document.getElementById("gallery-lightbox").classList.add("open");
+}
+
+function stepGalleryLightbox(delta) {
+  if (galleryLightbox.index < 0) return;
+  showGalleryShot(galleryLightbox.index + delta);
+}
+
+function closeGalleryLightbox() {
+  const box = document.getElementById("gallery-lightbox");
+  if (!box) return;
+  box.classList.remove("open");
+  document.getElementById("gallery-lightbox-img").src = "";
+  galleryLightbox.shots = [];
+  galleryLightbox.index = -1;
+}
+
 function renderGallery(data) {
   document.getElementById("gal-meta").textContent = data.total_products
     ? `${data.total_products} 款 · ${data.total_images} 张成品 · 点击图片看原图`
@@ -377,6 +416,7 @@ function renderGallery(data) {
 
   const grid = document.getElementById("gallery-grid");
   const empty = document.getElementById("gal-empty");
+  galleryPhotos.clear();
   if (!data.products.length) {
     grid.innerHTML = "";
     empty.hidden = false;
@@ -384,16 +424,27 @@ function renderGallery(data) {
   }
   empty.hidden = true;
 
-  grid.innerHTML = data.products.map((p) => {
+  grid.innerHTML = data.products.map((p, productIndex) => {
+    const shots = [];
     const groupsHtml = p.groups.filter((g) => g.images.length).map((g, index) => `
       <div class="grp${index === 0 ? " primary" : ""}">
         <span class="gname">${esc(g.name)}</span>
-        <div class="gimgs">${g.images.map((img) => `
-          <a href="${esc(img.url)}" target="_blank" rel="noopener" title="${esc(g.name + " · " + img.file)}">
+        <div class="gimgs">${g.images.map((img) => {
+          const shotIndex = shots.length;
+          shots.push({
+            url: img.url,
+            caption: `${p.product} · ${g.name} · ${img.file}`
+          });
+          return `
+          <a href="${esc(img.url)}" target="_blank" rel="noopener"
+             data-gallery-product="${productIndex}" data-gallery-shot="${shotIndex}"
+             title="${esc(g.name + " · " + img.file)}">
             <img src="${esc(img.thumb)}" alt="${esc(p.product + " " + g.name + " " + img.name)}"
                  loading="lazy" decoding="async">
-          </a>`).join("")}</div>
+          </a>`;
+        }).join("")}</div>
       </div>`).join("");
+    galleryPhotos.set(productIndex, shots);
     return `<article class="look">
       <header class="look-head">
         <b>${esc(p.product)}</b>
@@ -2243,6 +2294,7 @@ async function installUpdate() {
 /* ---------------- 交互 ---------------- */
 
 function setView(view) {
+  if (view !== "gallery") closeGalleryLightbox();
   state.view = view;
   for (const key of ["queue", "gallery", "review", "settings"]) {
     document.getElementById("view-" + key).hidden = view !== key;
@@ -2322,6 +2374,39 @@ document.getElementById("clear-invalid")?.addEventListener("click", async (event
 document.getElementById("health-refresh").addEventListener("click", () => loadHealth(true));
 document.getElementById("query").addEventListener("input", (e) => onQuery(e.target.value));
 document.getElementById("gal-query").addEventListener("input", (e) => onQuery(e.target.value));
+document.getElementById("gallery-grid").addEventListener("click", (event) => {
+  const link = event.target.closest("a[data-gallery-shot]");
+  if (!link || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  const shots = galleryPhotos.get(Number(link.dataset.galleryProduct)) || [];
+  openGalleryLightbox(shots, Number(link.dataset.galleryShot));
+});
+document.getElementById("gallery-lightbox-close").addEventListener("click", closeGalleryLightbox);
+document.getElementById("gallery-lightbox-prev").addEventListener("click", (event) => {
+  event.stopPropagation();
+  stepGalleryLightbox(-1);
+});
+document.getElementById("gallery-lightbox-next").addEventListener("click", (event) => {
+  event.stopPropagation();
+  stepGalleryLightbox(1);
+});
+document.getElementById("gallery-lightbox").addEventListener("click", (event) => {
+  if (event.target.id === "gallery-lightbox") closeGalleryLightbox();
+});
+document.addEventListener("keydown", (event) => {
+  if (!document.getElementById("gallery-lightbox").classList.contains("open")) return;
+  if (event.key === "Escape") {
+    closeGalleryLightbox();
+    return;
+  }
+  if (event.key === "ArrowLeft") {
+    event.preventDefault();
+    stepGalleryLightbox(-1);
+  } else if (event.key === "ArrowRight") {
+    event.preventDefault();
+    stepGalleryLightbox(1);
+  }
+});
 document.getElementById("open-watch").addEventListener("click", async () => {
   try {
     await api("/api/open", {

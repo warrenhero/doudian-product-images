@@ -105,7 +105,8 @@ def test_review_js_shows_detail_3x4_and_static_single_version():
     js = (Path(__file__).resolve().parents[1] / "pipeline" / "static" /
           "review.js").read_text(encoding="utf-8")
     assert "it.layout3x4" in js
-    assert "抖音排版·${it.label}3x4" in js
+    assert "it.layout3x4 || it.main3x4" in js
+    assert "成品图·3:4" in js
     assert "fixed-version" in js
     assert "g.items.length === 1" in js
     assert "fixed.dataset.variant" in js

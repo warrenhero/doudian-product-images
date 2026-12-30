@@ -17,6 +17,9 @@ from pipeline import imaging, metrics
 _TEXTURE_EDGE = 2000
 _TEXTURE_EPS = 1e-6
 _TEXTURE_MARGIN = 24
+_NEAR_EDGE = 640
+# 近乎原样复刻还要求局部没有明显改动：99.5% 分位逐像素差不超过该值
+_NEAR_TAIL_LIMIT = 12.0
 
 # 中性区识别：缩略图边长、通道差、亮度窗口（开区间）与最小像素占比
 _NEUTRAL_EDGE = 800
@@ -73,6 +76,7 @@ _CN_NAMES = {
     "exposure": "整体亮度",
     "highlight": "高光溢出",
     "visual": "视觉自检",
+    "structure": "结构保真",
 }
 
 
@@ -172,6 +176,35 @@ def _texture_result(
     ok = bool(relative <= limit)
     detail = f"相对差 {relative:.3f}（上限 {limit:.3f}）"
     return MetricResult("texture", float(relative), ok, detail)
+
+
+def near_identical(product: Path, original: Path, mean_limit: float = 4.0) -> bool:
+    """成品与原图近乎原样复刻：全图平均差不超过阈值，且局部没有明显改动。"""
+    try:
+        with Image.open(product) as p_img, Image.open(original) as o_img:
+            p_rgb = _rgb_on_white(p_img.copy())
+            o_rgb = _rgb_on_white(o_img.copy())
+    except (OSError, ValueError):
+        return False
+    if min(p_rgb.size) <= 0 or min(o_rgb.size) <= 0:
+        return False
+    p_ratio = p_rgb.width / p_rgb.height
+    o_ratio = o_rgb.width / o_rgb.height
+    if abs(p_ratio - o_ratio) / o_ratio > 0.03:
+        return False
+    scale = _NEAR_EDGE / max(o_rgb.size)
+    size = (max(1, round(o_rgb.width * scale)),
+            max(1, round(o_rgb.height * scale)))
+    p_arr = np.asarray(p_rgb.resize(size, Image.Resampling.LANCZOS),
+                       dtype=np.float32)
+    o_arr = np.asarray(o_rgb.resize(size, Image.Resampling.LANCZOS),
+                       dtype=np.float32)
+    pixel_diff = np.abs(p_arr - o_arr).mean(axis=2)
+    diff = float(pixel_diff.mean())
+    if not np.isfinite(diff) or diff > mean_limit:
+        return False
+    tail = float(np.percentile(pixel_diff, 99.5))
+    return bool(np.isfinite(tail) and tail <= _NEAR_TAIL_LIMIT)
 
 
 def _neutral_median(img: Image.Image) -> tuple[int, int, int] | None:
@@ -651,14 +684,23 @@ def verify_detail(product: Path, original: Path, rules: dict) -> Verdict:
     return _verdict(results)
 
 
-def with_visual_failure(verdict: Verdict, reason: str) -> Verdict:
-    """把豆包视觉自检发现的问题并入验收结论；不通过时排在 failed 首位。"""
+def _with_failure(verdict: Verdict, name: str, reason: str) -> Verdict:
     reason = str(reason or "").strip()
     if not reason:
         return verdict
-    metric = MetricResult("visual", 0.0, False, reason)
-    failed = ["visual"] + [name for name in verdict.failed if name != "visual"]
+    metric = MetricResult(name, 0.0, False, reason)
+    failed = [name] + [item for item in verdict.failed if item != name]
     return Verdict(False, [metric, *verdict.results], failed, verdict.skipped)
+
+
+def with_visual_failure(verdict: Verdict, reason: str) -> Verdict:
+    """把豆包视觉自检发现的问题并入验收结论；不通过时排在 failed 首位。"""
+    return _with_failure(verdict, "visual", reason)
+
+
+def with_structure_failure(verdict: Verdict, reason: str) -> Verdict:
+    """把主图轮廓结构校验发现的问题并入验收结论；不通过时排在 failed 首位。"""
+    return _with_failure(verdict, "structure", reason)
 
 
 def summarize(verdicts: list[Verdict]) -> str:

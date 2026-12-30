@@ -16,7 +16,74 @@ def test_visual_check_preserves_real_detail_shadows():
     text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
     for word in ("细节图阴影保真", "接触阴影", "自然投影", "不得抹掉",
                  "提亮", "抹平", "参考图没有的假阴影", "不得当成",
+                 "可比参考图更柔和、更浅", "passed:false"):
+        assert word in text, word
+
+
+def test_visual_check_enforces_soft_indoor_studio_lighting():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("光影柔光棚拍", "主图与细节图都适用", "室内摄影棚大面积柔光",
+                 "整体低到中等对比", "曝光适中", "亮面/受光面明显过曝",
+                 "发白死白", "高光溢出", "阴影过黑、过硬、过重",
+                 "强烈侧光", "聚光", "硬阴影", "高对比/HDR",
+                 "压住亮面过曝", "减淡并柔化阴影", "整体光线均匀、低对比",
+                 "不得借柔光把主体颜色洗浅、漂白、改材质或抹平纹理",
                  "passed:false"):
+        assert word in text, word
+
+
+def test_visual_check_enforces_collar_and_placket_structure_for_main_and_detail():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("领口与门襟结构保真", "主图与细节图都适用", "逐边",
+                 "翻折方向", "不得把左右翻领对调", "对称化",
+                 "参考图领口本身左右不对称敞开的", "门襟左右搭叠方向",
+                 "不得把敞开的领口或门襟合拢", "逐边按原图还原",
+                 "右侧翻领被拉平"):
+        assert word in text, word
+
+
+def test_visual_check_symmetrizes_main_collar_but_keeps_detail_edge_by_edge():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("主图在保持原领型、翻折方向与开合状态不变的前提下，允许并按要求对凌乱歪斜的领口/立领/毛领做左右对称整理",
+                 "主图可把敞开领口两侧杂乱的外轮廓、毛领高度与宽度整理得协调对称",
+                 "领口/立领/毛领歪斜凌乱或一侧偏高偏低偏宽偏窄/外翻过大/塌陷",
+                 "领口轮廓规整对称，保持原领型与开合状态",
+                 "主图把凌乱歪斜的领口/毛领整理对称规整不属于新增细节",
+                 "细节图必须逐边保留参考图同侧形状",
+                 "不得强行合拢或改成其他领型"):
+        assert word in text, word
+
+
+def test_visual_check_enforces_no_invented_labels_hardware_material_and_topstitching():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("部件、五金与走线做法保真", "不得无中生有",
+                 "不得出现参考图没有的领标、标签、织带、挂耳、小标、贴布",
+                 "不得把衣架上的字母、logo 或品牌字样画到领口内里或衣物上",
+                 "金属/树脂/尼龙", "齿距、粗细以及相对尺寸比例", "不放大、不改变材质",
+                 "明线/暗线做法逐部位核对", "肩缝",
+                 "不得改成暗线、藏线、消失、变淡或弱化",
+                 "按原图恢复明线做法", "主图与细节图都适用"):
+        assert word in text, word
+    assert "不得新增或减少内里" in text
+    assert "纯白" not in text and "3:4" not in text and "原图比例" not in text
+
+
+def test_visual_check_enforces_cuff_and_hem_edge_finish_structure():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("袖口/下摆收边结构保真", "主图与细节图都适用",
+                 "收边方式（锁边、包边、卷边、折边、罗纹收口）",
+                 "边缘锁边线圈/针脚", "织纹是否延伸到边缘",
+                 "改成平滑折边、光面无针脚", "不得重新设计袖口/下摆",
+                 "passed:false"):
+        assert word in text, word
+
+
+def test_visual_check_enforces_color_brightness_and_matte_or_glossy_finish():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("面料光泽保真", "主图与细节图都适用", "不得压暗、加深、加对比或加重阴影",
+                 "浅灰/银灰/冷灰变成深灰、炭灰、黑色", "保持原图哑光面料质感",
+                 "哑光变光面/出现镜面高光/油亮", "去掉新增反光与镜面高光",
+                 "光面、漆皮、缎面等有光泽材质", "不得改成哑光、磨砂或失去光泽"):
         assert word in text, word
 
 
@@ -104,10 +171,42 @@ def test_visual_check_main_removes_hanger_and_tolerates_minor_alpha_edges():
 def test_visual_check_checks_main_silhouette_ratio_and_hood_details():
     text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
     for word in ("主图整体版型比例与帽领结构", "整体长宽比例", "挂拍或自然垂挂",
-                 "不得为了左右对称把袖子向外展开", "展开袖子或撑宽衣身",
-                 "帽中缝", "帽檐折边", "尖顶", "只有在参考图本身是正面平铺时才允许"):
+                 "挂拍或垂挂保持垂挂轮廓并做左右对称整理",
+                 "外展或歪斜的一侧向内收拢对齐另一侧",
+                 "不得向外展开或抬高袖子", "不得把衣身撑宽、压短", "不得改成展开平铺",
+                 "仍明显左右不对称", "明显未整理对称的按上文判不合格",
+                 "帽中缝", "帽檐折边", "尖顶"):
         assert word in text, word
     assert "服装本体的整体长宽比例" in text
+
+
+def test_visual_check_checks_pure_texture_macro_folds_diagonally():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("纹理细节图主褶皱走向", "所有面料纹理细节图都适用",
+                 "针织、罗纹、毛线", "带罗纹收边、压线、包边、缝线等结构的纹理特写",
+                 "主褶皱/主折痕必须沿从左下角到右上角的斜45°方向走向布局",
+                 "不能是左上到右下", "不能是水平或垂直的平行褶皱",
+                 "主褶皱改为从左下角到右上角斜45度走向布局",
+                 "不得因为成品主褶皱走向与参考图不同",
+                 "织纹方向与连续性必须正确", "织纹必须沿布面连续贯通"):
+        assert word in text, word
+    # 针织、罗纹等有固定织纹方向的面料不再豁免 45° 主褶皱要求
+    assert "有固定织纹方向的面料，以及带罗纹收边" not in text
+    assert "普通细节图不适用本条" not in text
+
+
+def test_visual_check_checks_texture_direction_and_continuity():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("## 纹理走向与连续性保真", "针织/罗纹的竖向纹路",
+                 "旋转、扭斜、改成斜向拉丝",
+                 "把细密罗纹改成粗罗纹",
+                 "不连贯、错位、断层",
+                 "连续贯通",
+                 "所有面料纹理细节图都适用", "针织、罗纹、毛线",
+                 "带罗纹收边、压线、包边、缝线等结构的纹理特写",
+                 "不得随褶皱旋转、斜切、重绘或改向",
+                 "即使如此，也不得改变面料本身的织纹方向与连续性"):
+        assert word in text, word
 
 
 def test_main_and_outerwear_prompts_keep_hanging_silhouette_and_hood_simple():
@@ -115,11 +214,12 @@ def test_main_and_outerwear_prompts_keep_hanging_silhouette_and_hood_simple():
     template = (ROOT / "assets/prompts/seedream.md").read_text(encoding="utf-8")
     main = seedream.build_prompt(template, part="主图", kind="main",
                                  has_background=True, iron=True)
-    for word in ("整体外轮廓高宽比与参考图一致", "挂拍或垂挂保留垂挂轮廓",
-                 "不得为对称改成展开平铺", "不新增帽中缝", "帽檐折边"):
+    for word in ("整体外轮廓高宽比与参考图一致", "挂拍或垂挂保持垂挂轮廓并做左右对称整理",
+                 "袖子向内收拢贴身", "不得改成展开平铺",
+                 "不得向外展开或抬高袖子、撑宽衣身、压短", "不新增帽中缝", "帽檐折边"):
         assert word in main, word
-    assert "仅参考图正面平铺时" in main
     outer = (ROOT / "assets/prompts/categories/outerwear.md").read_text(encoding="utf-8")
     for word in ("整体外轮廓长宽比例与参考图一致", "挂拍/垂挂外套保持垂挂轮廓",
+                 "并做左右对称整理", "两侧袖子向内收拢对齐",
                  "兜帽/帽子的高度、宽度、外形轮廓与参考图一致", "不得新增帽中缝"):
         assert word in outer, word
