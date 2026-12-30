@@ -92,6 +92,7 @@ class _Job:
     has_background: bool = True
     brand_avoid: bool = False
     brand_boxes: tuple[tuple[float, float, float, float], ...] = ()
+    brand_crops: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)
     base_color: str = ""
     shape_ref: Path | None = None
     visual_ref: Path | None = None
@@ -221,6 +222,7 @@ def _build_jobs(selection: Selection, variants: tuple[str, ...],
                 original=Path(original_root) / name, index=index,
                 has_background=bool(background), brand_avoid=hit is not None,
                 brand_boxes=hit.boxes if hit else (),
+                brand_crops=dict(hit.crops) if hit else {},
             ))
     for index, raw in enumerate(_wash_names(selection), start=1):
         name = Path(raw).name
@@ -374,6 +376,24 @@ def _avoid_brand_crop(size: tuple[int, int], box: crop_plan.CropBox,
                              (r - l) / size[0], (b - t) / size[1])
 
 
+def _preplanned_brand_crops(job: _Job, size: tuple[int, int]):
+    """裁切规划失败时使用品牌识别阶段预生成的构图框，按生成图尺寸校正画幅比例。"""
+    if job.kind != "detail" or not job.brand_crops:
+        return None
+    out = {}
+    for key, ratio in ((crop_plan.CROP_1X1, crop_plan.RATIO_1X1),
+                       (crop_plan.CROP_3X4, crop_plan.RATIO_3X4)):
+        raw = job.brand_crops.get(key)
+        if not raw or len(raw) < 4:
+            return None
+        try:
+            out[key] = crop_plan.normalize_box(
+                raw, ratio, aspect=size[0] / size[1])
+        except (TypeError, ValueError):
+            return None
+    return out
+
+
 def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
              rules: dict, generate_fn: GenerateFn, vision_fn: VisionFn,
              feedback: str, root: Path, detail_bg: str,
@@ -440,6 +460,8 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
             break
         except crop_plan.CropPlanError as exc:
             crop_error = exc
+    if boxes is None:
+        boxes = _preplanned_brand_crops(job, rgb.size)
     if boxes is None:
         reason = f"裁切规划失败：{crop_error}"
         if uncropped_error:

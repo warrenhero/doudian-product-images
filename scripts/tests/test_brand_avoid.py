@@ -135,3 +135,29 @@ def test_visual_check_prompt_mentions_brand_avoid_exception():
     assert "必须逐字使用上面列出的原图文件名" in prompt or "file" in prompt
 
 
+
+
+def test_preplanned_brand_crops_used_only_as_detail_fallback():
+    from pipeline import crop_plan, single_pass
+    hit = BrandHit(
+        file="a.jpg", brand_id="prada", brand_name="PRADA",
+        boxes=((0.8, 0.1, 0.1, 0.1),),
+        crops={"crop_1x1": (0.1, 0.1, 0.6, 0.8), "crop_3x4": (0.2, 0.1, 0.5, 0.6)})
+    detail = single_pass._Job(
+        kind="detail", label="细节图", variant="iron", name="a.jpg",
+        key="detail:1", stem="细节图-1-熨烫", original=Path("a.jpg"),
+        brand_avoid=True, brand_boxes=hit.boxes, brand_crops=dict(hit.crops))
+    fixed = single_pass._preplanned_brand_crops(detail, (3000, 2000))
+    assert set(fixed) == {crop_plan.CROP_1X1, crop_plan.CROP_3X4}
+    for key, ratio in ((crop_plan.CROP_1X1, 1.0), (crop_plan.CROP_3X4, 0.75)):
+        box = fixed[key]
+        assert (box.w * 3000) / (box.h * 2000) == pytest.approx(ratio, abs=0.01)
+
+    main = single_pass._Job(
+        kind="main", label="主图", variant="iron", name="a.jpg", key="main",
+        stem="主图-熨烫", original=Path("a.jpg"), brand_crops=dict(hit.crops))
+    assert single_pass._preplanned_brand_crops(main, (3000, 2000)) is None
+    no_crops = single_pass._Job(
+        kind="detail", label="细节图", variant="iron", name="a.jpg",
+        key="detail:1", stem="细节图-1-熨烫", original=Path("a.jpg"))
+    assert single_pass._preplanned_brand_crops(no_crops, (3000, 2000)) is None

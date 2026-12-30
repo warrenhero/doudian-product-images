@@ -238,8 +238,8 @@ def test_main_prompt_has_no_hanger_restore_conflict_and_stays_concise():
         assert text not in main, text
     # 去除挂拍道具后的补全是「不要臆造、补画」的明确例外
     assert "除上一条去除挂拍道具后的补全外" in main
-    # 9850+ 字的长提示词会丢失中段约束：控制各分支长度
-    assert len(main) <= 4000
+    # 9850+ 字的长提示词会丢失中段约束：控制各分支长度（含主图轮廓比例/帽领约束）
+    assert len(main) <= 4200
     detail = _build("detail", "细节图")
     assert len(detail) <= 4000
     assert "展示部位、主体位置与画面占比和参考图一致" in detail

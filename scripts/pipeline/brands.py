@@ -3,7 +3,10 @@
 - 商标库：工作区 `brands/` 目录下的 `brands.json` 清单与商标图片；每个品牌最多
   3 张商标，首次使用时从技能内置 `assets/brands/` 补齐默认 9 个品牌及商标，
   之后控制台可新增品牌、上传或替换商标图片。
-- 品牌识别：拼提示词（所有已配置商标都作为参考图）、解析豆包返回的命中品牌与标志外接框。
+- 品牌识别：先扫描原图中的候选标识区域，再把这些区域裁出放大成带编号的候选拼图，
+  结合所有已配置商标参考图做精确识别；解析豆包返回的命中品牌、候选编号与外接框。
+- 标注与构图：在细节原图上标出需要避让的区域并预生成 1:1 / 3:4 构图框，供后续
+  取景避让（移动或收紧放大）使用。
 - 取景避让：根据标志/纽扣外接框计算新的方形取景窗口，通过移动或放大避开标志，
   不做抠图或像素消除。
 """
@@ -19,10 +22,10 @@ import shutil
 import time
 import unicodedata
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DIR = ROOT / "assets" / "brands"
@@ -33,6 +36,12 @@ MAX_LOGOS_PER_BRAND = 3
 LOGO_MAX_EDGE = 800
 AVOID_MARGIN_RATIO = 0.05
 MIN_CROP_RATIO = 0.25
+MAX_SCAN_CANDIDATES = 12
+ZOOM_TILE = 360
+ZOOM_LABEL_HEIGHT = 40
+ZOOM_COLUMNS = 4
+ZOOM_EDGE_PAD = 0.4
+MARK_MAX_EDGE = 1600
 
 
 @dataclass(frozen=True)
@@ -62,20 +71,31 @@ class Brand:
 
 @dataclass(frozen=True)
 class BrandHit:
-    """某张细节图命中受限品牌的结果；boxes 为归一化 [x, y, w, h]。"""
+    """某张细节图命中受限品牌的结果；boxes 为归一化 [x, y, w, h]。
+
+    crops 为在原图上预生成的 1:1 / 3:4 构图框（归一化，已避开 boxes）；
+    marked 为标注了避让框与构图框的原图预览相对路径（可选）。
+    """
 
     file: str
     brand_id: str
     brand_name: str
     boxes: tuple[tuple[float, float, float, float], ...] = ()
+    crops: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)
+    marked: str = ""
 
     def as_dict(self) -> dict:
-        return {
+        data = {
             "file": self.file,
             "brand_id": self.brand_id,
             "brand_name": self.brand_name,
             "boxes": [list(box) for box in self.boxes],
         }
+        if self.crops:
+            data["crops"] = {key: list(box) for key, box in self.crops.items()}
+        if self.marked:
+            data["marked"] = self.marked
+        return data
 
 
 def brands_dir_of(cfg) -> Path:
@@ -450,6 +470,8 @@ def _iter_json_objects(text: str):
 
 
 def _parse_box(raw) -> tuple[float, float, float, float] | None:
+    if isinstance(raw, dict) and "box" in raw:
+        raw = raw.get("box")
     if isinstance(raw, dict):
         values = [raw.get(k) for k in ("x", "y", "w", "h")]
     elif isinstance(raw, (list, tuple)) and len(raw) >= 4:
@@ -488,9 +510,8 @@ def _parse_boxes(raw) -> tuple[tuple[float, float, float, float], ...]:
     return tuple(boxes)
 
 
-def parse_results(raw: str, expected_files: list[str],
-                  library: list[Brand]) -> dict[str, BrandHit] | None:
-    """解析品牌识别 JSON；找不到 results 数组返回 None，合法但无命中返回 {}。"""
+def _results_list(raw: str) -> list | None:
+    """从豆包输出中提取 results 数组；找不到返回 None。"""
     text = (raw or "").strip()
     candidates = []
     try:
@@ -501,37 +522,68 @@ def parse_results(raw: str, expected_files: list[str],
     data = next((item for item in candidates
                  if isinstance(item, dict) and isinstance(item.get("results"), list)),
                 None)
-    if data is None:
-        return None
+    return None if data is None else data["results"]
 
-    expected_by_name: dict[str, str] = {}
+
+def _file_lookup(expected_files: list[str]) -> dict[str, str]:
+    lookup: dict[str, str] = {}
     for name in expected_files:
-        expected_by_name[str(name)] = str(name)
-        expected_by_name.setdefault(Path(str(name)).name.lower(), str(name))
+        lookup[str(name)] = str(name)
+        lookup.setdefault(Path(str(name)).name.lower(), str(name))
+    return lookup
 
+
+def _file_key(raw_file: object, lookup: dict[str, str]) -> str | None:
+    text = str(raw_file or "").strip()
+    if not text:
+        return None
+    return lookup.get(text) or lookup.get(Path(text).name.lower())
+
+
+def _brand_map(library: list[Brand]) -> dict[str, Brand]:
     brand_map: dict[str, Brand] = {}
     for brand in library:
         for label in (brand.id, brand.name, *brand.aliases):
             key = _key(label)
             if key:
                 brand_map.setdefault(key, brand)
+    return brand_map
 
+
+_NO_BRAND_KEYS = {"none", "nonebrand", "无", "未命中", "未识别"}
+UNLISTED_BRAND_ID = "emblem"
+UNLISTED_BRAND = Brand(id=UNLISTED_BRAND_ID, name="未配置品牌标识")
+_UNLISTED_KEYS = {"emblem", "unlisted", "徽章", "纹章", "未配置品牌标识", "未配置商标"}
+
+
+def _brand_field(item: dict) -> str:
+    return str(item.get("brand_id") or item.get("brand") or
+               item.get("brandId") or item.get("brand_name") or "")
+
+
+def _matched_brand(item: dict, brand_map: dict[str, Brand]) -> Brand | None:
+    key = _key(_brand_field(item))
+    if not key or key in _NO_BRAND_KEYS:
+        return None
+    return brand_map.get(key)
+
+
+def parse_results(raw: str, expected_files: list[str],
+                  library: list[Brand]) -> dict[str, BrandHit] | None:
+    """解析品牌识别 JSON；找不到 results 数组返回 None，合法但无命中返回 {}。"""
+    results = _results_list(raw)
+    if results is None:
+        return None
+    expected_by_name = _file_lookup(expected_files)
+    brand_map = _brand_map(library)
     hits: dict[str, BrandHit] = {}
-    for item in data["results"]:
+    for item in results:
         if not isinstance(item, dict):
             continue
-        raw_file = str(item.get("file") or item.get("filename") or "").strip()
-        file_name = expected_by_name.get(raw_file)
-        if file_name is None:
-            file_name = expected_by_name.get(Path(raw_file).name.lower())
+        file_name = _file_key(item.get("file") or item.get("filename"), expected_by_name)
         if file_name is None or file_name in hits:
             continue
-        branch = (item.get("brand_id") or item.get("brand") or
-                  item.get("brandId") or item.get("brand_name") or "")
-        key = _key(branch)
-        if not key or key in {"none", "nonebrand", "无", "未命中", "未识别"}:
-            continue
-        brand = brand_map.get(key)
+        brand = _matched_brand(item, brand_map)
         if brand is None:
             continue
         hits[file_name] = BrandHit(
@@ -540,11 +592,123 @@ def parse_results(raw: str, expected_files: list[str],
     return hits
 
 
-def build_prompt(template: str, library: list[Brand],
-                 images: list[tuple[str, str]],
-                 refs: dict[str, str | list[str]] | None = None) -> str:
-    """填充品牌识别提示词；images 为 (原图文件名, 检查图相对路径)。
+def _box_area(box: tuple[float, float, float, float]) -> float:
+    return box[2] * box[3]
 
+
+def _iou(a: tuple[float, float, float, float],
+         b: tuple[float, float, float, float]) -> float:
+    left = max(a[0], b[0])
+    top = max(a[1], b[1])
+    right = min(a[0] + a[2], b[0] + b[2])
+    bottom = min(a[1] + a[3], b[1] + b[3])
+    if right <= left or bottom <= top:
+        return 0.0
+    inter = (right - left) * (bottom - top)
+    union = _box_area(a) + _box_area(b) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _dedupe_boxes(boxes) -> tuple[tuple[float, float, float, float], ...]:
+    """去掉重复候选框：与已有框高度重叠（IoU>0.6）时保留较大的一个。"""
+    kept: list[tuple[float, float, float, float]] = []
+    for box in boxes:
+        replaced = False
+        for index, other in enumerate(kept):
+            if _iou(box, other) > 0.6:
+                if _box_area(box) > _box_area(other):
+                    kept[index] = box
+                replaced = True
+                break
+        if not replaced:
+            kept.append(box)
+    return tuple(kept)
+
+
+def parse_scan_results(raw: str, expected_files: list[str]
+                       ) -> dict[str, tuple[tuple[float, float, float, float], ...]] | None:
+    """解析阶段一候选扫描 JSON：{原图文件名: 候选标识框}；无法解析返回 None。"""
+    results = _results_list(raw)
+    if results is None:
+        return None
+    lookup = _file_lookup(expected_files)
+    found: dict[str, tuple[tuple[float, float, float, float], ...]] = {}
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        name = _file_key(item.get("file") or item.get("filename"), lookup)
+        if name is None or name in found:
+            continue
+        raw_boxes = (item.get("candidates") or item.get("boxes")
+                     or item.get("regions") or [])
+        boxes = _dedupe_boxes(_parse_boxes(raw_boxes))
+        found[name] = boxes[:MAX_SCAN_CANDIDATES]
+    return found
+
+
+def _parse_tiles(raw) -> tuple[int, ...]:
+    """解析命中的候选编号（1 起，去重升序），无效值忽略。"""
+    if raw is None:
+        return ()
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    tiles: set[int] = set()
+    for value in raw:
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, str) and value.strip().isdigit():
+            value = int(value.strip())
+        elif isinstance(value, float) and value.is_integer():
+            value = int(value)
+        elif not isinstance(value, int):
+            continue
+        if 1 <= value <= MAX_SCAN_CANDIDATES:
+            tiles.add(value)
+    return tuple(sorted(tiles))
+
+
+def parse_candidate_results(raw: str, expected_files: list[str],
+                            library: list[Brand]
+                            ) -> dict[str, tuple[Brand, tuple[int, ...]]] | None:
+    """解析阶段二放大候选识别 JSON：{原图文件名: (命中的品牌, 命中候选编号)}。
+
+    已配置品牌按 ID/名称/别名匹配；`brand_id` 为 emblem 时表示清晰可见但不在
+    商标库内的徽章/字母标，同样需要避让。候选编号为空元组表示模型命中但未指明
+    具体候选，由调用方取全部候选框。
+    """
+    results = _results_list(raw)
+    if results is None:
+        return None
+    lookup = _file_lookup(expected_files)
+    brand_map = _brand_map(library)
+    hits: dict[str, tuple[Brand, tuple[int, ...]]] = {}
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        name = _file_key(item.get("file") or item.get("filename"), lookup)
+        if name is None or name in hits:
+            continue
+        brand = _matched_brand(item, brand_map)
+        if brand is None:
+            if _key(_brand_field(item)) in _UNLISTED_KEYS:
+                brand = UNLISTED_BRAND
+            else:
+                continue
+        raw_tiles = item.get("tiles")
+        if raw_tiles is None:
+            raw_tiles = item.get("candidates", item.get("indices"))
+        hits[name] = (brand, _parse_tiles(raw_tiles))
+    return hits
+
+
+def build_prompt(template: str, library: list[Brand],
+                 images: list[tuple[str, str] | tuple[str, str, int]],
+                 refs: dict[str, str | list[str]] | None = None) -> str:
+    """填充品牌识别提示词；images 为 (原图文件名, 检查图相对路径[, 候选数量])。
+
+    两元素时输出检查图行（阶段一/旧模板）；三元素时输出候选放大图行（阶段二）。
     refs 中每个品牌可以是单张参考图路径，或多张商标参考图路径列表。
     """
     refs = refs or {}
@@ -559,12 +723,170 @@ def build_prompt(template: str, library: list[Brand],
             ref = str(raw_ref or "").strip() or "无（按品牌名称识别）"
         brand_lines.append(
             f"- 品牌ID：{brand.id}｜名称：{brand.name}｜别名：{aliases}｜商标参考图：{ref}")
-    image_lines = [
-        f"- 原图文件名：{name}｜检查图：{rel}" for name, rel in images
-    ]
+    image_lines = []
+    for item in images:
+        name, rel = item[0], item[1]
+        if len(item) >= 3:
+            image_lines.append(
+                f"- 原图文件名：{name}｜候选放大图：{rel}｜候选数量：{int(item[2])}")
+        else:
+            image_lines.append(f"- 原图文件名：{name}｜检查图：{rel}")
     return (template
             .replace("{{brands}}", "\n".join(brand_lines) or "（无品牌）")
             .replace("{{images}}", "\n".join(image_lines) or "（无细节图）"))
+
+
+def build_scan_prompt(template: str, images: list[tuple[str, str]]) -> str:
+    """填充阶段一候选扫描提示词；images 为 (原图文件名, 检查图相对路径)。"""
+    lines = [f"- 原图文件名：{name}｜检查图：{rel}" for name, rel in images]
+    return template.replace("{{images}}", "\n".join(lines) or "（无细节图）")
+
+
+def _load_font(size: int) -> ImageFont.ImageFont:
+    for name in ("arial.ttf", "DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def _zoom_crop_rect(size: tuple[int, int],
+                    box: tuple[float, float, float, float],
+                    pad: float = ZOOM_EDGE_PAD) -> tuple[int, int, int, int]:
+    """候选框中心方形裁切区域（像素），四周按 pad 留余量并限制在原图内。"""
+    W, H = int(size[0]), int(size[1])
+    x, y, w, h = box
+    cx = (x + w / 2.0) * W
+    cy = (y + h / 2.0) * H
+    side = max(w * W, h * H) * (1.0 + 2.0 * pad)
+    side = max(min(side, float(min(W, H))), 1.0)
+    left = min(max(cx - side / 2.0, 0.0), W - side)
+    top = min(max(cy - side / 2.0, 0.0), H - side)
+    l = int(round(left))
+    t = int(round(top))
+    r = min(W, max(l + 1, int(round(left + side))))
+    b = min(H, max(t + 1, int(round(top + side))))
+    return (l, t, r, b)
+
+
+def make_zoom_sheet(source: Path, boxes,
+                    dest: Path, *,
+                    limit: int = MAX_SCAN_CANDIDATES,
+                    pad: float = ZOOM_EDGE_PAD,
+                    tile: int = ZOOM_TILE
+                    ) -> tuple[tuple[float, float, float, float], ...]:
+    """从原图全分辨率裁出每个候选框周围区域放大并编号拼图，返回实际使用的候选框。
+
+    每个候选裁成方形缩放到 tile，上方白条标注编号 #1..#N；无候选时把整图作为
+    单格候选（放大两倍格宽）兜底，保证阶段二仍能复核整图。
+    """
+    from pipeline import imaging
+
+    chosen = tuple(list(boxes or ())[:limit])
+    fallback = not chosen
+    if fallback:
+        chosen = ((0.0, 0.0, 1.0, 1.0),)
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with imaging.open_upright(Path(source)) as img:
+        rgb = img.convert("RGB")
+        size = rgb.size
+        count = len(chosen)
+        cols = min(ZOOM_COLUMNS, count)
+        rows = (count + cols - 1) // cols
+        tile_size = tile * 2 if fallback else tile
+        label_h = ZOOM_LABEL_HEIGHT
+        sheet = Image.new("RGB", (cols * tile_size, rows * (tile_size + label_h)),
+                          (236, 236, 236))
+        draw = ImageDraw.Draw(sheet)
+        font = _load_font(28)
+        for index, box in enumerate(chosen, start=1):
+            l, t, r, b = _zoom_crop_rect(size, box, 0.0 if fallback else pad)
+            crop = rgb.crop((l, t, r, b))
+            if crop.size != (tile_size, tile_size):
+                crop = crop.resize((tile_size, tile_size), Image.Resampling.LANCZOS)
+            row, col = divmod(index - 1, cols)
+            x0 = col * tile_size
+            y0 = row * (tile_size + label_h)
+            draw.rectangle((x0, y0, x0 + tile_size - 1, y0 + label_h - 1),
+                           fill=(255, 255, 255))
+            draw.text((x0 + 10, y0 + 4), f"#{index}", fill=(0, 0, 0), font=font)
+            sheet.paste(crop, (x0, y0 + label_h))
+    sheet.save(dest, "JPEG", quality=92)
+    return chosen
+
+
+def plan_crops(size: tuple[int, int], boxes
+               ) -> dict[str, tuple[float, float, float, float]]:
+    """按原图尺寸与避让框预生成 1:1 / 3:4 构图框（归一化），已避开全部避让框。"""
+    from pipeline import crop_plan
+
+    W, H = int(size[0]), int(size[1])
+    if W <= 0 or H <= 0:
+        return {}
+    result: dict[str, tuple[float, float, float, float]] = {}
+    for key, ratio in ((crop_plan.CROP_1X1, crop_plan.RATIO_1X1),
+                       (crop_plan.CROP_3X4, crop_plan.RATIO_3X4)):
+        left, top, right, bottom = avoid_crop_box(
+            (W, H), list(boxes or ()), ratio=ratio)
+        result[key] = (left / W, top / H,
+                       (right - left) / W, (bottom - top) / H)
+    return result
+
+
+_MARK_COLORS = {"crop_1x1": (0, 180, 0), "crop_3x4": (0, 110, 255)}
+_MARK_LABELS = {"crop_1x1": "GREEN: 1:1 crop", "crop_3x4": "BLUE: 3:4 crop"}
+
+
+def annotate_original(source: Path, dest: Path, boxes,
+                      brand_name: str = "",
+                      crops: dict[str, tuple[float, float, float, float]] | None = None,
+                      max_edge: int = MARK_MAX_EDGE) -> Path:
+    """在细节原图预览上标注红色避让框与预生成的 1:1 / 3:4 构图框，返回保存路径。"""
+    from pipeline import imaging
+
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    crops = crops or {}
+    with imaging.open_upright(Path(source)) as img:
+        rgb = img.convert("RGB")
+        rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+        W, H = rgb.size
+        draw = ImageDraw.Draw(rgb)
+        width = max(3, round(min(W, H) * 0.006))
+        for raw in boxes or ():
+            x, y, w, h = (float(v) for v in raw[:4])
+            rect = (round(x * W), round(y * H),
+                    round((x + w) * W), round((y + h) * H))
+            draw.rectangle(rect, outline=(255, 0, 0), width=width)
+        for key, box in crops.items():
+            color = _MARK_COLORS.get(key)
+            if color is None or not box or len(box) < 4:
+                continue
+            x, y, w, h = (float(v) for v in box[:4])
+            rect = (round(x * W), round(y * H),
+                    round((x + w) * W), round((y + h) * H))
+            draw.rectangle(rect, outline=color, width=max(2, width - 1))
+        label_name = brand_name if brand_name and brand_name.isascii() else "logo"
+        legend: list[tuple[str, tuple[int, int, int]]] = [
+            (f"RED: avoid {label_name}", (255, 0, 0))]
+        for key in ("crop_1x1", "crop_3x4"):
+            if key in crops:
+                legend.append((_MARK_LABELS[key], _MARK_COLORS[key]))
+        font = _load_font(22)
+        line_h = 30
+        legend_w = max(int(draw.textlength(text, font=font)) for text, _ in legend) + 20
+        legend_h = line_h * len(legend) + 10
+        left = 8
+        top = max(8, H - legend_h - 8)
+        draw.rectangle((left, top, left + legend_w, top + legend_h),
+                       fill=(255, 255, 255))
+        for index, (text, color) in enumerate(legend):
+            draw.text((left + 8, top + 5 + index * line_h), text,
+                      fill=color, font=font)
+    rgb.save(dest, "JPEG", quality=92)
+    return dest
 
 
 def _clamp(value: float, low: int, high: int) -> int:

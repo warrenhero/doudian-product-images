@@ -99,3 +99,27 @@ def test_visual_check_main_removes_hanger_and_tolerates_minor_alpha_edges():
                  "1～2px", "正常抗锯齿", "不算问题", "不要裁切放大", "直接输出 JSON"):
         assert word in text, word
     assert "恢复成原图中那根" not in text
+
+
+def test_visual_check_checks_main_silhouette_ratio_and_hood_details():
+    text = (ROOT / "assets/prompts/visual_check.md").read_text(encoding="utf-8")
+    for word in ("主图整体版型比例与帽领结构", "整体长宽比例", "挂拍或自然垂挂",
+                 "不得为了左右对称把袖子向外展开", "展开袖子或撑宽衣身",
+                 "帽中缝", "帽檐折边", "尖顶", "只有在参考图本身是正面平铺时才允许"):
+        assert word in text, word
+    assert "服装本体的整体长宽比例" in text
+
+
+def test_main_and_outerwear_prompts_keep_hanging_silhouette_and_hood_simple():
+    from pipeline import seedream
+    template = (ROOT / "assets/prompts/seedream.md").read_text(encoding="utf-8")
+    main = seedream.build_prompt(template, part="主图", kind="main",
+                                 has_background=True, iron=True)
+    for word in ("整体外轮廓高宽比与参考图一致", "挂拍或垂挂保留垂挂轮廓",
+                 "不得为对称改成展开平铺", "不新增帽中缝", "帽檐折边"):
+        assert word in main, word
+    assert "仅参考图正面平铺时" in main
+    outer = (ROOT / "assets/prompts/categories/outerwear.md").read_text(encoding="utf-8")
+    for word in ("整体外轮廓长宽比例与参考图一致", "挂拍/垂挂外套保持垂挂轮廓",
+                 "兜帽/帽子的高度、宽度、外形轮廓与参考图一致", "不得新增帽中缝"):
+        assert word in outer, word

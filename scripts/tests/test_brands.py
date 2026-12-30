@@ -358,3 +358,163 @@ def test_avoid_crop_box_stays_inside_multiple_obstacles_and_prefers_center():
     pref = brands.avoid_crop_box((1000, 1000), [(0.0, 0.0, 0.2, 0.2)],
                                  preferred_center=(900, 900))
     assert pref[0] >= 200 and pref[1] >= 200
+
+
+def test_parse_scan_results_extracts_dedupes_and_caps_candidates():
+    raw = json.dumps({"results": [
+        {"file": "a.jpg", "candidates": [
+            [0.1, 0.2, 0.1, 0.1], [0.105, 0.205, 0.1, 0.1],
+            {"box": [0.5, 0.5, 0.1, 0.1], "kind": "button"},
+            ["bad", 1, 2, 3], [0.9, 0.9, 0, 0]]},
+        {"file": "b.jpg", "candidates": []},
+    ]})
+    found = brands.parse_scan_results("```json\n" + raw + "\n```", ["a.jpg", "b.jpg"])
+    assert found is not None
+    assert len(found["a.jpg"]) == 2
+    assert found["a.jpg"][1] == (0.5, 0.5, 0.1, 0.1)
+    assert found["b.jpg"] == ()
+
+    many = {"results": [{"file": "a.jpg", "candidates": [
+        [i / 30, 0.1, 0.02, 0.02] for i in range(20)]}]}
+    capped = brands.parse_scan_results(json.dumps(many), ["a.jpg"])
+    assert len(capped["a.jpg"]) == brands.MAX_SCAN_CANDIDATES
+
+    assert brands.parse_scan_results("不是 JSON", ["a.jpg"]) is None
+    assert brands.parse_scan_results('{"foo": 1}', ["a.jpg"]) is None
+    assert brands.parse_scan_results('{"results": []}', ["a.jpg"]) == {}
+
+
+def test_parse_candidate_results_returns_brand_and_tile_numbers():
+    library = brands.load_library(brands.DEFAULT_DIR)
+    raw = json.dumps({"results": [
+        {"file": "a.jpg", "brand_id": "PRADA", "tiles": [1, "3", 99, 3, 0, True]},
+        {"file": "b.jpg", "brand_id": "none", "tiles": []},
+        {"file": "c.jpg", "brand_id": "unknown", "tiles": [1]},
+        {"file": "d.jpg", "brand_id": "香奈儿"},
+        {"file": "other.jpg", "brand_id": "dior", "tiles": [2]},
+    ]}, ensure_ascii=False)
+
+    hits = brands.parse_candidate_results(raw, ["a.jpg", "b.jpg", "c.jpg", "d.jpg"],
+                                          library)
+
+    assert hits is not None
+    assert set(hits) == {"a.jpg", "d.jpg"}
+    assert hits["a.jpg"][0].id == "prada"
+    assert hits["a.jpg"][1] == (1, 3)
+    assert hits["d.jpg"][0].id == "chanel"
+    assert hits["d.jpg"][1] == ()
+    assert brands.parse_candidate_results("不是 JSON", ["a.jpg"], library) is None
+    assert brands.parse_candidate_results('{"results": []}', ["a.jpg"], library) == {}
+
+
+def test_build_prompt_marks_zoom_candidates_and_scan_prompt_replaces_images():
+    library = brands.load_library(brands.DEFAULT_DIR)
+    template = (Path(__file__).resolve().parents[2] / "assets" / "prompts"
+                / "brand_check.md").read_text(encoding="utf-8")
+    prompt = brands.build_prompt(
+        template, library, [("细节1.jpg", "in/zoom-01.jpg", 3)],
+        refs={"prada": ["in/brand-prada-1.jpg"]})
+    assert "原图文件名：细节1.jpg｜候选放大图：in/zoom-01.jpg｜候选数量：3" in prompt
+    assert "tiles" in prompt and "{{" not in prompt
+
+    scan_template = (Path(__file__).resolve().parents[2] / "assets" / "prompts"
+                     / "brand_scan.md").read_text(encoding="utf-8")
+    scan_prompt = brands.build_scan_prompt(
+        scan_template, [("细节1.jpg", "in/detail-01.jpg")])
+    assert "原图文件名：细节1.jpg｜检查图：in/detail-01.jpg" in scan_prompt
+    assert "{{" not in scan_prompt and "candidates" in scan_prompt
+
+
+def test_make_zoom_sheet_crops_candidates_with_number_labels(tmp_path):
+    source = tmp_path / "src.png"
+    img = Image.new("RGB", (400, 300), (10, 10, 10))
+    # 两个候选中心分别放红/蓝方块，便于验证裁切位置
+    img.paste((255, 0, 0), (40, 40, 100, 100))    # 中心 (70, 70)
+    img.paste((0, 0, 255), (300, 200, 360, 260))  # 中心 (330, 230)
+    img.save(source)
+    dest = tmp_path / "zoom.jpg"
+    boxes = [(0.125, 0.1667, 0.15, 0.2), (0.775, 0.6667, 0.15, 0.2)]
+
+    used = brands.make_zoom_sheet(source, boxes, dest, tile=40, pad=0.4)
+
+    assert used == tuple(boxes)
+    assert dest.is_file()
+    with Image.open(dest) as sheet:
+        assert sheet.size == (80, 80)  # 2 列 * 40 宽；格子高 40 + 编号条 40
+        red = sheet.convert("RGB").getpixel((20, 40 + 20))
+        blue = sheet.convert("RGB").getpixel((40 + 20, 40 + 20))
+    assert red[0] > 150 and red[2] < 80
+    assert blue[2] > 150 and blue[0] < 80
+
+    # 无候选时整图兜底为单格（两倍格宽）
+    fallback = tmp_path / "fallback.jpg"
+    chosen = brands.make_zoom_sheet(source, [], fallback, tile=40)
+    assert chosen == ((0.0, 0.0, 1.0, 1.0),)
+    with Image.open(fallback) as sheet:
+        assert sheet.size == (80, 120)
+
+
+def test_plan_crops_precomputes_ratio_boxes_avoiding_logo():
+    size = (6000, 4000)
+    logo = (0.828, 0.125, 0.076, 0.082)
+    crops = brands.plan_crops(size, [logo])
+    assert set(crops) == {"crop_1x1", "crop_3x4"}
+    lx1, ly1 = logo[0] * size[0], logo[1] * size[1]
+    lx2, ly2 = (logo[0] + logo[2]) * size[0], (logo[1] + logo[3]) * size[1]
+    for key, ratio in (("crop_1x1", 1.0), ("crop_3x4", 0.75)):
+        x, y, w, h = crops[key]
+        assert 0 <= x <= 1 and 0 <= y <= 1 and x + w <= 1 + 1e-6 and y + h <= 1 + 1e-6
+        left, top, right, bottom = x * size[0], y * size[1], (x + w) * size[0], (y + h) * size[1]
+        assert (right - left) / (bottom - top) == pytest.approx(ratio, abs=0.01)
+        assert not (left < lx2 and right > lx1 and top < ly2 and bottom > ly1)
+
+
+def test_annotate_original_draws_avoid_box_and_crops(tmp_path):
+    source = tmp_path / "src.png"
+    Image.new("RGB", (400, 300), (255, 255, 255)).save(source)
+    dest = tmp_path / "marked" / "marked-01.jpg"
+    box = (0.5, 0.5, 0.2, 0.2)
+    crops = brands.plan_crops((400, 300), [box])
+
+    result = brands.annotate_original(source, dest, [box], "PRADA", crops)
+
+    assert result == dest and dest.is_file()
+    with Image.open(dest) as marked:
+        assert marked.size == (400, 300)
+        rgb = marked.convert("RGB")
+        # 避让框边线为红色（在框左边中点取像素）
+        edge = rgb.getpixel((200, 180))
+        assert edge[0] > 180 and edge[1] < 80 and edge[2] < 80
+        # 至少有一处绿色/蓝色构图框线像素
+        raw = rgb.tobytes()
+        pixels = [raw[i:i + 3] for i in range(0, len(raw), 3)]
+    assert any(p[1] > 130 and p[0] < 80 and p[2] < 80 for p in pixels)
+    assert any(p[2] > 180 and p[0] < 80 and p[1] < 160 for p in pixels)
+
+
+def test_brand_hit_as_dict_includes_crops_and_marked_only_when_present():
+    plain = brands.BrandHit(file="a.jpg", brand_id="prada", brand_name="PRADA",
+                            boxes=((0.1, 0.1, 0.2, 0.2),))
+    assert "crops" not in plain.as_dict() and "marked" not in plain.as_dict()
+    rich = brands.BrandHit(
+        file="a.jpg", brand_id="prada", brand_name="PRADA",
+        boxes=((0.1, 0.1, 0.2, 0.2),),
+        crops={"crop_1x1": (0.0, 0.0, 0.5, 0.5)},
+        marked="marked/marked-01.jpg")
+    data = rich.as_dict()
+    assert data["crops"] == {"crop_1x1": [0.0, 0.0, 0.5, 0.5]}
+    assert data["marked"] == "marked/marked-01.jpg"
+
+
+def test_parse_candidate_results_maps_unlisted_emblem_to_avoidance_hit():
+    library = brands.load_library(brands.DEFAULT_DIR)
+    raw = json.dumps({"results": [
+        {"file": "a.jpg", "brand_id": "emblem", "tiles": [1, 2]},
+        {"file": "b.jpg", "brand_id": "PRADA", "tiles": [1]},
+    ]})
+    hits = brands.parse_candidate_results(raw, ["a.jpg", "b.jpg"], library)
+    assert hits["a.jpg"][0].id == brands.UNLISTED_BRAND_ID
+    assert hits["a.jpg"][0].name == brands.UNLISTED_BRAND.name
+    assert hits["a.jpg"][1] == (1, 2)
+    # 已配置品牌仍按库内品牌匹配，不被 emblem 覆盖
+    assert hits["b.jpg"][0].id == "prada"

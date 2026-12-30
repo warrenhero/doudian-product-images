@@ -235,10 +235,13 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
 
     def brand_fn(product_dir: Path, selection: Selection,
                  version: int) -> dict[str, brands.BrandHit]:
-        """品牌识别：把细节图与商标参考图交给豆包，只返回命中品牌的细节图。
+        """品牌识别（两阶段）：先扫描细节图候选标识区域，再放大候选拼图精确识别。
 
-        没有细节图或品牌库为空时直接返回 {}，不消耗豆包额度；输出无法解析时重试一次，
-        仍失败抛 RuntimeError（宁可失败也不静默漏检而展示品牌标志）。
+        阶段一用整图细节预览找出所有可能带标识的部位；阶段二把每个候选从原图按
+        全分辨率裁出放大编号成拼图，对照商标参考图判断命中品牌与候选编号。命中后
+        按命中候选的原图框预生成 1:1 / 3:4 构图框，并在原图预览上标注避让位置与
+        构图框。没有细节图或品牌库为空时直接返回 {}，不消耗豆包额度；任一阶段输出
+        无法解析时重试一次，仍失败抛 RuntimeError（宁可失败也不静默漏检）。
         """
         names = list(selection.details or [])
         if not names:
@@ -252,6 +255,7 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
         in_dir = work / "in"
         in_dir.mkdir(parents=True, exist_ok=True)
         images: list[tuple[str, str]] = []
+        sources: dict[str, Path] = {}
         for index, name in enumerate(names, start=1):
             src = source / Path(name).name
             if not src.is_file():
@@ -260,11 +264,12 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
             try:
                 with imaging.open_upright(src) as img:
                     rgb = img.convert("RGB")
-                    rgb.thumbnail((1000, 1000))
+                    rgb.thumbnail((1280, 1280))
                     rgb.save(work / rel, "JPEG", quality=90)
             except (OSError, ValueError):
                 continue
             images.append((str(name), rel))
+            sources[str(name)] = src
         if not images:
             return {}
         refs: dict[str, list[str]] = {}
@@ -284,35 +289,109 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
                 rels.append(rel)
             if rels:
                 refs[brand.id] = rels
-        base_prompt = brands.build_prompt(
-            prompt_store.read(prompts_root, "brand_check.md"),
-            library, images, refs)
         expected = [name for name, _ in images]
-        feedback = ""
-        hits: dict[str, brands.BrandHit] | None = None
-        for attempt in range(1, 3):
-            prompt = base_prompt
-            if feedback:
-                prompt += (f"\n\n## 上次输出无法解析\n{feedback}\n"
-                           "请只输出要求的 JSON 对象，不要附加解释。\n")
+
+        def ask(prompt: str, tag: str) -> str:
             code, output = _exec_doubao(
                 command(work, cfg.doubao), work, cfg.doubao.timeout_seconds,
                 remind_occupied, stdin_text=prompt, limit=limit)
-            (work / f"brand-attempt-{attempt}.txt").write_text(
-                output or "", encoding="utf-8")
+            (work / f"{tag}.txt").write_text(output or "", encoding="utf-8")
             if code != 0:
-                raise RuntimeError(f"品牌识别调用失败（code={code}）{_failure_detail(output)}")
+                raise RuntimeError(
+                    f"品牌识别调用失败（code={code}）{_failure_detail(output)}")
             if is_quota_exhausted(output):
                 raise RuntimeError("豆包额度用尽，品牌识别无法完成")
-            parsed = brands.parse_results(output, expected, library)
+            return output or ""
+
+        # 阶段一：整图扫描候选标识区域
+        scan_base = brands.build_scan_prompt(
+            prompt_store.read(prompts_root, "brand_scan.md"), images)
+        feedback = ""
+        scan: dict[str, tuple] | None = None
+        for attempt in range(1, 3):
+            prompt = scan_base
+            if feedback:
+                prompt += (f"\n\n## 上次输出无法解析\n{feedback}\n"
+                           "请只输出要求的 JSON 对象，不要附加解释。\n")
+            output = ask(prompt, f"brand-scan-attempt-{attempt}")
+            parsed = brands.parse_scan_results(output, expected)
             if parsed is not None:
-                hits = parsed
+                scan = parsed
                 break
             feedback = "输出不是包含 results 数组的 JSON"
-        if hits is None:
-            raise RuntimeError("品牌识别结果无法解析，请稍后重试或检查提示词模板")
+        if scan is None:
+            raise RuntimeError("品牌扫描结果无法解析，请稍后重试或检查提示词模板")
+
+        # 阶段二：原图全分辨率裁出候选区域放大并编号拼图，逐格对照商标参考图
+        zoom_images: list[tuple[str, str, int]] = []
+        zoom_boxes: dict[str, tuple] = {}
+        for index, (name, _rel) in enumerate(images, start=1):
+            boxes = scan.get(name, ())
+            if not boxes:
+                continue
+            rel = f"in/zoom-{index:02d}.jpg"
+            try:
+                used = brands.make_zoom_sheet(sources[name], boxes, work / rel)
+            except (OSError, ValueError):
+                continue
+            zoom_boxes[name] = used
+            zoom_images.append((name, rel, len(used)))
+
+        hits: dict[str, brands.BrandHit] = {}
+        if zoom_images:
+            check_base = brands.build_prompt(
+                prompt_store.read(prompts_root, "brand_check.md"),
+                library, zoom_images, refs)
+            expected_zoom = [name for name, _, _ in zoom_images]
+            feedback = ""
+            matched: dict[str, tuple] | None = None
+            for attempt in range(1, 3):
+                prompt = check_base
+                if feedback:
+                    prompt += (f"\n\n## 上次输出无法解析\n{feedback}\n"
+                               "请只输出要求的 JSON 对象，不要附加解释。\n")
+                output = ask(prompt, f"brand-check-attempt-{attempt}")
+                parsed = brands.parse_candidate_results(
+                    output, expected_zoom, library)
+                if parsed is not None:
+                    matched = parsed
+                    break
+                feedback = "输出不是包含 results 数组的 JSON"
+            if matched is None:
+                raise RuntimeError("品牌识别结果无法解析，请稍后重试或检查提示词模板")
+            name_index = {name: index for index, (name, _rel) in enumerate(images, start=1)}
+            for name, (brand, tiles) in matched.items():
+                candidates = zoom_boxes[name]
+                if tiles:
+                    chosen = [candidates[i - 1] for i in tiles
+                              if 1 <= i <= len(candidates)]
+                else:
+                    chosen = list(candidates)
+                boxes = tuple(dict.fromkeys(chosen))
+                if not boxes:
+                    continue
+                src = sources[name]
+                size = (0, 0)
+                try:
+                    with imaging.open_upright(src) as img:
+                        size = img.size
+                except (OSError, ValueError):
+                    pass
+                crops = brands.plan_crops(size, boxes) if size[0] and size[1] else {}
+                marked_rel = f"marked/marked-{name_index[name]:02d}.jpg"
+                try:
+                    brands.annotate_original(
+                        src, work / marked_rel, boxes, brand.name, crops)
+                except (OSError, ValueError):
+                    marked_rel = ""
+                hits[name] = brands.BrandHit(
+                    file=name, brand_id=brand.id, brand_name=brand.name,
+                    boxes=boxes, crops=crops, marked=marked_rel)
+
         audit.append(product_dir, batch_of(version), product_dir.name, "brand_check", {
             "checked": expected,
+            "candidates": {name: [list(b) for b in scan.get(name, ())]
+                           for name in expected},
             "matched": {name: hit.as_dict() for name, hit in hits.items()},
         })
         return hits
