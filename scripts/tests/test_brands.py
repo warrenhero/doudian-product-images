@@ -319,6 +319,25 @@ def test_avoid_crop_box_moves_or_zooms_away_from_logo_boxes():
     assert not (left < 200 and right > 0 and top < 200 and bottom > 0)
 
 
+def test_avoid_crop_box_prefers_zoom_keeping_focus_over_jumping_to_corner():
+    size = (6000, 4000)
+    boxes = [
+        [0.445, 0.028, 0.06, 0.055], [0.928, 0.045, 0.06, 0.055],
+        [0.355, 0.188, 0.06, 0.055], [0.748, 0.248, 0.06, 0.055],
+        [0.252, 0.368, 0.06, 0.055], [0.662, 0.432, 0.06, 0.055],
+        [0.135, 0.588, 0.06, 0.055], [0.555, 0.662, 0.06, 0.055],
+        [0.42, 0.892, 0.06, 0.06],
+    ]
+    preferred = (1260, 1740, 3036, 3520)
+    left, top, right, bottom = brands.avoid_crop_box(
+        size, boxes, ratio=1.0, preferred_box=preferred)
+    assert right - left == bottom - top
+    assert right - left <= 1500
+    cx, cy = (left + right) / 2, (top + bottom) / 2
+    assert abs(cx - (preferred[0] + preferred[2]) / 2) <= 250
+    assert abs(cy - (preferred[1] + preferred[3]) / 2) <= 250
+
+
 def test_avoid_crop_box_keeps_preferred_box_when_already_clear():
     size = (3000, 2000)
     logo = (0.8, 0.1, 0.1, 0.1)
@@ -519,3 +538,43 @@ def test_parse_candidate_results_maps_unlisted_emblem_to_avoidance_hit():
     assert hits["a.jpg"][1] == (1, 2)
     # 已配置品牌仍按库内品牌匹配，不被 emblem 覆盖
     assert hits["b.jpg"][0].id == "prada"
+
+
+def test_make_zoom_sheets_pages_candidates_with_global_numbers(tmp_path):
+    from PIL import ImageDraw
+    source = tmp_path / "src.jpg"
+    img = Image.new("RGB", (1000, 1000), (255, 255, 255))
+    boxes = [(0.05 + i * 0.15, 0.1, 0.08, 0.08) for i in range(5)]
+    for i, (x, y, w, h) in enumerate(boxes):
+        ImageDraw.Draw(img).rectangle(
+            (int(x * 1000), int(y * 1000), int((x + w) * 1000), int((y + h) * 1000)),
+            fill=(20 + i * 30, 40, 60))
+    img.save(source)
+    pages = brands.make_zoom_sheets(
+        source, boxes, tmp_path / "out", "zoom-01",
+        tile=40, columns=2, page_size=2)
+    assert [p.name for p, _, _ in pages] == ["zoom-01.jpg", "zoom-01-p2.jpg", "zoom-01-p3.jpg"]
+    assert [start for _, _, start in pages] == [1, 3, 5]
+    assert [len(used) for _, used, _ in pages] == [2, 2, 1]
+    assert all(Path(p).is_file() for p, _, _ in pages)
+    from PIL import Image as PILImage
+    with PILImage.open(pages[0][0]) as sheet:
+        assert sheet.size == (80, 80)
+    prompt = brands.build_prompt(
+        (Path(__file__).resolve().parents[2] / "assets/prompts/brand_check.md")
+        .read_text(encoding="utf-8"),
+        [], [("细节1.jpg", "in/zoom-01.jpg", 2, 1),
+             ("细节1.jpg", "in/zoom-01-p2.jpg", 2, 3)])
+    assert "本页白条编号 #1-#2" in prompt and "本页白条编号 #3-#4" in prompt
+    assert prompt.count("原图文件名：细节1.jpg") == 2
+
+
+def test_brand_prompts_recognize_ornate_letter_crest_buttons():
+    root = Path(__file__).resolve().parents[2]
+    check = (root / "assets/prompts/brand_check.md").read_text(encoding="utf-8")
+    scan = (root / "assets/prompts/brand_scan.md").read_text(encoding="utf-8")
+    for word in ("花体首字母", "皇冠", "盾徽", "纹章", "annandelman",
+                 "没有同款纽扣照片", "即使该品牌参考图只有", "不能判 `\"none\"`"):
+        assert word in check, word
+    for word in ("金属浮雕", "花体字母", "逐颗列出", "不得因为反光或看不清而漏检"):
+        assert word in scan, word

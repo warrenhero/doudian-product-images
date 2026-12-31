@@ -68,6 +68,15 @@ _KEY_BG_TOLERANCE = 18
 _KEY_MIN_FG_RATIO = 0.05
 _KEY_MAX_FG_RATIO = 0.92
 _KEY_MIN_COMPONENT_RATIO = 0.002
+# 生成图背景为浅灰台面+柔和阴影时，只把与背景色差明显大于阴影的像素视为前景
+_FG_BG_TOLERANCE = 36
+# 不透明实拍图主体分割：边框主背景色簇 + LAB 距离 + 最大连通域
+_PHOTO_MASK_EDGE = 384
+_PHOTO_MASK_BORDER_RATIO = 0.04
+_PHOTO_MASK_LAB_DELTA = 20.0
+_PHOTO_MASK_KMEANS_K = 3
+_PHOTO_MASK_MIN_RATIO = 0.02
+_PHOTO_MASK_MAX_RATIO = 0.85
 
 
 def has_real_alpha(img: Image.Image) -> bool:
@@ -88,6 +97,15 @@ def resize_mask(mask: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     ) > 0
 
 
+def erode_mask(mask: np.ndarray, pixels: int = 2) -> np.ndarray:
+    """向内腐蚀布尔掩膜，剔除边缘抗锯齿/溢色像素；腐蚀为空时返回原掩膜。"""
+    if pixels <= 0 or not mask.any():
+        return mask
+    kernel = np.ones((2 * pixels + 1, 2 * pixels + 1), np.uint8)
+    eroded = cv2.erode(mask.astype(np.uint8), kernel).astype(bool)
+    return eroded if eroded.any() else mask
+
+
 def subject_mask(img: Image.Image) -> np.ndarray | None:
     """可信主体掩膜（原图尺寸的布尔数组）：只认真实透明通道。
 
@@ -100,6 +118,74 @@ def subject_mask(img: Image.Image) -> np.ndarray | None:
     alpha = np.asarray(img.convert("RGBA"))[:, :, 3]
     mask = alpha > 0
     return mask if mask.any() else None
+
+
+def photo_subject_mask(img: Image.Image, *,
+                       edge: int = _PHOTO_MASK_EDGE
+                       ) -> np.ndarray | None:
+    """不透明实拍图主体掩膜：以边框最高频背景色簇为背景，取最大前景连通域。
+
+    与 `subject_mask` 只认真实 alpha 不同，本函数用于带真实房间背景的原图：
+    边框 k-means 只把样本数最多的簇当作背景色，避免把与服装颜色相近的木制
+    人台/道具一并当成背景；LAB 距离超过阈值的前景做开运算、最大连通域与填洞，
+    面积越界或主体触边（说明分割不可靠）时返回 None，由调用方跳过对应校验。
+    返回与输入图片同尺寸的布尔掩膜。
+    """
+    rgb = img.convert("RGB")
+    size = rgb.size
+    if max(size) > edge:
+        rgb.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+    arr = np.asarray(rgb)
+    height, width = arr.shape[:2]
+    if min(height, width) < 20:
+        return None
+    lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32)
+    border = max(2, int(min(height, width) * _PHOTO_MASK_BORDER_RATIO))
+    samples = np.concatenate([
+        lab[:border].reshape(-1, 3),
+        lab[-border:].reshape(-1, 3),
+        lab[:, :border].reshape(-1, 3),
+        lab[:, -border:].reshape(-1, 3),
+    ])
+    if len(samples) < 10:
+        return None
+    k = min(_PHOTO_MASK_KMEANS_K, len(samples))
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 1.0)
+    cv2.setRNGSeed(0)
+    _, labels, centers = cv2.kmeans(samples, k, None, criteria, 3,
+                                    cv2.KMEANS_PP_CENTERS)
+    counts = np.bincount(labels.ravel(), minlength=k)
+    background = centers[int(np.argmax(counts))]
+    distance = np.linalg.norm(lab - background[None, None, :], axis=2)
+    mask = (distance > _PHOTO_MASK_LAB_DELTA).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    count, components, stats, _ = cv2.connectedComponentsWithStats(
+        mask, connectivity=8)
+    if count <= 1:
+        return None
+    index = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    mask = components == index
+    inverse = (~mask).astype(np.uint8)
+    holes_count, hole_labels = cv2.connectedComponents(inverse, connectivity=4)
+    if holes_count > 1:
+        border_labels = set(hole_labels[0].tolist()) \
+            | set(hole_labels[-1].tolist()) \
+            | set(hole_labels[:, 0].tolist()) \
+            | set(hole_labels[:, -1].tolist())
+        holes = np.ones_like(mask, dtype=bool)
+        for label in border_labels:
+            holes &= hole_labels != label
+        mask |= holes
+    ratio = float(mask.mean())
+    if ratio < _PHOTO_MASK_MIN_RATIO or ratio > _PHOTO_MASK_MAX_RATIO:
+        return None
+    ys, xs = np.nonzero(mask)
+    if (xs.min() == 0 or ys.min() == 0 or xs.max() == width - 1
+            or ys.max() == height - 1):
+        return None
+    if mask.shape != (size[1], size[0]):
+        mask = resize_mask(mask, size)
+    return mask
 
 
 def subject_bbox(img: Image.Image, *,
@@ -130,7 +216,7 @@ def subject_bbox(img: Image.Image, *,
 
 def foreground_bbox(img: Image.Image, *,
                     bg_color: tuple[int, int, int] | None = None,
-                    tolerance: int = 18,
+                    tolerance: int = _FG_BG_TOLERANCE,
                     min_component_ratio: float = 0.002
                     ) -> tuple[int, int, int, int] | None:
     """前景外接框：有真实 alpha 用透明主体；不透明纯色背景图按背景色差值估计。"""
@@ -156,6 +242,24 @@ def foreground_bbox(img: Image.Image, *,
         return None
     ys, xs = np.nonzero(keep)
     return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
+def sharpen_alpha_edges(img: Image.Image, *, low: float = 0.22,
+                        high: float = 0.78) -> Image.Image:
+    """收紧透明主体的半透明过渡带，减少主图轮廓虚化与雾状白边。
+
+    对 alpha 做 smoothstep 对比度拉伸：完全透明/不透明保持不变，把较宽的
+    柔边压到约 1~2px 抗锯齿过渡，同时保留真实纤维边缘；无 alpha 时原样返回。
+    """
+    if not has_real_alpha(img):
+        return img
+    rgba = np.asarray(img.convert("RGBA"), dtype=np.float32)
+    alpha = rgba[:, :, 3] / 255.0
+    t = np.clip((alpha - low) / max(1e-6, high - low), 0.0, 1.0)
+    sharp = t * t * (3.0 - 2.0 * t)
+    out = rgba.copy()
+    out[:, :, 3] = np.round(sharp * 255.0)
+    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGBA")
 
 
 def plain_background_color(

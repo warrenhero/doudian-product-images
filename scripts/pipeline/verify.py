@@ -599,18 +599,21 @@ def _subject_color_result(
         if imaging.has_real_alpha(original_img):
             original_mask = imaging.subject_mask(original_img)
         else:
-            product_ratio = product_img.width / product_img.height
-            original_ratio = original_img.width / original_img.height
-            original_mask = None
-            if (abs(product_ratio - original_ratio) / original_ratio
-                    <= _COLOR_ASPECT_TOLERANCE):
-                original_mask = imaging.resize_mask(
-                    product_mask, original_img.size)
+            original_mask = imaging.photo_subject_mask(original_img)
+            if original_mask is None:
+                product_ratio = product_img.width / product_img.height
+                original_ratio = original_img.width / original_img.height
+                if (abs(product_ratio - original_ratio) / original_ratio
+                        <= _COLOR_ASPECT_TOLERANCE):
+                    original_mask = imaging.resize_mask(
+                        product_mask, original_img.size)
         if original_mask is None:
             return MetricResult("color", None, None,
                                 "主体掩膜无法对齐原图，跳过颜色校验")
-        product_color = _masked_median_color(product_img, product_mask)
-        original_color = _masked_median_color(original_img, original_mask)
+        product_color = _masked_median_color(
+            product_img, imaging.erode_mask(product_mask))
+        original_color = _masked_median_color(
+            original_img, imaging.erode_mask(original_mask))
         if product_color is None or original_color is None:
             return MetricResult("color", None, None,
                                 "主体掩膜为空，跳过颜色校验")

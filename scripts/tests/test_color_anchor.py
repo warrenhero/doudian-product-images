@@ -169,3 +169,24 @@ def test_anchor_color_clamps_shift_and_handles_missing_reference(tmp_path):
     missing = tmp_path / "missing.jpg"
     same = refine._anchor_color(product, missing, subject_only=False, tone={})
     assert np.array_equal(np.asarray(same), np.asarray(product))
+
+
+def test_anchor_color_uses_real_photo_subject_mask_not_zoomed_product_mask():
+    """原图带相似色木制道具且成品放大居中时，仍应锚定到原图真实服装颜色。"""
+    reference = Image.new("RGB", (400, 400), (215, 215, 217))
+    draw = ImageDraw.Draw(reference)
+    draw.rectangle((0, 0, 60, 400), fill=(95, 72, 58))
+    draw.rectangle((120, 80, 300, 320), fill=(86, 71, 64))
+    product = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
+    ImageDraw.Draw(product).rectangle(
+        (60, 40, 340, 360), fill=(111, 96, 88, 255))
+
+    out = refine._anchor_color(
+        product, reference, subject_only=True,
+        tone={"anchor": True, "anchor_strength": 1.0},
+    )
+
+    r, g, b, a = out.getpixel((200, 200))
+    assert a == 255
+    assert abs(r - 86) <= 4 and abs(g - 71) <= 4 and abs(b - 64) <= 4, (r, g, b)
+    assert out.getpixel((10, 10))[3] == 0

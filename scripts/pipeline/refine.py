@@ -265,13 +265,16 @@ def _anchor_color(
         prod_mask_small = imaging.resize_mask(prod_mask_full, prod_small.size)
         ref_mask = _alpha_mask(ref_small)
         if ref_mask is None:
+            ref_mask = imaging.photo_subject_mask(ref_small)
+        if ref_mask is None:
             product_ratio = product_img.width / product_img.height
             reference_ratio = ref_small.width / ref_small.height
             if abs(product_ratio - reference_ratio) / reference_ratio > 0.08:
                 return product_img
             ref_mask = imaging.resize_mask(prod_mask_small, ref_small.size)
-        ref_stats = _anchor_stats(ref_small, ref_mask)
-        prod_stats = _anchor_stats(prod_small, prod_mask_small)
+        ref_stats = _anchor_stats(ref_small, imaging.erode_mask(ref_mask))
+        prod_stats = _anchor_stats(
+            prod_small, imaging.erode_mask(prod_mask_small))
         target_mask = prod_mask_full
     else:
         ref_stats = _anchor_stats(ref_small, None)

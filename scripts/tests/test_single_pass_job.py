@@ -46,7 +46,7 @@ def _run(tmp_path, prod, **kw):
                     purposes={name: "wash_label"} if kw.pop("wash", False) else {},
                     category="top", material=kw.pop("material", "cotton"),
                     has_background={name: kw.pop("has_background", True)})
-    calls = {"gen": 0, "vision": [], "shape": [], "prompts": []}
+    calls = {"gen": 0, "vision": [], "shape": [], "prompts": [], "crop_check": []}
 
     def generate_fn(original, work_dir, prompt, tag, shape_reference=None):
         calls["gen"] += 1
@@ -58,8 +58,18 @@ def _run(tmp_path, prod, **kw):
         return output or original
 
     def vision_fn(prompt, images, work_dir):
-        kind = "crop" if "crop_1x1" in prompt else "check"
+        if "裁切质检员" in prompt:
+            kind = "crop_check"
+        elif "crop_1x1" in prompt:
+            kind = "crop"
+        else:
+            kind = "check"
         calls["vision"].append((kind, prompt))
+        if kind == "crop_check":
+            calls["crop_check"].append((prompt, Path(work_dir), list(images)))
+            n = sum(1 for k, _ in calls["vision"] if k == "crop_check")
+            return (kw["crop_check_fn"](prompt, n) if "crop_check_fn" in kw
+                    else (0, json.dumps({"ok": True, "issues": []})))
         if kind == "crop":
             n = sum(1 for k, _ in calls["vision"] if k == "crop")
             return kw["crop_fn"](n) if "crop_fn" in kw else (0, CROP)
@@ -264,7 +274,8 @@ def test_main_edge_touch_keeps_subject_touching_without_extra_blank(
 
     def output(_n, _original):
         return _wide_subject_png(tmp_path / "edge.png", size=(1000, 600),
-                                 box=(0, 60, 1000, 600))
+                                 box=(0, 60, 1000, 600),
+                                 fill=(30, 60, 200, 255))
 
     result, _calls, vdir = _run(
         tmp_path, lambda r: _image(r / "m.jpg", bg=(239, 239, 239)),
@@ -343,6 +354,59 @@ def test_detail_crop_protects_non_touching_foreground_edge():
     assert out.getpixel((600, 100)) == pytest.approx((30, 60, 200), abs=10)
 
 
+def test_detail_crop_keeps_planned_box_instead_of_cutting_interior_cuff():
+    from pipeline import crop_plan, single_pass as sp_mod
+
+    # 模拟袖口特写：衣身顶部贴左/上边（fg 左边贴边），左下袖口完整位于画面内部；
+    # 模型框已包含完整袖口但不含右上袖身最右端，扩框若内移左边会切掉袖口，应保留原框
+    img = Image.new("RGB", (1000, 667), (239, 239, 239))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((0, 0, 903, 200), fill=(30, 60, 200))
+    draw.rectangle((500, 0, 903, 400), fill=(30, 60, 200))
+    draw.rectangle((170, 400, 400, 620), fill=(220, 30, 30))
+    foreground = (0, 0, 904, 633)
+    box = crop_plan.CropBox(0.167, 0.0, 0.5085, 1.0)
+    out = sp_mod._detail_crop(img, box, (900, 1200), foreground,
+                              (239, 239, 239), (10, 10))
+    content = out.crop((0, 10, 900, 1190)).convert("RGB")
+    row = [content.getpixel((x, 900)) for x in range(0, 450)]
+    reds = [x for x, (r, g, b) in enumerate(row) if r > 180 and g < 90]
+    # 袖口红块左侧轮廓应完整进入画面（不被左边缘裁成一小条）
+    assert reds and reds[0] <= 40
+    assert reds[-1] >= 380
+
+
+def test_detail_crop_snaps_box_to_keep_interior_cuff_complete(tmp_path):
+    def make(r):
+        p = r / "d.jpg"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        img = Image.new("RGB", (1000, 667), (239, 239, 239))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((0, 0, 903, 200), fill=(30, 60, 200))
+        draw.rectangle((500, 0, 903, 400), fill=(30, 60, 200))
+        draw.rectangle((170, 400, 400, 620), fill=(220, 30, 30))
+        img.save(p)
+
+    # 计划框偏右且只切到画面内完整袖口的右端（左侧被框边切掉），
+    # 自动平移框让袖口完整进入画面，而不是保留被切开的取景
+    result, calls, vdir = _run(
+        tmp_path, make, name="d.jpg", detail=True,
+        crop_fn=lambda n: (0, '{"crop_1x1":[0.36,0.475,0.35,0.525],'
+                              '"crop_3x4":[0.36,0.05,0.4503,0.9]}'))
+    assert result.failures == []
+    for path, row_y in (("refined/细节图-1-成品图.jpg", 800),
+                        ("detail3x4/细节图-1-成品图.jpg", 950)):
+        with Image.open(vdir / path) as img:
+            content = img.convert("RGB")
+            if img.size == (900, 1200):
+                content = content.crop((0, 10, 900, 1190))
+            row = [content.getpixel((x, row_y)) for x in range(0, content.width)]
+            reds = [x for x, (r, g, b) in enumerate(row) if r > 180 and g < 90]
+            # 计划框切到画面内完整袖口时自动平移保留完整袖口，1:1 与 3:4 一致
+            assert reds and reds[0] <= 40, (path, reds[:5])
+            assert reds[-1] >= 380, (path, reds[-5:])
+
+
 def test_detail_without_background_skips_foreground_extension(tmp_path, monkeypatch):
     from pipeline import single_pass as sp_mod
 
@@ -362,7 +426,7 @@ def test_detail_without_background_skips_foreground_extension(tmp_path, monkeypa
 
 def test_main_3x4_is_cropped_directly_from_original_ratio_not_from_1x1(tmp_path):
     def make(r):
-        p = r / "m.jpg"
+        p = r / "m.png"
         p.parent.mkdir(parents=True, exist_ok=True)
         img = Image.new("RGB", (800, 600), "white")
         # 主体居中不贴边、四角纯白；左半红、右半蓝，两个裁切框都完整包含主体
@@ -371,11 +435,11 @@ def test_main_3x4_is_cropped_directly_from_original_ratio_not_from_1x1(tmp_path)
         img.save(p)
 
     result, _, vdir = _run(
-        tmp_path, make, name="m.jpg", main=True,
+        tmp_path, make, name="m.png", main=True,
         crop_fn=lambda n: (0, '{"crop_1x1":[0.375,0.233333,0.4,0.533333],'
                               '"crop_3x4":[0.25,0.15,0.39375,0.7]}'))
     with Image.open(vdir / "refined/main3x4/主图-成品图.png") as tall:
-        r, g, b, a = tall.convert("RGBA").getpixel((450, 600))
+        r, g, b, a = tall.convert("RGBA").getpixel((350, 600))
         assert r > 150 and b < 100 and a > 0
 
 
@@ -400,12 +464,12 @@ def test_upscale_runs_once_for_uncropped_and_only_on_small_crop_blocks(
          crop_fn=lambda n: (0, '{"crop_1x1":[0.1,0.1,0.7,0.7],"crop_3x4":[0.1,0.1,0.7,0.7]}'))
     assert calls == [(3000, 3000)]
     calls.clear()
-    # 800×600 原比例成品：按 aspect 校正后 1:1 裁切块 600×600、3:4 裁切块 450×600，
-    # 都小于目标尺寸，因此 uncropped + 两个裁切块各调用一次超分
+    # 800×600 原比例成品：裁切块小于目标尺寸时优先在原图内扩大取景/扩画布，
+    # 不再把小块裁切放大后再出图（只对 uncropped 调用一次超分）
     _run(tmp_path / "small", lambda r: _image(r / "m.jpg"),
          name="m.jpg", main=True,
          crop_fn=lambda n: (0, '{"crop_1x1":[0.1,0.1,0.8,0.8],"crop_3x4":[0.1,0.1,0.8,0.8]}'))
-    assert calls == [(800, 600), (600, 600), (450, 600)]
+    assert calls == [(800, 600)]
 
 
 def test_uncropped_verify_failure_still_crops_and_flags_uncropped(
@@ -441,7 +505,7 @@ def test_crop_plan_failure_records_failed_verdict(tmp_path):
 def test_detail_and_wash_paths_and_wash_skips_visual_check(tmp_path):
     res_d, calls_d, vdir_d = _run(tmp_path, lambda r: _image(r / "d.jpg", (239, 239, 239)),
                                   name="d.jpg", detail=True)
-    assert [k for k, _ in calls_d["vision"]] == ["check", "crop"]
+    assert [k for k, _ in calls_d["vision"]] == ["check", "crop", "crop_check"]
     assert res_d.failures == []
     with Image.open(vdir_d / "refined/细节图-1-成品图.jpg") as img:
         assert img.size == (1200, 1200)
@@ -477,10 +541,11 @@ def test_four_failures_record_stage_generate_without_assets(tmp_path):
                                                       "passed": False, "issues": ["纹理错误"]}]}))
     result, calls, vdir = _run(tmp_path, lambda r: _image(r / "m.jpg"),
                                name="m.jpg", main=True, check_fn=fail)
-    assert calls["gen"] == 4
+    assert calls["gen"] == single_pass.MAX_GENERATIONS
     assert result.assets == []
     f = result.failures[0]
-    assert (f["stage"], f["key"], f["attempts"]) == ("generate", "main", 4)
+    assert (f["stage"], f["key"], f["attempts"]) == (
+        "generate", "main", single_pass.MAX_GENERATIONS)
     assert "纹理错误" in f["reason"]
     data = json.loads((vdir / "failures.json").read_text(encoding="utf-8"))
     assert data == result.failures
@@ -500,8 +565,9 @@ def test_program_failure_regenerates_and_wash_tiny_image_fails_after_four(tmp_pa
     Image.new("RGB", (40, 40), "white").save(tiny)
     result, calls, _ = _run(tmp_path, lambda r: _image(r / "w.jpg", (240, 240, 240)),
                             name="w.jpg", wash=True, output=tiny)
-    assert calls["gen"] == 4 and calls["vision"] == []
-    assert result.assets == [] and result.failures[0]["attempts"] == 4
+    assert calls["gen"] == single_pass.MAX_GENERATIONS and calls["vision"] == []
+    assert result.assets == []
+    assert result.failures[0]["attempts"] == single_pass.MAX_GENERATIONS
 
 
 def test_infrastructure_vision_error_aborts_without_burning_attempts(tmp_path):
@@ -545,15 +611,15 @@ def test_generate_failure_keeps_each_attempt_reason(tmp_path):
     result, calls, _ = _run(tmp_path, lambda r: orig, name="m.jpg", main=True,
                             output=output, check_fn=check)
 
-    assert calls["gen"] == 4
+    assert calls["gen"] == single_pass.MAX_GENERATIONS
     f = result.failures[0]
     assert f["reason"] == "袖口复制"
     history = f["attempt_reasons"]
-    assert len(history) == 4
+    assert len(history) == single_pass.MAX_GENERATIONS
     assert "整体亮度" in history[0]
     assert "背景有涂抹色块" in history[1]
     assert "整体亮度" in history[2]
-    assert "袖口复制" in history[3]
+    assert all("袖口复制" in text for text in history[3:])
 
 
 def test_main_exposure_retry_feeds_back_transparency_requirement(tmp_path):
@@ -564,7 +630,7 @@ def test_main_exposure_retry_feeds_back_transparency_requirement(tmp_path):
     result, calls, _ = _run(tmp_path, lambda r: orig, name="m.jpg", main=True,
                             output=dark)
 
-    assert len(calls["prompts"]) == 4
+    assert len(calls["prompts"]) == single_pass.MAX_GENERATIONS
     assert "主图透明背景必须为真实 alpha=0 透明" in calls["prompts"][1]
     assert "不得用黑色或深色不透明底填充" in calls["prompts"][1]
     assert "主图透明背景必须为真实 alpha=0 透明" not in calls["prompts"][0]
@@ -703,3 +769,167 @@ def test_knit_detail_prompt_includes_45_degree_fold_rule(tmp_path):
     assert "斜45°" in prompt
     assert "针织/罗纹等竖向织纹" in prompt
     assert "织纹必须沿布面连续贯通" in prompt
+
+
+def test_detail_crop_check_fix_is_applied_and_rechecked(tmp_path):
+    def make(r):
+        p = r / "d.jpg"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        img = Image.new("RGB", (800, 600), (239, 239, 239))
+        ImageDraw.Draw(img).rectangle((0, 100, 199, 499), fill=(220, 30, 30))
+        ImageDraw.Draw(img).rectangle((600, 100, 799, 499), fill=(30, 60, 200))
+        img.save(p)
+
+    def crop_check(prompt, n):
+        if n == 1:
+            return 0, json.dumps({
+                "ok": False,
+                "issues": ["1:1 裁切框偏右，左侧袖口被裁切"],
+                "fix_1x1": [0.0, 0.0, 0.75, 1.0],
+            })
+        return 0, json.dumps({"ok": True, "issues": []})
+
+    result, calls, vdir = _run(tmp_path, make, name="d.jpg", detail=True,
+                               crop_check_fn=crop_check)
+    assert result.failures == []
+    assert [k for k, _ in calls["vision"]] == ["check", "crop", "crop_check",
+                                                "crop_check"]
+    with Image.open(vdir / "refined/细节图-1-成品图.jpg") as img:
+        # 修正框从原图左侧起裁，左侧红块应完整进入画面
+        assert img.getpixel((40, 600))[0] > 180 and img.getpixel((40, 600))[2] < 90
+        assert img.getpixel((1160, 600))[0] > 180
+
+
+def test_detail_crop_check_fix_box_is_not_overridden_by_foreground_expand(tmp_path):
+    def make(r):
+        p = r / "d.jpg"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        img = Image.new("RGB", (1000, 667), (239, 239, 239))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((0, 0, 903, 200), fill=(30, 60, 200))
+        draw.rectangle((500, 0, 903, 400), fill=(30, 60, 200))
+        draw.rectangle((170, 400, 400, 620), fill=(220, 30, 30))
+        img.save(p)
+
+    def crop_check(prompt, n):
+        if n == 1:
+            return 0, json.dumps({
+                "ok": False,
+                "issues": ["3:4 左下袖口被左边缘裁断，应平移裁切框完整包含袖口"],
+                "fix_3x4": [0.167, 0.0, 0.50025, 1.0],
+            })
+        return 0, json.dumps({"ok": True, "issues": []})
+
+    result, calls, vdir = _run(
+        tmp_path, make, name="d.jpg", detail=True,
+        crop_fn=lambda n: (0, '{"crop_1x1":[0.5,0.1,0.35,0.5],'
+                              '"crop_3x4":[0.5,0.1,0.35,0.5]}'),
+        crop_check_fn=crop_check)
+    assert result.failures == []
+    assert [k for k, _ in calls["vision"]].count("crop_check") == 2
+    with Image.open(vdir / "detail3x4/细节图-1-成品图.jpg") as img:
+        content = img.convert("RGB").crop((0, 10, 900, 1190))
+        row = [content.getpixel((x, 950)) for x in range(0, 450)]
+        reds = [x for x, (r, g, b) in enumerate(row) if r > 180 and g < 90]
+        # 质检给出的修正框直接取景：袖口完整进入画面，不再被前景扩框切回一小条
+        assert reds and reds[0] <= 15 and reds[-1] >= 400
+
+
+def test_detail_crop_check_feedback_replans_when_no_fix_box(tmp_path):
+    better = ('{"crop_1x1":[0.0,0.0,0.5,0.666667],'
+              '"crop_3x4":[0.0,0.0,0.5,0.666667]}')
+
+    def crop_check(prompt, n):
+        if n == 1:
+            return 0, json.dumps({"ok": False, "issues": ["3:4 裁切框切到左侧袖口"]})
+        return 0, json.dumps({"ok": True, "issues": []})
+
+    result, calls, _vdir = _run(
+        tmp_path, lambda r: _image(r / "d.jpg", bg=(239, 239, 239)),
+        name="d.jpg", detail=True, crop_fn=lambda n: (0, CROP if n == 1 else better),
+        crop_check_fn=crop_check)
+    assert result.failures == []
+    crops = [p for k, p in calls["vision"] if k == "crop"]
+    assert len(crops) == 2
+    assert "裁切质检反馈" in crops[1]
+    assert "3:4 裁切框切到左侧袖口" in crops[1]
+    assert [k for k, _ in calls["vision"]].count("crop_check") == 2
+
+
+def test_detail_crop_check_workdir_resolves_source_and_previews(tmp_path):
+    result, calls, _vdir = _run(
+        tmp_path, lambda r: _image(r / "d.jpg", bg=(239, 239, 239)),
+        name="d.jpg", detail=True)
+    assert result.failures == []
+    assert len(calls["crop_check"]) == 1
+    prompt, work_dir, images = calls["crop_check"][0]
+    # 提示词里的相对路径必须相对视觉调用工作目录可解析，质检员才能同时看到原图与候选
+    for rel in ("in/原图比例.jpg", "check/preview_1x1.jpg", "check/preview_3x4.jpg"):
+        assert rel in prompt
+        assert (work_dir / rel).is_file()
+    assert all(Path(p).is_file() for p in images)
+
+
+def test_detail_crop_check_failure_never_fails_job(tmp_path):
+    result, calls, vdir = _run(
+        tmp_path, lambda r: _image(r / "d.jpg", bg=(239, 239, 239)),
+        name="d.jpg", detail=True,
+        crop_check_fn=lambda p, n: (0, "无法解析"))
+    assert result.failures == []
+    assert [k for k, _ in calls["vision"]].count("crop_check") == 1
+    assert (vdir / "refined/细节图-1-成品图.jpg").is_file()
+
+
+def test_detail_key_band_extend_keeps_hood_width_complete():
+    from pipeline import crop_plan, single_pass as sp_mod
+
+    img = Image.new("RGB", (1000, 600), (239, 239, 239))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((250, 40, 749, 299), fill=(30, 60, 200))
+    draw.rectangle((0, 300, 999, 599), fill=(30, 60, 200))
+    foreground = (0, 40, 1000, 600)
+    box = crop_plan.CropBox(0.275, 0.0, 0.45, 1.0)
+    out = sp_mod._detail_crop(img, box, (900, 1200), foreground,
+                              (239, 239, 239), (10, 10))
+    # 顶部窄帽檐部分完整进入画面左右两侧（不被裁成缺角）
+    row = out.crop((0, 260, 900, 300)).convert("RGB")
+    xs = [x for x in range(900) if row.getpixel((x, 10))[0] < 120]
+    assert xs and xs[0] <= 40 and xs[-1] >= 860
+    top = out.convert("RGB").getpixel((10, 10))
+    assert top == pytest.approx((239, 239, 239), abs=12)
+
+
+def test_main_key_band_extend_keeps_collar_complete_on_transparent_canvas():
+    from pipeline import crop_plan, single_pass as sp_mod
+
+    img = Image.new("RGBA", (1000, 600), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((250, 40, 749, 599), fill=(30, 60, 200, 255))
+    draw.rectangle((0, 300, 999, 599), fill=(30, 60, 200, 255))
+    subject = sp_mod.imaging.subject_bbox(img)
+    assert subject == (0, 40, 1000, 600)
+    box = crop_plan.CropBox(0.275, 0.0, 0.45, 1.0)
+    out = sp_mod._subject_crop(img, box, (900, 1200), subject)
+    assert out.size == (900, 1200) and out.mode == "RGBA"
+    alpha = out.getchannel("A")
+    # 领口/帽檐所在上部左右都保留内容且完整，不被原模型框切掉两侧
+    assert alpha.getpixel((30, 260)) > 200
+    assert alpha.getpixel((870, 260)) > 200
+    assert alpha.getpixel((10, 10)) == 0
+
+
+def test_lower_focus_detail_box_does_not_trigger_key_band_extend():
+    from pipeline import crop_plan, single_pass as sp_mod
+
+    img = Image.new("RGB", (1000, 600), (239, 239, 239))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((250, 40, 749, 299), fill=(30, 60, 200))
+    draw.rectangle((0, 300, 999, 599), fill=(30, 60, 200))
+    foreground = (0, 40, 1000, 600)
+    key = crop_plan.key_band_box(img, foreground, (239, 239, 239),
+                                 crop_plan.DETAIL_KEY_BAND_RATIO)
+    assert key == (250, 40, 750, 600)
+    lower_box = crop_plan.CropBox(0.3, 0.55, 0.4, 0.45)
+    assert not sp_mod._key_requires_extend(
+        img.size, lower_box, foreground, key,
+        crop_plan.DETAIL_KEY_BAND_RATIO)

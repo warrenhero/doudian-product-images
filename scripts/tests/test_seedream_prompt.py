@@ -60,13 +60,17 @@ def test_detail_material_fold_prompt_and_background_scope():
     assert "先看参考原图" in material
     assert "人工特意做的折痕" in material
     assert "不要熨平" in material
-    assert "不要整烫、熨平或抹平" in material
+    assert "不要整烫、熨平、压平或抹平" in material
     assert "不旋转、不裁切、不扩画幅" in material
     assert "参考图已预先旋转" not in material
     background = _build("detail", "细节图", background=True)
     assert "背景与角落平整柔化" in background
     assert "人工特意做的折痕" not in background
-    assert "明显的褶皱、压痕必须熨平" in background
+    # 所有细节图都不得继承主图的“明显褶皱必须熨平”，避免主褶皱被熨平
+    assert "明显的褶皱、压痕必须熨平" not in background
+    assert "明显褶皱熨平" not in background
+    assert "不得熨平、压平或变浅消失" in background
+    assert "不要整烫、熨平、压平或抹平" in background
     assert "人工特意做的折痕" not in _build("main", "主图")
 
 
@@ -75,13 +79,17 @@ def test_detail_pure_texture_macro_folds_run_diagonally_45_degrees():
         for iron in (True, False):
             detail = _build("detail", "细节图", background=background, iron=iron)
             for text in ("所有纹理细节图主褶皱走向（最高优先级",
-                         "主褶皱/主折痕必须沿从左下角到右上角的斜45°方向走向布局",
-                         "不得从左上到右下", "不要水平或垂直平行排列",
+                         "主褶皱/主折痕必须沿从左下角到右上角的斜45°方向",
+                         "不得左上→右下、水平或垂直",
                          "允许重排主褶皱的走向", "覆盖前文保留原图折痕",
+                         "主褶皱已呈左下→右上斜45°的，保持该走向与形态原样不动",
+                         "不得熨平、压平、抹平、变浅或删除",
+                         "仅当参考图是完全平整的平铺面料微距/满幅织纹特写、"
+                         "没有任何可见主折痕/折线/波浪起伏时",
                          "针织/罗纹等竖向织纹", "织纹必须沿布面连续贯通，不得拉丝、错位、断层",
                          "不得随褶皱旋转、斜切、重绘或改向"):
                 assert text in detail, (background, iron, text)
-            assert "纹理细节图主褶皱走向可按下方专项规则调整为左下→右上45°" in detail
+            assert "有明显主褶皱时按下方规则调整为左下→右上45°" in detail
     main = _build("main", "主图")
     assert "所有纹理细节图主褶皱走向" not in main
     assert "斜45°" not in main
@@ -92,7 +100,7 @@ def test_detail_texture_rule_is_always_included_for_detail_images():
     for background in (True, False):
         for iron in (True, False):
             detail = _build("detail", "细节图", background=background, iron=iron)
-            assert "主褶皱/主折痕必须沿从左下角到右上角的斜45°方向走向布局" in detail
+            assert "主褶皱/主折痕必须沿从左下角到右上角的斜45°方向布局" in detail
             assert "不得随褶皱旋转、斜切、重绘或改向" in detail
             assert "织纹必须沿布面连续贯通" in detail
 
@@ -101,12 +109,17 @@ def test_main_hanging_garment_is_symmetrized_without_unfolding_sleeves():
     for iron in (True, False):
         main = _build("main", "主图", iron=iron)
         for text in ("挂拍或垂挂保持垂挂轮廓并做左右对称整理",
-                     "袖子向内收拢贴身", "整体扶正不歪斜",
-                     "不得改成展开平铺", "不得向外展开或抬高袖子、撑宽衣身、压短"):
+                     "保持原图外轮廓、肩宽、衣宽、袖型外扩角度与下摆位置",
+                     "原图自然外扩/宽松/喇叭袖型保持原外扩角度与宽度",
+                     "整体扶正不歪斜", "不得改成展开平铺",
+                     "不得额外撑宽或压短",
+                     "保持袖子顺直贴身下垂、窄长高宽比与完整衣长",
+                     "不得把袖子/袖口向外撑开、撑宽肩线衣身或缩短衣身"):
             assert text in main, (iron, text)
+        assert "袖子向内收拢贴身" not in main
         if iron:
-            for text in ("必须把左右调对称", "挂拍或垂挂只向内收拢对齐",
-                         "不得改成平铺、向外展开袖子、撑宽衣身或压短"):
+            for text in ("必须把左右调对称", "挂拍或垂挂只纠正歪斜不对称一侧",
+                         "保持原图垂挂轮廓、袖型原本角度"):
                 assert text in main, text
 
 
@@ -370,10 +383,10 @@ def test_main_prompt_has_no_hanger_restore_conflict_and_stays_concise():
         assert text not in main, text
     # 去除挂拍道具后的补全是「不要臆造、补画」的明确例外
     assert "除上一条去除挂拍道具后的补全外" in main
-    # 9850+ 字的长提示词会丢失中段约束：控制各分支长度（含主图轮廓比例/帽领/领口门襟逐边/无中生有与走线五金/颜色光泽约束）
-    assert len(main) <= 5100
+    # 过长的提示词会丢失中段约束：控制各分支长度（新增拉链锁头/罗纹辅料颜色材质保真后适度放宽）
+    assert len(main) <= 6000
     detail = _build("detail", "细节图")
-    assert len(detail) <= 4500
+    assert len(detail) <= 4900
     assert "展示部位、主体位置与画面占比和参考图一致" in detail
     assert len(_build("wash", "水洗标")) <= 2000
 
@@ -384,3 +397,26 @@ def test_legacy_custom_template_canvas_rule_placeholder_is_cleared():
     for kind, part in (("main", "主图"), ("detail", "细节图"), ("wash", "水洗标")):
         prompt = build_prompt(legacy, part=part, kind=kind, has_background=True, iron=True)
         assert "{{" not in prompt, kind
+
+
+def test_main_prompt_removes_pins_and_keeps_zipper_color_and_edges_sharp():
+    main = _build("main", "主图")
+    for text in ("去除临时固定物", "别针、珠针、定型针、白色小圆点",
+                 "不得误删纽扣", "水钻", "钻链",
+                 "深灰、枪黑、藏青、古铜", "不得提亮成亮银、浅银或发白",
+                 "银色不得变黑或变金", "拉链布带/挡布颜色不变",
+                 "主体轮廓清晰锐利不虚化", "不得只去背景而原样照搬歪斜版型",
+                 "保持参考图原始取景范围与主体占画面的自然比例"):
+        assert text in main, text
+    assert "去除临时固定物" not in _build("detail", "细节图")
+
+
+def test_texture_prompt_prioritizes_weave_fidelity_over_fold_rotation():
+    for background in (True, False):
+        detail = _build("detail", "细节图", background=background)
+        for text in ("织纹保真高于褶皱调整", "平铺面料微距",
+                     "完全平整", "没有任何可见主折痕/折线/波浪起伏",
+                     "只要能看到明显主折痕/隆起/波浪，就按上述规则调整走向",
+                     "优先保留织纹，仅调整主褶走向与立体形态",
+                     "不得把斜纹重绘成平纹/针织", "不得把细密织纹磨平、变模糊或变成粗纹"):
+            assert text in detail, (background, text)

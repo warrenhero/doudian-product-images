@@ -14,7 +14,10 @@ import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+import math
+
+import numpy as np
+from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageFont
 
 from pipeline.select import _iter_json_objects, _strip_fence
 
@@ -93,6 +96,7 @@ TEMPLATE = {
             {"field": "title_latin", "font": "latin", "size": 60.5, "center_y": 141.5, "color": "title"},
             {"field": "title_cn", "font": "chinese", "size": 37, "center_y": 193.5, "color": "title"},
             {"field": "model_name", "font": "chinese", "size": 33.5, "center_y": 267, "color": "pill_text",
+             "italic": True,
              "pill": {"top": 235, "width": 168, "height": 63, "fill": "pill_bg"}},
             {"field": "info_line1", "font": "chinese", "size": 24.5, "center_y": 357, "color": "body"},
             {"field": "info_line2", "font": "chinese", "size": 24.5, "center_y": 409.5, "color": "body"},
@@ -456,6 +460,75 @@ def _draw_center(draw: ImageDraw.ImageDraw, text: str, font, cx: float, top: flo
     draw.text((cx - width / 2, top), text, font=font, fill=fill)
 
 
+def _shear_mask(mask: np.ndarray, shear: float = 0.22) -> np.ndarray:
+    """把文字位图按中心为轴向右倾斜（斜体），顶部右移、底部左移。"""
+    height, width = mask.shape
+    out = np.zeros_like(mask)
+    cy = (height - 1) / 2.0
+    for y in range(height):
+        dx = int(round(shear * (cy - y)))
+        if dx > 0:
+            if dx < width:
+                out[y, dx:] = mask[y, :width - dx]
+        elif dx < 0:
+            shift = -dx
+            if shift < width:
+                out[y, :width - shift] = mask[y, shift:]
+        else:
+            out[y] = mask[y]
+    return out
+
+
+def _draw_pill_label(canvas: Image.Image, text: str,
+                     font_paths, font_size: float, element: dict,
+                     colors: dict, center_x: float, center_y: float,
+                     pill_box: tuple[float, float, float, float],
+                     fill: str, supersample: int = 4) -> None:
+    """超采样绘制椭圆徽标与斜体/常规文字，保证椭圆边缘与文字平滑无锯齿。"""
+    if not text:
+        return
+    ss = max(1, int(supersample))
+    pad = 12
+    pill_l, pill_t, pill_r, pill_b = pill_box
+    x0 = max(0, int(math.floor(pill_l - pad)))
+    y0 = max(0, int(math.floor(pill_t - pad)))
+    x1 = min(canvas.width, int(math.ceil(pill_r + pad)))
+    y1 = min(canvas.height, int(math.ceil(pill_b + pad)))
+    w, h = max(1, x1 - x0), max(1, y1 - y0)
+    tile = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(tile)
+    draw.ellipse([(pill_l - x0) * ss, (pill_t - y0) * ss,
+                  (pill_r - x0) * ss - 1, (pill_b - y0) * ss - 1],
+                 fill=ImageColor.getrgb(colors[element["pill"]["fill"]]))
+    big_font = _font(font_paths, max(1.0, round(font_size * ss, 2)), text)
+    mask = Image.new("L", (w * ss, h * ss), 0)
+    md = ImageDraw.Draw(mask)
+    box = md.textbbox((0, 0), text, font=big_font)
+    tx = (w * ss - (box[2] - box[0])) / 2.0 - box[0]
+    ty = (h * ss - (box[3] - box[1])) / 2.0 - box[1]
+    md.text((tx, ty), text, font=big_font, fill=255)
+    arr = np.asarray(mask).copy()
+    if element.get("italic"):
+        arr = _shear_mask(arr)
+        # 倾斜后按新墨迹边界重新居中，避免整字偏左/偏右
+        ys, xs = np.nonzero(arr > 0)
+        if len(xs):
+            nbox = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+            dx = int(round((w * ss - (nbox[2] - nbox[0])) / 2.0 - nbox[0]))
+            dy = int(round((h * ss - (nbox[3] - nbox[1])) / 2.0 - nbox[1]))
+            if dx or dy:
+                moved = np.zeros_like(arr)
+                sy0, sy1 = nbox[1], nbox[3]
+                sx0, sx1 = nbox[0], nbox[2]
+                dx = max(-sx0, min(dx, w * ss - sx1))
+                dy = max(-sy0, min(dy, h * ss - sy1))
+                moved[sy0 + dy:sy1 + dy, sx0 + dx:sx1 + dx] = arr[sy0:sy1, sx0:sx1]
+                arr = moved
+    tile.paste(ImageColor.getrgb(fill), mask=Image.fromarray(arr))
+    tile = tile.resize((w, h), Image.Resampling.LANCZOS)
+    canvas.paste(tile, (x0, y0), tile)
+
+
 def _render(table: SizeTable, rule: dict, width: int, height: int) -> Image.Image:
     """按内嵌模板渲染一张：支持 2-6+ 尺码行动态增减并保持整体居中。"""
     layout = TEMPLATE["layout"]
@@ -567,8 +640,12 @@ def _render(table: SizeTable, rule: dict, width: int, height: int) -> Image.Imag
         if pill:
             pill_w, pill_h = span(pill["width"]), span(pill["height"])
             left, top = cx - pill_w / 2, span(pill["top"]) + offset_y
-            draw.ellipse([round(left), round(top), round(left + pill_w) - 1,
-                          round(top + pill_h) - 1], fill=colors[pill["fill"]])
+            _draw_pill_label(
+                canvas, text, fonts.get(element["font"]),
+                element["size"] * scale, element, colors, cx, center_y,
+                (left, top, left + pill_w, top + pill_h),
+                colors[element["color"]])
+            continue
         draw_centered(text, fnt, cx, center_y, colors[element["color"]])
 
     table_w = round(span(table_layout["width"]))

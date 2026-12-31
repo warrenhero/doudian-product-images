@@ -30,8 +30,8 @@ from pipeline.select import Selection
 from pipeline.staging import main_uncropped_name
 
 MAX_REVISIONS = 3
-MAX_GENERATIONS = 4
-MAX_LOCAL_REPAIRS = 2
+MAX_GENERATIONS = 8
+MAX_LOCAL_REPAIRS = 3
 TARGET_LONG_EDGE = 4096
 MARKER = ".single_pass_v1"
 FAILURES_FILE = "failures.json"
@@ -493,25 +493,96 @@ def _detail_rgb(detail_bg: str) -> tuple[int, int, int]:
     return ImageColor.getrgb(seedream.DEFAULT_DETAIL_BG)
 
 
+def _key_requires_extend(size: tuple[int, int], box: crop_plan.CropBox,
+                         foreground: tuple[int, int, int, int],
+                         key: tuple[int, int, int, int],
+                         band_ratio: float) -> bool:
+    """模型框是否切到顶部关键部件带（领口/帽檐/袖口）。"""
+    width, height = size
+    fx0, fy0, fx1, fy1 = foreground
+    kx0, ky0, kx1, ky1 = key
+    if kx1 <= kx0:
+        return False
+    band_bottom = fy0 + max(1, round((fy1 - fy0) * float(band_ratio)))
+    left, top, right, bottom = box.pixel_box(width, height)
+    if top > band_bottom:
+        return False
+    overlap = max(0, min(right, kx1) - max(left, kx0))
+    if overlap < 0.5 * (kx1 - kx0):
+        return False
+    return not crop_plan.box_contains_subject(size, box, key)
+
+
 def _subject_crop(rgb: Image.Image, box: crop_plan.CropBox,
                   canvas: tuple[int, int],
                   subject: tuple[int, int, int, int] | None,
                   background: tuple[int, int, int] | None = None
                   ) -> Image.Image:
-    """主体完整优先的裁切：模型框未完整包含主体时先扩框，原图放不下则扩背景画布。
+    """主体完整优先的裁切：模型框未完整包含主体时先扩框，放不下时铺满裁切或扩画布。
 
-    主图与带背景的细节图共用此逻辑；扩画布时主体原本贴边的一侧保持贴边，
-    不额外补空白画布。background 为 None 时按图片自身透明/纯色背景扩展。
+    主体原本贴边的一侧允许继续裁掉（该侧本来就没有可保护留白，也不补空白）；
+    非贴边侧尽量完整保留。扩画布时空白不超过画幅 1/3，不透明背景按原图边缘
+    拟合自然明暗渐变。background 为 None 时按图片自身透明/纯色背景扩展。
     """
-    if subject is not None and not crop_plan.box_contains_subject(
-            rgb.size, box, subject):
+    target = canvas
+    ratio = canvas[0] / canvas[1]
+    if subject is None:
+        return crop_plan.crop_to(rgb, box, target)
+    width, height = rgb.size
+    sx0, sy0, sx1, sy1 = subject
+    touches = crop_plan._edge_touches(rgb.size, subject)
+    touch_l, touch_t, touch_r, touch_b = touches
+    left, top, right, bottom = box.pixel_box(width, height)
+
+    def visible_coverage(l, t, r, b) -> float:
+        iw = max(0, min(r, sx1) - max(l, sx0))
+        ih = max(0, min(b, sy1) - max(t, sy0))
+        area = max(1, (r - l) * (b - t))
+        return iw * ih / area
+
+    key = crop_plan.key_band_box(
+        rgb, subject, background, crop_plan.MAIN_KEY_BAND_RATIO)
+    if key is not None and _key_requires_extend(
+            rgb.size, box, subject, key, crop_plan.MAIN_KEY_BAND_RATIO):
+        return crop_plan.extend_for_required(
+            rgb, key, target, margin=crop_plan.KEY_REQUIRED_MARGIN,
+            background=background)
+    if not crop_plan.box_contains_subject(rgb.size, box, subject):
         fixed = crop_plan.expand_box_for_subject(
-            rgb.size, box, subject, canvas[0] / canvas[1])
-        if fixed is None:
-            return crop_plan.extend_main_canvas(
-                rgb, subject, canvas, background=background)
-        box = fixed
-    return crop_plan.crop_to(rgb, box, canvas)
+            rgb.size, box, subject, ratio)
+        if fixed is not None:
+            fl, ft, fr, fb = fixed.pixel_box(width, height)
+            if visible_coverage(fl, ft, fr, fb) >= 1.0 - crop_plan.MAX_BLANK_RATIO - 0.01:
+                return crop_plan.crop_to(rgb, fixed, target)
+        req = (
+            left if touch_l else min(left, sx0),
+            top if touch_t else min(top, sy0),
+            right if touch_r else max(right, sx1),
+            bottom if touch_b else max(bottom, sy1),
+        )
+        fitted = crop_plan.fit_box_covering_req(
+            rgb.size, req, ratio, touches)
+        if fitted is not None:
+            fl, ft, fr, fb = fitted.pixel_box(width, height)
+            if visible_coverage(fl, ft, fr, fb) >= 1.0 - crop_plan.MAX_BLANK_RATIO - 0.01:
+                return crop_plan.crop_to(rgb, fitted, target)
+        return crop_plan.extend_main_canvas(
+            rgb, subject, target, background=background)
+    if visible_coverage(left, top, right, bottom) >= 1.0 - crop_plan.MAX_BLANK_RATIO - 0.01:
+        return crop_plan.crop_to(rgb, box, target)
+    req = (
+        left if touch_l else min(left, sx0),
+        top if touch_t else min(top, sy0),
+        right if touch_r else max(right, sx1),
+        bottom if touch_b else max(bottom, sy1),
+    )
+    fitted = crop_plan.fit_box_covering_req(rgb.size, req, ratio, touches)
+    if fitted is not None:
+        fl, ft, fr, fb = fitted.pixel_box(width, height)
+        if visible_coverage(fl, ft, fr, fb) >= 1.0 - crop_plan.MAX_BLANK_RATIO - 0.01:
+            return crop_plan.crop_to(rgb, fitted, target)
+    return crop_plan.extend_main_canvas(
+        rgb, subject, target, background=background)
 
 
 def _detail_crop(rgb: Image.Image, box: crop_plan.CropBox,
@@ -519,36 +590,256 @@ def _detail_crop(rgb: Image.Image, box: crop_plan.CropBox,
                  foreground: tuple[int, int, int, int],
                  background: tuple[int, int, int],
                  padding: tuple[int, int]) -> Image.Image:
-    """细节图裁切：与主图同原则保护主体完整，但只在原图有背景留白的边补画布。
+    """细节图裁切：保护非贴边前景边界，贴边侧保持取景且不补空白。
 
     前景贴住原图边缘的边视为本来就没有空白：该侧不额外加空白画布，也允许
-    模型框按视觉焦点继续取景；未贴边的一侧若会被裁掉前景，先尝试在原图内扩框，
-    原图放不下再扩大纯色背景画布。3:4 需调整时按上下留白后的内容区尺寸计算。
+    模型框按视觉焦点继续裁切；未贴边的一侧若会被裁掉前景，先尝试在原图内
+    扩框或平移裁切（利用贴边侧可裁的余量），原图确实放不下再扩展背景画布。
+    扩展背景时保持桌面色调与明暗过渡，空白不超过对应画幅的 1/3。3:4 按上下
+    留白后的内容区尺寸计算，并把最终白边计入空白面积。
     """
     target = canvas
+    pad_top, pad_bottom = imaging.normalize_vertical_padding(padding)
     if canvas == DETAIL_3X4_CANVAS:
-        pad_top, pad_bottom = imaging.normalize_vertical_padding(padding)
         target = (canvas[0], max(1, canvas[1] - pad_top - pad_bottom))
+    ratio = target[0] / target[1]
     width, height = rgb.size
     left, top, right, bottom = box.pixel_box(width, height)
     fg_left, fg_top, fg_right, fg_bottom = foreground
     tol_x = max(2.0, width * crop_plan.MAIN_EDGE_TOUCH_TOLERANCE)
     tol_y = max(2.0, height * crop_plan.MAIN_EDGE_TOUCH_TOLERANCE)
-    # 贴边侧保持模型框边界；未贴边侧要求裁切框完整包含前景边界
+    touch_l = fg_left <= tol_x
+    touch_t = fg_top <= tol_y
+    touch_r = fg_right >= width - tol_x
+    touch_b = fg_bottom >= height - tol_y
+    key = crop_plan.key_band_box(
+        rgb, foreground, background, crop_plan.DETAIL_KEY_BAND_RATIO)
+    if key is not None and _key_requires_extend(
+            rgb.size, box, foreground, key, crop_plan.DETAIL_KEY_BAND_RATIO):
+        return crop_plan.extend_for_required(
+            rgb, key, target, margin=crop_plan.KEY_REQUIRED_MARGIN,
+            background=background)
+    cuff = crop_plan.cuff_band_box(
+        rgb, foreground, background, crop_plan.DETAIL_CUFF_BAND_RATIO)
+    if cuff is not None:
+        box = crop_plan.snap_box_to_key(rgb.size, box, cuff)
+        left, top, right, bottom = box.pixel_box(width, height)
+
+    def _fill_ratio(cur: crop_plan.CropBox) -> crop_plan.CropBox:
+        # 保持袖口关键带完整的前提下按目标比例外扩取景，避免拉伸与丢失周边内容
+        if cuff is None:
+            return cur
+        return crop_plan.fit_box_to_ratio_keeping_key(
+            rgb.size, cur, cuff, ratio)
+
     req = (
-        left if fg_left <= tol_x else min(left, fg_left),
-        top if fg_top <= tol_y else min(top, fg_top),
-        right if fg_right >= width - tol_x else max(right, fg_right),
-        bottom if fg_bottom >= height - tol_y else max(bottom, fg_bottom),
+        left if touch_l else min(left, fg_left),
+        top if touch_t else min(top, fg_top),
+        right if touch_r else max(right, fg_right),
+        bottom if touch_b else max(bottom, fg_bottom),
     )
     if req == (left, top, right, bottom):
-        return crop_plan.crop_to(rgb, box, target)
+        return crop_plan.crop_to(rgb, _fill_ratio(box), target)
+    planned_px = (left, top, right, bottom)
+    mask = crop_plan._foreground_mask(rgb, background)
+
+    def cuts_interior(cand: crop_plan.CropBox) -> bool:
+        if crop_plan.inward_cut_hits_interior(
+                mask, rgb.size, planned_px, cand.pixel_box(width, height),
+                tol_x, tol_y):
+            return True
+        if cuff is None:
+            return False
+        cl, ct, cr, cb = cand.pixel_box(width, height)
+        kx0, ky0, kx1, ky1 = cuff
+        contains = (cl <= kx0 + 0.5 and cr >= kx1 - 0.5
+                    and ct <= ky0 + 0.5 and cb >= ky1 - 0.5)
+        disjoint = (cr <= kx0 + 0.5 or cl >= kx1 - 0.5
+                    or cb <= ky0 + 0.5 or ct >= ky1 - 0.5)
+        return not contains and not disjoint
+
     fixed = crop_plan.expand_box_for_subject(
-        rgb.size, box, req, target[0] / target[1])
-    if fixed is not None:
+        rgb.size, box, req, ratio)
+    if fixed is not None and not cuts_interior(fixed):
         return crop_plan.crop_to(rgb, fixed, target)
+    fitted = crop_plan.fit_box_covering_req(
+        rgb.size, req, ratio, (touch_l, touch_t, touch_r, touch_b))
+    if fitted is not None and not cuts_interior(fitted):
+        return crop_plan.crop_to(rgb, fitted, target)
+    if fixed is not None or fitted is not None:
+        # 扩框需要把贴边一侧向内收并切到画面内完整前景（如完整袖口）时，
+        # 保留计划框取景，交由裁切质检复核修正
+        return crop_plan.crop_to(rgb, _fill_ratio(box), target)
+    if canvas == DETAIL_3X4_CANVAS:
+        pad_total = pad_top + pad_bottom
+        max_blank = (canvas[1] * crop_plan.MAX_BLANK_RATIO - pad_total) / max(1, target[1])
+        max_blank = max(0.0, max_blank)
+    else:
+        max_blank = crop_plan.MAX_BLANK_RATIO
     return crop_plan.extend_main_canvas(
-        rgb, foreground, target, background=background)
+        rgb, foreground, target, background=background, max_blank=max_blank)
+
+
+def _render_detail_crops(crop_source: Image.Image,
+                         boxes: dict[str, crop_plan.CropBox],
+                         detail_subject: tuple[int, int, int, int] | None,
+                         detail_rgb: tuple[int, int, int],
+                         detail_padding: tuple[int, int],
+                         trusted=()
+                         ) -> tuple[Image.Image, Image.Image]:
+    """按裁切框渲染细节图 1:1 与 3:4 成品（不含最终保存）。
+
+    trusted 为裁切质检/反馈重规划明确给出的修正框：直接按框取景，不再经
+    _detail_crop 的前景保护扩框改写，避免修正框被扩框逻辑再次裁到关键部位。
+    """
+    cuff = (crop_plan.cuff_band_box(
+        crop_source, detail_subject, detail_rgb, crop_plan.DETAIL_CUFF_BAND_RATIO)
+        if detail_subject is not None else None)
+
+    def plain(key: str, canvas: tuple[int, int], pad: bool) -> Image.Image:
+        box = boxes[key]
+        if cuff is not None:
+            box = crop_plan.snap_box_to_key(crop_source.size, box, cuff)
+            target = canvas
+            if canvas == DETAIL_3X4_CANVAS:
+                pt, pb = imaging.normalize_vertical_padding(detail_padding)
+                target = (canvas[0], max(1, canvas[1] - pt - pb))
+            box = crop_plan.fit_box_to_ratio_keeping_key(
+                crop_source.size, box, cuff, target[0] / target[1])
+        img = crop_plan.crop_to(crop_source, box, canvas)
+        return imaging.pad_detail_image(img, detail_padding) if pad else img
+
+    if detail_subject is None or crop_plan.CROP_1X1 in trusted:
+        img1 = plain(crop_plan.CROP_1X1, DETAIL_CANVAS, False)
+    else:
+        img1 = _detail_crop(
+            crop_source, boxes[crop_plan.CROP_1X1], DETAIL_CANVAS,
+            detail_subject, detail_rgb, detail_padding)
+    if detail_subject is None or crop_plan.CROP_3X4 in trusted:
+        img2 = plain(crop_plan.CROP_3X4, DETAIL_3X4_CANVAS, True)
+    else:
+        img2 = _detail_crop(
+            crop_source, boxes[crop_plan.CROP_3X4], DETAIL_3X4_CANVAS,
+            detail_subject, detail_rgb, detail_padding)
+        img2 = imaging.detail_canvas(img2, DETAIL_3X4_CANVAS, detail_padding)
+    return img1, img2
+
+
+def _same_crop_box(a: crop_plan.CropBox, b: crop_plan.CropBox,
+                   tol: float = 0.005) -> bool:
+    return (abs(a.x - b.x) <= tol and abs(a.y - b.y) <= tol
+            and abs(a.w - b.w) <= tol and abs(a.h - b.h) <= tol)
+
+
+def _check_detail_crops(crop_source: Image.Image,
+                        boxes: dict[str, crop_plan.CropBox],
+                        detail_subject: tuple[int, int, int, int] | None,
+                        detail_rgb: tuple[int, int, int],
+                        detail_padding: tuple[int, int],
+                        crop_dir: Path, preview_rel: str,
+                        crop_prompt: str,
+                        vision_fn: VisionFn, root: Path,
+                        brand_boxes=()
+                        ) -> tuple[dict[str, crop_plan.CropBox], set[str]]:
+    """裁切质检回环：视觉复核裁切成品，发现切到关键部位/过度放大时修正裁切框。
+
+    仅细节图启用；解析失败、调用失败或无法给出修正时保留当前有效框，绝不因此失败。
+    最多两轮：首轮可按质检返回的修正框直接更新或把问题反馈给裁切规划重试，
+    第二轮复核仍不合格时保留现有框。返回 (最终裁切框, 需按框直接取景的修正键)。
+    """
+    try:
+        template = prompt_store.read(root, "crop_check.md")
+    except OSError:
+        return boxes, set()
+    check_dir = crop_dir / "check"
+    current = dict(boxes)
+    trusted: set[str] = set()
+    aspect = crop_source.width / crop_source.height
+    source_size = crop_source.size
+
+    def avoid(planned: dict[str, crop_plan.CropBox]) -> dict[str, crop_plan.CropBox]:
+        if not brand_boxes:
+            return planned
+        return {
+            crop_plan.CROP_1X1: _avoid_brand_crop(
+                source_size, planned[crop_plan.CROP_1X1], brand_boxes,
+                crop_plan.RATIO_1X1),
+            crop_plan.CROP_3X4: _avoid_brand_crop(
+                source_size, planned[crop_plan.CROP_3X4], brand_boxes,
+                crop_plan.RATIO_3X4),
+        }
+
+    for attempt in range(2):
+        img1, img2 = _render_detail_crops(
+            crop_source, current, detail_subject, detail_rgb, detail_padding,
+            trusted=trusted)
+        p1 = check_dir / "preview_1x1.jpg"
+        p2 = check_dir / "preview_3x4.jpg"
+        _save_jpeg(img1, p1, quality=88)
+        _save_jpeg(img2, p2, quality=88)
+        # 视觉调用的工作目录用 crop_dir：提示词里的源图路径 preview_rel 相对它解析，
+        # 预览图放在其 check/ 子目录下，确保质检时能同时看到原图与候选成品
+        prompt = (template.replace("{{kind}}", "细节图")
+                  .replace("{{source}}", preview_rel)
+                  .replace("{{preview_1x1}}", "check/preview_1x1.jpg")
+                  .replace("{{preview_3x4}}", "check/preview_3x4.jpg"))
+        images = [str(crop_dir / preview_rel), str(p1), str(p2)]
+        try:
+            output = _vision_call(vision_fn, prompt, images, crop_dir)
+            ok, issues, fixes = crop_plan.parse_crop_check(output, aspect=aspect)
+        except (DailyLimitReached, DoubaoOccupied):
+            raise
+        except RuntimeError as exc:
+            if "额度用尽" in str(exc):
+                raise
+            return current, trusted
+        except (crop_plan.CropPlanError, ValueError, OSError):
+            return current, trusted
+        if ok:
+            return current, trusted
+        updated = dict(current)
+        changed = False
+        fixed_keys = set()
+        for key, fixed in fixes.items():
+            if key in updated:
+                fixed_keys.add(key)
+                if not _same_crop_box(updated[key], fixed):
+                    updated[key] = fixed
+                    changed = True
+        if changed:
+            updated = avoid(updated)
+            if all(_same_crop_box(current[key], updated[key]) for key in current):
+                return current, trusted
+            current = updated
+            trusted |= fixed_keys
+            continue
+        if attempt == 1 or not issues:
+            return current, trusted
+        feedback = (crop_prompt + "\n\n## 裁切质检反馈（必须修正）\n"
+                    + "\n".join(f"- {text}" for text in issues[:6]))
+        try:
+            replanned_raw = _vision_call(
+                vision_fn, feedback, [str(crop_dir / preview_rel)], crop_dir)
+            replanned = crop_plan.parse_plan(
+                replanned_raw, need_3x4=True, aspect=aspect,
+                align_3x4=True, min_area=crop_plan.MIN_AREA)
+        except (DailyLimitReached, DoubaoOccupied):
+            raise
+        except RuntimeError as exc:
+            if "额度用尽" in str(exc):
+                raise
+            return current, trusted
+        except (crop_plan.CropPlanError, ValueError, OSError):
+            return current, trusted
+        replanned = avoid({key: replanned[key]
+                           for key in current if key in replanned})
+        if (len(replanned) != len(current)
+                or all(_same_crop_box(current[key], replanned[key])
+                       for key in current)):
+            return current, trusted
+        current = replanned
+        trusted |= set(replanned)
+    return current, trusted
 
 
 def _avoid_brand_crop(size: tuple[int, int], box: crop_plan.CropBox,
@@ -659,7 +950,9 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
             boxes = crop_plan.parse_plan(
                 output, need_3x4=(job.kind != "wash"),
                 aspect=crop_source.width / crop_source.height,
-                align_3x4=(job.kind == "detail"))
+                align_3x4=(job.kind == "detail"),
+                min_area=(crop_plan.BRAND_AVOID_MIN_AREA
+                          if job.brand_boxes else crop_plan.MIN_AREA))
             break
         except crop_plan.CropPlanError as exc:
             crop_error = exc
@@ -685,6 +978,7 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
                 rgb, boxes[crop_plan.CROP_1X1], MAIN_CANVAS, subject)
             if img1.mode != "RGBA":
                 img1 = img1.convert("RGBA")
+            img1 = imaging.sharpen_alpha_edges(img1)
             img1.save(target, "PNG", dpi=(300, 300))
             written.append(target)
             _require_format(target, MAIN_CANVAS, (".png",), alpha=True)
@@ -695,6 +989,7 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
                 rgb, boxes[crop_plan.CROP_3X4], MAIN_3X4_CANVAS, subject)
             if img2.mode != "RGBA":
                 img2 = img2.convert("RGBA")
+            img2 = imaging.sharpen_alpha_edges(img2)
             img2.save(tall_target, "PNG", dpi=(300, 300))
             written.append(tall_target)
             _require_format(tall_target, MAIN_3X4_CANVAS, (".png",), alpha=True)
@@ -712,31 +1007,43 @@ def _run_job(job: _Job, *, vdir: Path, work_dir: Path, selection: Selection,
                 }
             detail_subject = None
             detail_rgb = _detail_rgb(detail_bg)
+            if not job.brand_boxes:
+                # 没有品牌硬避让时围绕模型框中心取原图内比例精确的最大裁切框，
+                # 尽量多保留原图内容、避免把局部过度放大
+                boxes = {
+                    crop_plan.CROP_1X1: crop_plan.maximize_box(
+                        boxes[crop_plan.CROP_1X1], crop_source.size,
+                        crop_plan.RATIO_1X1),
+                    crop_plan.CROP_3X4: crop_plan.maximize_box(
+                        boxes[crop_plan.CROP_3X4], crop_source.size,
+                        crop_plan.RATIO_3X4),
+                }
             if job.has_background and not job.brand_boxes:
                 detail_subject = imaging.foreground_bbox(
                     crop_source, bg_color=detail_rgb)
+            trusted: set[str] = set()
+            if job.has_background:
+                boxes, trusted = _check_detail_crops(
+                    crop_source, boxes, detail_subject, detail_rgb,
+                    detail_padding, crop_dir, preview_rel, crop_prompt,
+                    vision_fn, root, brand_boxes=job.brand_boxes)
+                if job.brand_boxes:
+                    boxes = {
+                        crop_plan.CROP_1X1: _avoid_brand_crop(
+                            crop_source.size, boxes[crop_plan.CROP_1X1],
+                            job.brand_boxes, crop_plan.RATIO_1X1),
+                        crop_plan.CROP_3X4: _avoid_brand_crop(
+                            crop_source.size, boxes[crop_plan.CROP_3X4],
+                            job.brand_boxes, crop_plan.RATIO_3X4),
+                    }
+            img1, img2 = _render_detail_crops(
+                crop_source, boxes, detail_subject, detail_rgb, detail_padding,
+                trusted=trusted)
             target = vdir / REFINED_DIR / f"{job.stem}.jpg"
-            if detail_subject is None:
-                img1 = crop_plan.crop_to(
-                    crop_source, boxes[crop_plan.CROP_1X1], DETAIL_CANVAS)
-            else:
-                img1 = _detail_crop(
-                    crop_source, boxes[crop_plan.CROP_1X1], DETAIL_CANVAS,
-                    detail_subject, detail_rgb, detail_padding)
             _save_jpeg(img1, target)
             written.append(target)
             _require_format(target, DETAIL_CANVAS, (".jpg",))
             tall_target = vdir / DETAIL_3X4_DIR / f"{job.stem}.jpg"
-            if detail_subject is None:
-                img2 = crop_plan.crop_to(
-                    crop_source, boxes[crop_plan.CROP_3X4], DETAIL_3X4_CANVAS)
-                img2 = imaging.pad_detail_image(img2, detail_padding)
-            else:
-                img2 = _detail_crop(
-                    crop_source, boxes[crop_plan.CROP_3X4], DETAIL_3X4_CANVAS,
-                    detail_subject, detail_rgb, detail_padding)
-                img2 = imaging.detail_canvas(
-                    img2, DETAIL_3X4_CANVAS, detail_padding)
             _save_jpeg(img2, tall_target)
             written.append(tall_target)
             _require_format(tall_target, DETAIL_3X4_CANVAS, (".jpg",))

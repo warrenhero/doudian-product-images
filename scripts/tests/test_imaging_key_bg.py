@@ -82,3 +82,29 @@ def test_foreground_bbox_uses_real_alpha_subject():
     rgba = Image.new("RGBA", (400, 300), (0, 0, 0, 0))
     ImageDraw.Draw(rgba).rectangle((100, 60, 300, 240), fill=(30, 40, 220, 255))
     assert imaging.foreground_bbox(rgba) == imaging.subject_bbox(rgba)
+
+
+def test_sharpen_alpha_edges_reduces_soft_halo_and_keeps_antialias():
+    rgba = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+    ImageDraw.Draw(rgba).ellipse((40, 40, 160, 160), fill=(30, 60, 200, 255))
+    from PIL import ImageFilter
+    a = rgba.getchannel("A").filter(ImageFilter.GaussianBlur(3))
+    rgba.putalpha(a)
+    before = np.asarray(rgba)[:, :, 3]
+    out = imaging.sharpen_alpha_edges(rgba)
+    after = np.asarray(out)[:, :, 3]
+    mid_before = int(((before > 8) & (before < 247)).sum())
+    mid_after = int(((after > 8) & (after < 247)).sum())
+    assert mid_after < mid_before * 0.6
+    assert mid_after > 20  # 仍保留 1~2px 抗锯齿过渡，不是硬锯齿
+    assert imaging.sharpen_alpha_edges(_scene((255, 255, 255))).mode == "RGB"
+
+
+def test_foreground_bbox_ignores_soft_table_shadow_within_tolerance():
+    img = _scene((239, 239, 239), bg=None) if False else Image.new("RGB", (400, 300), (239, 239, 239))
+    d = ImageDraw.Draw(img)
+    d.rectangle((0, 60, 399, 259), fill=(30, 60, 200))  # 衣物
+    d.rectangle((0, 260, 399, 290), fill=(205, 205, 205))  # 浅阴影，差 34
+    bbox = imaging.foreground_bbox(img, bg_color=(239, 239, 239))
+    assert bbox is not None
+    assert bbox[3] <= 261

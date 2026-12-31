@@ -22,9 +22,6 @@ from PIL import Image
 from pipeline import imaging
 
 _EDGE = 384
-_BORDER_RATIO = 0.04
-_LAB_DELTA = 20.0
-_KMEANS_K = 5
 _MIN_FG_RATIO = 0.04
 _MAX_FG_RATIO = 0.85
 _ASPECT_TOL = 0.12
@@ -89,34 +86,6 @@ def _fill_holes(mask: np.ndarray) -> np.ndarray:
     return mask | holes
 
 
-def _border_mask(rgb: np.ndarray) -> np.ndarray | None:
-    """用四周背景色聚类提取不透明原图的前景主体掩膜。"""
-    height, width = rgb.shape[:2]
-    if min(height, width) < 20:
-        return None
-    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    border = max(2, int(min(height, width) * _BORDER_RATIO))
-    samples = np.concatenate([
-        lab[:border].reshape(-1, 3),
-        lab[-border:].reshape(-1, 3),
-        lab[:, :border].reshape(-1, 3),
-        lab[:, -border:].reshape(-1, 3),
-    ])
-    if len(samples) < 10:
-        return None
-    k = min(_KMEANS_K, len(samples))
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 1.0)
-    cv2.setRNGSeed(0)
-    _, _, centers = cv2.kmeans(samples, k, None, criteria, 3,
-                               cv2.KMEANS_PP_CENTERS)
-    distance = np.min(
-        np.linalg.norm(lab[:, :, None, :] - centers[None, None, :, :], axis=3),
-        axis=2)
-    mask = (distance > _LAB_DELTA).astype(np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    return mask.astype(bool)
-
-
 def _mask_from_image(path: Path) -> np.ndarray | None:
     with imaging.open_upright(Path(path)) as img:
         img = img.copy()
@@ -132,7 +101,7 @@ def _mask_from_image(path: Path) -> np.ndarray | None:
         if keyed is not None:
             mask = np.asarray(keyed.getchannel("A")) > 0
         else:
-            mask = _border_mask(np.asarray(rgb))
+            mask = imaging.photo_subject_mask(rgb)
     if mask is None:
         return None
     mask = _largest_component(_fill_holes(mask))

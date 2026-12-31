@@ -164,3 +164,29 @@ def test_size_cache_signature_includes_embedded_template(tmp_path):
     finally:
         table["width"] = 872
     assert before != after
+
+
+def test_model_name_is_italic_and_pill_edge_is_antialiased(tmp_path):
+    layout = size_chart.TEMPLATE["layout"]
+    model = next(e for e in layout["elements"] if e["field"] == "model_name")
+    assert model.get("italic") is True
+    img = size_chart._render(_table(("S", "M", "L")), RULE, 1000, 1000)
+    arr = np.asarray(img)
+    # 定位上半部黑色椭圆徽标（表头在下方），检查其边界存在平滑灰度过渡
+    dark = (arr[:500, :, :].max(axis=2) < 40)
+    ys, xs = np.where(dark)
+    assert len(xs) > 1000
+    # 椭圆顶部弧线附近扫描：存在抗锯齿中间灰度而非纯黑/纯白二值台阶
+    top = ys.min()
+    region = arr[max(0, top - 2):top + 6, 420:580]
+    gray = ((region.min(axis=2) > 30) & (region.max(axis=2) < 225))
+    assert int(gray.sum()) >= 12
+
+
+def test_shear_mask_leans_top_to_the_right():
+    mask = np.zeros((100, 60), dtype=np.uint8)
+    mask[20:80, 25:35] = 255
+    out = size_chart._shear_mask(mask, 0.22)
+    top_x = np.where(out[20:35].max(axis=0) > 0)[0].mean()
+    bottom_x = np.where(out[65:80].max(axis=0) > 0)[0].mean()
+    assert top_x > bottom_x + 5

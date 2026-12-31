@@ -118,3 +118,33 @@ def test_verify_original_paths_block_color_shift(tmp_path):
     # 无背景材质特写：整图口径同样拦截色偏
     detail = verify.verify_detail_original(prod, orig, {}, whole_image=True)
     assert detail.passed is False and "color" in detail.failed
+
+
+def _room_reference(size=(400, 400)):
+    original = Image.new("RGB", size, (215, 215, 217))
+    draw = ImageDraw.Draw(original)
+    width, height = size
+    draw.rectangle((0, 0, int(width * 0.15), height), fill=(95, 72, 58))
+    draw.rectangle((int(width * 0.3), int(height * 0.2),
+                    int(width * 0.75), int(height * 0.8)),
+                   fill=(86, 71, 64))
+    return original
+
+
+def test_subject_color_uses_original_subject_mask_for_zoomed_product():
+    original = _room_reference()
+    product = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
+    ImageDraw.Draw(product).rectangle(
+        (60, 40, 340, 360), fill=(86, 71, 64, 255))
+    result = verify._subject_color_result(product, original, {})
+    assert result.passed is True, result.detail
+    assert result.value < 1.0
+
+
+def test_subject_color_still_fails_when_zoomed_product_has_color_cast():
+    original = _room_reference()
+    product = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
+    ImageDraw.Draw(product).rectangle(
+        (60, 40, 340, 360), fill=(130, 100, 70, 255))
+    result = verify._subject_color_result(product, original, {})
+    assert result.passed is False and result.value > 4.0

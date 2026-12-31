@@ -323,26 +323,32 @@ def build_deps(cfg: Config, rules_root: Path | None = None,
             raise RuntimeError("品牌扫描结果无法解析，请稍后重试或检查提示词模板")
 
         # 阶段二：原图全分辨率裁出候选区域放大并编号拼图，逐格对照商标参考图
-        zoom_images: list[tuple[str, str, int]] = []
+        zoom_images: list[tuple] = []
         zoom_boxes: dict[str, tuple] = {}
         for index, (name, _rel) in enumerate(images, start=1):
             boxes = scan.get(name, ())
             if not boxes:
                 continue
-            rel = f"in/zoom-{index:02d}.jpg"
             try:
-                used = brands.make_zoom_sheet(sources[name], boxes, work / rel)
+                pages = brands.make_zoom_sheets(
+                    sources[name], boxes, work / "in", f"zoom-{index:02d}")
             except (OSError, ValueError):
                 continue
-            zoom_boxes[name] = used
-            zoom_images.append((name, rel, len(used)))
+            if not pages:
+                continue
+            combined: list = []
+            for path, used, start in pages:
+                rel = f"in/{path.name}"
+                zoom_images.append((name, rel, len(used), start))
+                combined.extend(used)
+            zoom_boxes[name] = tuple(combined)
 
         hits: dict[str, brands.BrandHit] = {}
         if zoom_images:
             check_base = brands.build_prompt(
                 prompt_store.read(prompts_root, "brand_check.md"),
                 library, zoom_images, refs)
-            expected_zoom = [name for name, _, _ in zoom_images]
+            expected_zoom = list(dict.fromkeys(name for name, *_ in zoom_images))
             feedback = ""
             matched: dict[str, tuple] | None = None
             for attempt in range(1, 3):

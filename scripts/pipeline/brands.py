@@ -41,6 +41,10 @@ ZOOM_TILE = 360
 ZOOM_LABEL_HEIGHT = 40
 ZOOM_COLUMNS = 4
 ZOOM_EDGE_PAD = 0.4
+# 阶段二精识别：大瓦片分页，确保小纽扣上的花体字母/纹章浮雕清晰可辨
+ZOOM_DETAIL_TILE = 640
+ZOOM_DETAIL_COLUMNS = 2
+ZOOM_DETAIL_PAGE_SIZE = 4
 MARK_MAX_EDGE = 1600
 
 
@@ -706,9 +710,10 @@ def parse_candidate_results(raw: str, expected_files: list[str],
 def build_prompt(template: str, library: list[Brand],
                  images: list[tuple[str, str] | tuple[str, str, int]],
                  refs: dict[str, str | list[str]] | None = None) -> str:
-    """填充品牌识别提示词；images 为 (原图文件名, 检查图相对路径[, 候选数量])。
+    """填充品牌识别提示词；images 为 (原图文件名, 检查图相对路径[, 候选数量[, 起始编号]])。
 
-    两元素时输出检查图行（阶段一/旧模板）；三元素时输出候选放大图行（阶段二）。
+    两元素时输出检查图行（阶段一/旧模板）；三元素/四元素时输出候选放大图行（阶段二），
+    四元素用于同一原图的大瓦片分页拼图，起始编号为白条上的全局编号。
     refs 中每个品牌可以是单张参考图路径，或多张商标参考图路径列表。
     """
     refs = refs or {}
@@ -726,7 +731,13 @@ def build_prompt(template: str, library: list[Brand],
     image_lines = []
     for item in images:
         name, rel = item[0], item[1]
-        if len(item) >= 3:
+        if len(item) >= 4:
+            start = int(item[3])
+            end = start + max(1, int(item[2])) - 1
+            image_lines.append(
+                f"- 原图文件名：{name}｜候选放大图：{rel}｜候选数量：{int(item[2])}"
+                f"（本页白条编号 #{start}-#{end}，与同一原图的其他分页合并为一条结果）")
+        elif len(item) >= 3:
             image_lines.append(
                 f"- 原图文件名：{name}｜候选放大图：{rel}｜候选数量：{int(item[2])}")
         else:
@@ -774,12 +785,14 @@ def make_zoom_sheet(source: Path, boxes,
                     dest: Path, *,
                     limit: int = MAX_SCAN_CANDIDATES,
                     pad: float = ZOOM_EDGE_PAD,
-                    tile: int = ZOOM_TILE
+                    tile: int = ZOOM_TILE,
+                    columns: int = ZOOM_COLUMNS,
+                    start_index: int = 1
                     ) -> tuple[tuple[float, float, float, float], ...]:
     """从原图全分辨率裁出每个候选框周围区域放大并编号拼图，返回实际使用的候选框。
 
-    每个候选裁成方形缩放到 tile，上方白条标注编号 #1..#N；无候选时把整图作为
-    单格候选（放大两倍格宽）兜底，保证阶段二仍能复核整图。
+    每个候选裁成方形缩放到 tile，上方白条标注编号 #start_index..#N；无候选时
+    把整图作为单格候选（放大两倍格宽）兜底，保证阶段二仍能复核整图。
     """
     from pipeline import imaging
 
@@ -793,7 +806,7 @@ def make_zoom_sheet(source: Path, boxes,
         rgb = img.convert("RGB")
         size = rgb.size
         count = len(chosen)
-        cols = min(ZOOM_COLUMNS, count)
+        cols = max(1, min(int(columns), count))
         rows = (count + cols - 1) // cols
         tile_size = tile * 2 if fallback else tile
         label_h = ZOOM_LABEL_HEIGHT
@@ -801,12 +814,13 @@ def make_zoom_sheet(source: Path, boxes,
                           (236, 236, 236))
         draw = ImageDraw.Draw(sheet)
         font = _load_font(28)
-        for index, box in enumerate(chosen, start=1):
+        for offset, box in enumerate(chosen):
+            index = start_index + offset
             l, t, r, b = _zoom_crop_rect(size, box, 0.0 if fallback else pad)
             crop = rgb.crop((l, t, r, b))
             if crop.size != (tile_size, tile_size):
                 crop = crop.resize((tile_size, tile_size), Image.Resampling.LANCZOS)
-            row, col = divmod(index - 1, cols)
+            row, col = divmod(offset, cols)
             x0 = col * tile_size
             y0 = row * (tile_size + label_h)
             draw.rectangle((x0, y0, x0 + tile_size - 1, y0 + label_h - 1),
@@ -815,6 +829,38 @@ def make_zoom_sheet(source: Path, boxes,
             sheet.paste(crop, (x0, y0 + label_h))
     sheet.save(dest, "JPEG", quality=92)
     return chosen
+
+
+def make_zoom_sheets(source: Path, boxes, dest_dir: Path, prefix: str, *,
+                     limit: int = MAX_SCAN_CANDIDATES,
+                     pad: float = ZOOM_EDGE_PAD,
+                     tile: int = ZOOM_DETAIL_TILE,
+                     columns: int = ZOOM_DETAIL_COLUMNS,
+                     page_size: int = ZOOM_DETAIL_PAGE_SIZE
+                     ) -> list[tuple[Path, tuple[tuple[float, float, float, float], ...], int]]:
+    """把候选分成大瓦片分页拼图，返回 [(页文件, 本页候选框, 本页起始全局编号)]。
+
+    全局编号跨页连续，保证阶段二返回的 tiles 能直接映射回原图候选框。
+    """
+    chosen = tuple(list(boxes or ())[:limit])
+    if not chosen:
+        dest = Path(dest_dir) / f"{prefix}.jpg"
+        used = make_zoom_sheet(source, (), dest, limit=1, pad=pad,
+                               tile=tile, columns=1, start_index=1)
+        return [(dest, used, 1)]
+    pages: list[tuple[Path, tuple[tuple[float, float, float, float], ...], int]] = []
+    dest_dir = Path(dest_dir)
+    page_size = max(1, int(page_size))
+    for page_index, offset in enumerate(range(0, len(chosen), page_size), start=1):
+        page_boxes = chosen[offset:offset + page_size]
+        name = f"{prefix}.jpg" if page_index == 1 else f"{prefix}-p{page_index}.jpg"
+        dest = dest_dir / name
+        start = offset + 1
+        used = make_zoom_sheet(source, page_boxes, dest, limit=page_size,
+                               pad=pad, tile=tile, columns=columns,
+                               start_index=start)
+        pages.append((dest, used, start))
+    return pages
 
 
 def plan_crops(size: tuple[int, int], boxes
@@ -1030,14 +1076,27 @@ def avoid_crop_box(size: tuple[int, int],
     if widths[-1] != floor_w and floor_w < widths[-1]:
         widths.append(floor_w)
 
+    focus_pick = None
     for w in widths:
         w, h = _ratio_dims(w, ratio)
         if w > W or h > H:
             continue
         found = _search_rect(W, H, w, h, forbidden, pref)
-        if found is not None:
-            _, left, top = found
+        if found is None:
+            continue
+        score, left, top = found
+        if preferred_box is None:
             return (left, top, left + w, top + h)
+        # 有原取景框时兼顾焦点：轻微平移优先；若需大幅平移到另一处（如口袋），
+        # 不如围绕原焦点收紧取景，避免为了躲商标丢掉拉链等视觉焦点。
+        shift = math.sqrt(score) / max(1.0, float(base_w))
+        shrink = 1.0 - w / max(1.0, float(base_w))
+        cost = shift * 1.5 + shrink
+        if focus_pick is None or cost < focus_pick[0]:
+            focus_pick = (cost, left, top, w, h)
+    if focus_pick is not None:
+        _, left, top, w, h = focus_pick
+        return (left, top, left + w, top + h)
 
     # 极端情况（标志框几乎铺满整图）：选重叠面积最小的窗口兜底
     fallback_w = max(1, min(max_w, max(floor_w, max_w // 2)))

@@ -213,3 +213,17 @@ def test_local_repair_rejects_misaligned_miniature_patch(tmp_path):
         cand, orig, "top", "", generate_fn, tmp_path / "repair",
         "r", dest) is None
     assert not dest.exists()
+
+
+def test_structure_segments_subject_despite_similar_color_prop_at_border(tmp_path):
+    orig = tmp_path / "room.jpg"
+    img = Image.new("RGB", (800, 600), (215, 215, 217))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((0, 0, 120, 600), fill=(95, 72, 58))
+    draw.rectangle((200, 100, 600, 520), fill=(86, 71, 64))
+    img.save(orig)
+    cand = _transparent(tmp_path / "c.png", size=(800, 600),
+                        box=(200, 100, 600, 520))
+    result = main_repair.check_structure(cand, orig)
+    assert result.checked and result.passed
+    assert "归一化" in result.detail
